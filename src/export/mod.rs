@@ -1,0 +1,253 @@
+use anyhow::Result;
+use fastnbt::to_bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::collections::HashMap;
+use std::io::Write;
+
+use crate::celllib::{CellLibrary, Direction, Pos3};
+use crate::netlist::{Netlist, PortDir};
+use crate::placer::Placement;
+use crate::router::RoutingResult;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PortsSidecar {
+    pub inputs: HashMap<String, [i32; 3]>,
+    pub outputs: HashMap<String, [i32; 3]>,
+}
+
+/// Emit `<schem>.ports.json` mapping every port-bit endpoint name to its
+/// schem-relative position (the .schem itself is normalized to its
+/// bounding-box minimum, so absolute placement coords are unrecoverable).
+fn write_ports_sidecar(
+    schem_path: &std::path::Path,
+    netlist: &Netlist,
+    placement: &Placement,
+    min: Pos3,
+) -> Result<()> {
+    let mut sidecar = PortsSidecar {
+        inputs: HashMap::new(),
+        outputs: HashMap::new(),
+    };
+
+    for port in &netlist.ports {
+        let multi_bit = port.net_ids.len() > 1;
+        for bit_idx in 0..port.net_ids.len().max(1) {
+            let endpoint_name = if multi_bit {
+                format!("{}[{}]", port.name, bit_idx)
+            } else {
+                port.name.clone()
+            };
+            let Some(pos) = placement.port_positions.get(&endpoint_name) else {
+                continue;
+            };
+            let rel = [pos.x - min.x, pos.y - min.y, pos.z - min.z];
+            match port.direction {
+                PortDir::Input => {
+                    sidecar.inputs.insert(endpoint_name, rel);
+                }
+                PortDir::Output => {
+                    sidecar.outputs.insert(endpoint_name, rel);
+                }
+                PortDir::InOut => {
+                    sidecar.inputs.insert(endpoint_name.clone(), rel);
+                    sidecar.outputs.insert(endpoint_name, rel);
+                }
+            }
+        }
+    }
+
+    let sidecar_path = schem_path.with_extension("ports.json");
+    std::fs::write(&sidecar_path, serde_json::to_string_pretty(&sidecar)?)?;
+    log::info!(
+        "wrote ports sidecar: {} ({} inputs, {} outputs)",
+        sidecar_path.display(),
+        sidecar.inputs.len(),
+        sidecar.outputs.len()
+    );
+    Ok(())
+}
+
+/// Sponge Schematic v2 exporter.
+/// Writes a .schem file that WorldEdit/Litematica/MCHPRS can load.
+/// Returns the block-map minimum (schem origin in placement coords) so
+/// callers can translate placement coordinates into schem space.
+pub fn export_schem(
+    path: &std::path::Path,
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    placement: &Placement,
+    routing: &RoutingResult,
+) -> Result<Pos3> {
+    let mut block_map: HashMap<Pos3, String> = HashMap::new();
+
+    // place cell blocks
+    for cell in &netlist.cells {
+        let cell_pos = match placement.cell_positions.get(&cell.id) {
+            Some(p) => *p,
+            None => continue,
+        };
+        let celldef = match celllib.get(&cell.cell_type) {
+            Some(c) => c,
+            None => continue,
+        };
+        for bp in &celldef.blocks {
+            block_map.insert(cell_pos + bp.pos, bp.block.clone());
+        }
+    }
+
+    // place wires
+    for wire in &routing.wires {
+        for pos in &wire.path {
+            block_map.entry(*pos).or_insert_with(|| {
+                "minecraft:redstone_wire[east=side,north=side,south=side,west=side]".into()
+            });
+        }
+    }
+
+    // place repeaters
+    for rep in &routing.repeaters {
+        let facing = match rep.facing {
+            Direction::North => "north",
+            Direction::South => "south",
+            Direction::East => "east",
+            Direction::West => "west",
+            _ => "north",
+        };
+        block_map.insert(
+            rep.pos,
+            format!("minecraft:repeater[delay={},facing={}]", rep.delay, facing),
+        );
+    }
+
+    // staircase headroom: the cell above the lower step of every y-step
+    // must stay air or the diagonal wire connection is cut — no support
+    // stone may ever be placed there
+    let mut headroom: std::collections::HashSet<Pos3> = std::collections::HashSet::new();
+    for wire in &routing.wires {
+        for pair in wire.path.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if b.y > a.y {
+                headroom.insert(Pos3::new(a.x, a.y + 1, a.z));
+            } else if b.y < a.y {
+                headroom.insert(Pos3::new(b.x, b.y + 1, b.z));
+            }
+        }
+    }
+
+    // place support blocks under wires (redstone needs a solid block beneath)
+    let wire_positions: Vec<Pos3> = block_map
+        .iter()
+        .filter(|(_, b)| b.contains("redstone_wire") || b.contains("repeater"))
+        .map(|(p, _)| *p)
+        .collect();
+    for pos in wire_positions {
+        let below = Pos3::new(pos.x, pos.y - 1, pos.z);
+        if headroom.contains(&below) {
+            log::warn!(
+                "support for wire at {:?} would cut a staircase at {:?} — skipped (router should have prevented this)",
+                pos, below
+            );
+            continue;
+        }
+        block_map
+            .entry(below)
+            .or_insert_with(|| "minecraft:stone".into());
+    }
+
+    // compute bounding box
+    if block_map.is_empty() {
+        log::warn!("no blocks to export");
+        return Ok(Pos3::new(0, 0, 0));
+    }
+
+    let min_x = block_map.keys().map(|p| p.x).min().unwrap();
+    let min_y = block_map.keys().map(|p| p.y).min().unwrap();
+    let min_z = block_map.keys().map(|p| p.z).min().unwrap();
+    let max_x = block_map.keys().map(|p| p.x).max().unwrap();
+    let max_y = block_map.keys().map(|p| p.y).max().unwrap();
+    let max_z = block_map.keys().map(|p| p.z).max().unwrap();
+
+    // Ports sidecar: schem-relative coordinates of every port bit, so the
+    // MCHPRS harness can find pins without knowing our world offsets.
+    write_ports_sidecar(path, netlist, placement, Pos3::new(min_x, min_y, min_z))?;
+
+    let width = (max_x - min_x + 1) as i16;
+    let height = (max_y - min_y + 1) as i16;
+    let length = (max_z - min_z + 1) as i16;
+
+    // build palette
+    let mut palette: HashMap<String, i32> = HashMap::new();
+    palette.insert("minecraft:air".into(), 0);
+    let mut next_id: i32 = 1;
+
+    for block in block_map.values() {
+        if !palette.contains_key(block) {
+            palette.insert(block.clone(), next_id);
+            next_id += 1;
+        }
+    }
+
+    // build block data array
+    let volume = (width as usize) * (height as usize) * (length as usize);
+    let mut block_data = vec![0u8; volume];
+
+    for (pos, block) in &block_map {
+        let rx = (pos.x - min_x) as usize;
+        let ry = (pos.y - min_y) as usize;
+        let rz = (pos.z - min_z) as usize;
+        // sponge schematic index: (y * length + z) * width + x
+        let idx = (ry * length as usize + rz) * width as usize + rx;
+        if idx < volume {
+            block_data[idx] = *palette.get(block).unwrap_or(&0) as u8;
+        }
+    }
+
+    // encode as NBT
+    // Sponge Schematic v2 format
+    let mut nbt_data: HashMap<String, fastnbt::Value> = HashMap::new();
+    nbt_data.insert("Version".into(), fastnbt::Value::Int(2));
+    nbt_data.insert("DataVersion".into(), fastnbt::Value::Int(3578)); // 1.20.4
+    nbt_data.insert("Width".into(), fastnbt::Value::Short(width));
+    nbt_data.insert("Height".into(), fastnbt::Value::Short(height));
+    nbt_data.insert("Length".into(), fastnbt::Value::Short(length));
+
+    let palette_nbt: HashMap<String, fastnbt::Value> = palette
+        .iter()
+        .map(|(k, v)| (k.clone(), fastnbt::Value::Int(*v)))
+        .collect();
+    nbt_data.insert("Palette".into(), fastnbt::Value::Compound(palette_nbt));
+    nbt_data.insert("PaletteMax".into(), fastnbt::Value::Int(next_id));
+    // MCHPRS's loader indexes this key unconditionally
+    nbt_data.insert("BlockEntities".into(), fastnbt::Value::List(vec![]));
+    nbt_data.insert(
+        "BlockData".into(),
+        fastnbt::Value::ByteArray(fastnbt::ByteArray::new(
+            block_data.into_iter().map(|b| b as i8).collect::<Vec<i8>>(),
+        )),
+    );
+
+    let root = fastnbt::Value::Compound(
+        [("Schematic".to_string(), fastnbt::Value::Compound(nbt_data))]
+            .into_iter()
+            .collect(),
+    );
+
+    let nbt_bytes = to_bytes(&root)?;
+
+    let file = std::fs::File::create(path)?;
+    let mut encoder = GzEncoder::new(file, Compression::default());
+    encoder.write_all(&nbt_bytes)?;
+    encoder.finish()?;
+
+    log::info!(
+        "exported schematic: {}x{}x{}, {} blocks, {} palette entries",
+        width,
+        height,
+        length,
+        block_map.len(),
+        palette.len()
+    );
+
+    Ok(Pos3::new(min_x, min_y, min_z))
+}

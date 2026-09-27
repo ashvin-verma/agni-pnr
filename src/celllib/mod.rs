@@ -1,0 +1,708 @@
+use serde::Deserialize;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Pos3 {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+impl Pos3 {
+    pub fn new(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
+    }
+}
+
+impl std::ops::Add for Pos3 {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            x: self.x + rhs.x,
+            y: self.y + rhs.y,
+            z: self.z + rhs.z,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    North,
+    South,
+    East,
+    West,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone)]
+pub struct CellDef {
+    pub name: String,
+    pub width: i32,  // x extent
+    pub height: i32, // y extent
+    pub depth: i32,  // z extent
+    pub delay_ticks: u32,
+    pub ports: Vec<CellPort>,
+    pub blocks: Vec<BlockPlacement>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CellPort {
+    pub name: String,
+    pub direction: PortDirection,
+    pub position: Pos3,
+    pub facing: Direction,
+    /// For input ports: the minimum redstone strength the routed net must
+    /// DELIVER at this pin for the signal to reach every internal component
+    /// the pin feeds. The pin wire fans out through the cell's own internal
+    /// wires (pin -> ... -> the wire beside the first torch/repeater), and
+    /// that farthest reading wire must still carry power >= 1. So the pin
+    /// must arrive at `1 + (max wire-hops from pin to its internal wire
+    /// tree's far end)`: NAND/OR/NOT = 1, XOR = 3, MUX = 4, DFF C = 5.
+    /// Arriving weaker leaves the pin electrically "on" (power > 0) but
+    /// starves the gate internals — the systematic sevenseg/mult4 bug.
+    /// Computed from geometry in `register_builtins`; 1 for outputs.
+    pub min_strength: i32,
+    /// For output ports: the redstone strength this pin actually carries
+    /// when the gate drives HIGH. Not every pin sits one hop from a torch:
+    /// OR's Y is two wire hops past its repeater outputs (13) and MUX's Y
+    /// is five hops down the merge row (10), while NOT/AND/NOR/XOR pins sit
+    /// directly beside their output torch (15) and NAND/DFF one hop away
+    /// (14). Assuming one global value overdrives the repeater budget on
+    /// weak-pin nets and strands them one or more blocks short of their
+    /// sink — the systematic sevenseg (OR/MUX) failure. Computed from
+    /// geometry in `register_builtins`; unused for inputs.
+    pub drive_strength: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PortDirection {
+    Input,
+    Output,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockPlacement {
+    pub pos: Pos3,
+    pub block: String, // e.g. "minecraft:redstone_wire", "minecraft:repeater[facing=north,delay=1]"
+}
+
+#[derive(Debug, Clone)]
+pub struct CellLibrary {
+    pub cells: HashMap<String, CellDef>,
+}
+
+impl CellLibrary {
+    pub fn new() -> Self {
+        let mut lib = Self {
+            cells: HashMap::new(),
+        };
+        lib.register_builtins();
+        lib
+    }
+
+    pub fn get(&self, name: &str) -> Option<&CellDef> {
+        self.cells.get(name)
+    }
+
+    fn register_builtins(&mut self) {
+        self.cells.insert("$_NOT_".into(), not_gate());
+        self.cells.insert("$_AND_".into(), and_gate());
+        self.cells.insert("$_OR_".into(), or_gate());
+        self.cells.insert("$_XOR_".into(), xor_gate());
+        self.cells.insert("$_DFF_P_".into(), dff_pos());
+        self.cells.insert("$_MUX_".into(), mux2());
+        self.cells.insert("$_NAND_".into(), nand_gate());
+        self.cells.insert("$_NOR_".into(), nor_gate());
+        self.cells.insert("$_PROBE_".into(), probe_cell());
+
+        // Fill in each port's electrical model from the cell's physical
+        // wire geometry (see CellPort::min_strength / drive_strength).
+        for def in self.cells.values_mut() {
+            for port in def.ports.iter_mut() {
+                match port.direction {
+                    PortDirection::Input => {
+                        port.min_strength = input_min_strength(&def.blocks, port.position);
+                    }
+                    PortDirection::Output => {
+                        port.drive_strength = output_drive_strength(&def.blocks, port.position);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Minimum strength a routed net must deliver at `pin` so the signal
+/// survives the cell's internal wire fan-out. Equals `1 + (longest
+/// wire-hop distance from the pin to any wire in its connected internal
+/// wire tree)`: the far wire feeds the first torch/repeater and must stay
+/// powered (>= 1). Wires connect orthogonally at the same level and up/down
+/// a staircase (dy = +-1 with a horizontal step); torches/repeaters/solids
+/// break wire connectivity, so the walk stays within one input's node.
+fn input_min_strength(blocks: &[BlockPlacement], pin: Pos3) -> i32 {
+    use std::collections::{HashMap, VecDeque};
+    let wires: std::collections::HashSet<Pos3> = blocks
+        .iter()
+        .filter(|b| b.block.contains("redstone_wire"))
+        .map(|b| b.pos)
+        .collect();
+    if !wires.contains(&pin) {
+        return 1;
+    }
+    let mut dist: HashMap<Pos3, i32> = HashMap::new();
+    dist.insert(pin, 0);
+    let mut queue = VecDeque::from([pin]);
+    let mut max_dist = 0;
+    while let Some(p) = queue.pop_front() {
+        let d = dist[&p];
+        max_dist = max_dist.max(d);
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in [0, 1, -1] {
+                let n = Pos3::new(p.x + dx, p.y + dy, p.z + dz);
+                if wires.contains(&n) && !dist.contains_key(&n) {
+                    dist.insert(n, d + 1);
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+    max_dist + 1
+}
+
+/// Redstone strength the output `pin` wire carries when the gate drives
+/// HIGH: multi-source BFS over the cell's internal wires from every power
+/// injector (a torch powers its same-level cardinal-adjacent wires to 15;
+/// a repeater powers the wire on its output side to 15), decaying 1 per
+/// wire hop; the value at the pin is what a routed net's path[0] really
+/// starts with. Falls back to a conservative 14 if the pin is not a wire
+/// or no injector reaches it.
+fn output_drive_strength(blocks: &[BlockPlacement], pin: Pos3) -> i32 {
+    use std::collections::{HashMap, VecDeque};
+    let wires: std::collections::HashSet<Pos3> = blocks
+        .iter()
+        .filter(|b| b.block.contains("redstone_wire") && !b.block.contains("torch"))
+        .map(|b| b.pos)
+        .collect();
+    if !wires.contains(&pin) {
+        return 14;
+    }
+
+    let mut strength: HashMap<Pos3, i32> = HashMap::new();
+    let mut queue: VecDeque<Pos3> = VecDeque::new();
+    for b in blocks {
+        if b.block.contains("torch") {
+            // a torch powers adjacent same-level wires to full strength
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let n = Pos3::new(b.pos.x + dx, b.pos.y, b.pos.z + dz);
+                if wires.contains(&n) && !strength.contains_key(&n) {
+                    strength.insert(n, 15);
+                    queue.push_back(n);
+                }
+            }
+        } else if b.block.contains("repeater") {
+            // facing = input side, so the output wire sits on the opposite
+            // side: facing=north (input -z) powers +z, etc.
+            let out = if b.block.contains("facing=north") {
+                Pos3::new(b.pos.x, b.pos.y, b.pos.z + 1)
+            } else if b.block.contains("facing=south") {
+                Pos3::new(b.pos.x, b.pos.y, b.pos.z - 1)
+            } else if b.block.contains("facing=east") {
+                Pos3::new(b.pos.x - 1, b.pos.y, b.pos.z)
+            } else {
+                Pos3::new(b.pos.x + 1, b.pos.y, b.pos.z)
+            };
+            if wires.contains(&out) && !strength.contains_key(&out) {
+                strength.insert(out, 15);
+                queue.push_back(out);
+            }
+        }
+    }
+
+    // BFS from all injectors at once: uniform decay means first arrival is
+    // the strongest, so plain FIFO order is correct.
+    while let Some(p) = queue.pop_front() {
+        let s = strength[&p];
+        if s <= 1 {
+            continue;
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in [0, 1, -1] {
+                let n = Pos3::new(p.x + dx, p.y + dy, p.z + dz);
+                if wires.contains(&n) && !strength.contains_key(&n) {
+                    strength.insert(n, s - 1);
+                    queue.push_back(n);
+                }
+            }
+        }
+    }
+
+    strength.get(&pin).copied().unwrap_or(14)
+}
+
+// Physical redstone gate library. Coordinates: +x east, +z south, y up.
+// Inputs sit on the z=0 edge, outputs on the z=depth-1 edge, all at y=0,
+// so the router connects at ground level. Every cell supplies its own
+// solid blocks; the exporter adds supports beneath bare wires.
+//
+// Orientation facts (verified by mc.rs orientation-probe tests):
+// - wall torch `facing` points AWAY from its attach block
+// - repeater `facing` is the side the INPUT comes from (signal flows
+//   opposite to `facing`)
+
+const WIRE: &str = "minecraft:redstone_wire[east=side,north=side,south=side,west=side]";
+
+fn wire_at(x: i32, y: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, y, z),
+        block: WIRE.into(),
+    }
+}
+
+fn solid_at(x: i32, y: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, y, z),
+        block: "minecraft:sandstone".into(),
+    }
+}
+
+/// Wall torch attached to the block at z-1, output side +z.
+fn torch_south_at(x: i32, y: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, y, z),
+        block: "minecraft:redstone_wall_torch[facing=south,lit=true]".into(),
+    }
+}
+
+/// Repeater conducting from z-1 (input) to z+1 (output).
+fn repeater_south_at(x: i32, y: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, y, z),
+        block: "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]".into(),
+    }
+}
+
+fn in_port(name: &str, x: i32, z: i32) -> CellPort {
+    CellPort {
+        name: name.into(),
+        direction: PortDirection::Input,
+        position: Pos3::new(x, 0, z),
+        facing: Direction::North,
+        min_strength: 1, // computed from geometry in register_builtins
+        drive_strength: 15,
+    }
+}
+
+fn out_port(name: &str, x: i32, z: i32) -> CellPort {
+    CellPort {
+        name: name.into(),
+        direction: PortDirection::Output,
+        position: Pos3::new(x, 0, z),
+        facing: Direction::South,
+        min_strength: 1,
+        drive_strength: 15, // computed from geometry in register_builtins
+    }
+}
+
+/// A wire -> solid -> wall torch -> Y wire.
+fn not_gate() -> CellDef {
+    CellDef {
+        name: "$_NOT_".into(),
+        width: 1,
+        height: 2,
+        depth: 4,
+        delay_ticks: 1,
+        ports: vec![in_port("A", 0, 0), out_port("Y", 0, 3)],
+        blocks: vec![
+            wire_at(0, 0, 0),
+            solid_at(0, 0, 1),
+            torch_south_at(0, 0, 2),
+            wire_at(0, 0, 3),
+        ],
+    }
+}
+
+/// Two input torches invert A and B; their outputs merge on the center
+/// wire: NOT(A) OR NOT(B) = NAND.
+fn nand_blocks() -> Vec<BlockPlacement> {
+    vec![
+        wire_at(0, 0, 0),
+        wire_at(2, 0, 0),
+        solid_at(0, 0, 1),
+        solid_at(2, 0, 1),
+        torch_south_at(0, 0, 2),
+        torch_south_at(2, 0, 2),
+        wire_at(1, 0, 2),
+        wire_at(1, 0, 3),
+    ]
+}
+
+fn nand_gate() -> CellDef {
+    CellDef {
+        name: "$_NAND_".into(),
+        width: 3,
+        height: 2,
+        depth: 4,
+        delay_ticks: 1,
+        ports: vec![in_port("A", 0, 0), in_port("B", 2, 0), out_port("Y", 1, 3)],
+        blocks: nand_blocks(),
+    }
+}
+
+/// NAND + output inverter = AND.
+/// The NAND merge wire is an E-W line (it only connects to the torches
+/// beside it), and an E-W wire does not power a block to its south — so
+/// the inverter is fed through the N-S tap wire at (1,0,3).
+fn and_gate() -> CellDef {
+    let mut blocks = nand_blocks(); // ends with the N-S tap wire (1,0,3)
+    blocks.push(solid_at(1, 0, 4));
+    blocks.push(torch_south_at(1, 0, 5));
+    blocks.push(wire_at(1, 0, 6));
+    CellDef {
+        name: "$_AND_".into(),
+        width: 3,
+        height: 2,
+        depth: 7,
+        delay_ticks: 2,
+        ports: vec![in_port("A", 0, 0), in_port("B", 2, 0), out_port("Y", 1, 6)],
+        blocks,
+    }
+}
+
+/// Repeaters isolate the two inputs, outputs merge on wire.
+fn or_blocks() -> Vec<BlockPlacement> {
+    vec![
+        wire_at(0, 0, 0),
+        wire_at(2, 0, 0),
+        repeater_south_at(0, 0, 1),
+        repeater_south_at(2, 0, 1),
+        wire_at(0, 0, 2),
+        wire_at(1, 0, 2),
+        wire_at(2, 0, 2),
+        wire_at(1, 0, 3),
+    ]
+}
+
+fn or_gate() -> CellDef {
+    CellDef {
+        name: "$_OR_".into(),
+        width: 3,
+        height: 2,
+        depth: 4,
+        delay_ticks: 1,
+        ports: vec![in_port("A", 0, 0), in_port("B", 2, 0), out_port("Y", 1, 3)],
+        blocks: or_blocks(),
+    }
+}
+
+/// OR + output inverter = NOR (same N-S tap rule as AND).
+fn nor_gate() -> CellDef {
+    let mut blocks = or_blocks(); // ends with the N-S tap wire (1,0,3)
+    blocks.push(solid_at(1, 0, 4));
+    blocks.push(torch_south_at(1, 0, 5));
+    blocks.push(wire_at(1, 0, 6));
+    CellDef {
+        name: "$_NOR_".into(),
+        width: 3,
+        height: 2,
+        depth: 7,
+        delay_ticks: 2,
+        ports: vec![in_port("A", 0, 0), in_port("B", 2, 0), out_port("Y", 1, 6)],
+        blocks,
+    }
+}
+
+/// XOR = NAND(A,B) AND (A OR B).
+/// Both lanes need both inputs, which forces a signal crossing — done
+/// with an elevated (y=2) bridge carrying the NAND rail over the OR
+/// lane. Staircases climb at the outer columns (x0/x6), the rail runs
+/// at y2 over z8, and descends at x1. All solids are fed by N-S taps.
+fn xor_gate() -> CellDef {
+    let mut blocks = vec![
+        // ports
+        wire_at(1, 0, 0),
+        wire_at(5, 0, 0),
+        // branch rows (gap at x3 keeps A and B nets separate)
+        wire_at(0, 0, 1),
+        wire_at(1, 0, 1),
+        wire_at(2, 0, 1),
+        wire_at(4, 0, 1),
+        wire_at(5, 0, 1),
+        wire_at(6, 0, 1),
+        // diode repeaters into four columns: NAND-A x0, OR-A x2, OR-B x4, NAND-B x6
+        repeater_south_at(0, 0, 2),
+        repeater_south_at(2, 0, 2),
+        repeater_south_at(4, 0, 2),
+        repeater_south_at(6, 0, 2),
+        wire_at(0, 0, 3),
+        wire_at(2, 0, 3),
+        wire_at(4, 0, 3),
+        wire_at(6, 0, 3),
+        // NAND torch columns (outer)
+        solid_at(0, 0, 4),
+        solid_at(6, 0, 4),
+        torch_south_at(0, 0, 5),
+        torch_south_at(6, 0, 5),
+        // OR lane (inner): columns continue to the z5 merge row, N-S tap at x3
+        wire_at(2, 0, 4),
+        wire_at(4, 0, 4),
+        wire_at(2, 0, 5),
+        wire_at(3, 0, 5),
+        wire_at(4, 0, 5),
+        wire_at(3, 0, 6),
+        wire_at(3, 0, 7),
+        wire_at(3, 0, 8),
+        wire_at(3, 0, 9),
+        wire_at(3, 0, 10),
+        // NAND rail: torch outputs climb to y2 and bridge over the OR lane
+        wire_at(0, 0, 6),
+        wire_at(6, 0, 6),
+        solid_at(0, 0, 7),
+        solid_at(6, 0, 7),
+        BlockPlacement { pos: Pos3::new(0, 1, 7), block: WIRE.into() },
+        BlockPlacement { pos: Pos3::new(6, 1, 7), block: WIRE.into() },
+        solid_at(0, 1, 8),
+        solid_at(6, 1, 8),
+    ];
+    // y2 bridge run across z8 (supports at y1)
+    for x in 0..=6 {
+        if x != 0 && x != 6 {
+            blocks.push(BlockPlacement {
+                pos: Pos3::new(x, 1, 8),
+                block: "minecraft:sandstone".into(),
+            });
+        }
+        blocks.push(BlockPlacement {
+            pos: Pos3::new(x, 2, 8),
+            block: WIRE.into(),
+        });
+    }
+    blocks.extend(vec![
+        // descend at x1 to ground
+        solid_at(1, 0, 9),
+        BlockPlacement { pos: Pos3::new(1, 1, 9), block: WIRE.into() },
+        wire_at(1, 0, 10),
+        // final AND stage: invert both lane outputs, merge, invert again
+        wire_at(1, 0, 11),
+        solid_at(1, 0, 12),
+        torch_south_at(1, 0, 13),
+        wire_at(3, 0, 11),
+        solid_at(3, 0, 12),
+        torch_south_at(3, 0, 13),
+        wire_at(2, 0, 13),
+        wire_at(2, 0, 14),
+        solid_at(2, 0, 15),
+        torch_south_at(2, 0, 16),
+        wire_at(2, 0, 17),
+    ]);
+    CellDef {
+        name: "$_XOR_".into(),
+        width: 7,
+        height: 4,
+        depth: 18,
+        delay_ticks: 4,
+        ports: vec![in_port("A", 1, 0), in_port("B", 5, 0), out_port("Y", 2, 17)],
+        blocks,
+    }
+}
+
+/// MUX(A, B, S): Y = (A AND NOT S) OR (B AND S), from torch NANDs.
+///   left rail  = NOT A OR S      -> invert = A AND NOT S
+///   right rail = NOT B OR NOT S  -> invert = B AND S
+/// S fans out through repeater diodes (wire merges are bidirectional;
+/// without diodes the S net and the rails would collapse into one net).
+/// Every solid is fed by a dedicated N-S tap wire.
+fn mux2() -> CellDef {
+    let blocks = vec![
+        // ports: A x0, S x4, B x8
+        wire_at(0, 0, 0),
+        wire_at(4, 0, 0),
+        wire_at(8, 0, 0),
+        // NOT A column (x0)
+        wire_at(0, 0, 1),
+        wire_at(0, 0, 2),
+        wire_at(0, 0, 3),
+        solid_at(0, 0, 4),
+        torch_south_at(0, 0, 5),
+        // S distribution row (z1) with diode branches
+        wire_at(3, 0, 1),
+        wire_at(4, 0, 1),
+        wire_at(5, 0, 1),
+        // west branch: S -> left rail (diode at (2,0,2) conducting south)
+        wire_at(2, 0, 1),
+        repeater_south_at(2, 0, 2),
+        wire_at(2, 0, 3),
+        wire_at(2, 0, 4),
+        wire_at(2, 0, 5),
+        // east branch: S -> NOT S (diode at (6,0,2) conducting south)
+        wire_at(6, 0, 1),
+        repeater_south_at(6, 0, 2),
+        wire_at(6, 0, 3),
+        solid_at(6, 0, 4),
+        torch_south_at(6, 0, 5),
+        // left rail z5: NOT A (torch x0) + S (via x2 column) merge on x1
+        wire_at(1, 0, 5),
+        // left tap -> invert -> A AND NOT S
+        wire_at(1, 0, 6),
+        solid_at(1, 0, 7),
+        torch_south_at(1, 0, 8),
+        wire_at(1, 0, 9),
+        // NOT B column (x8)
+        wire_at(8, 0, 1),
+        wire_at(8, 0, 2),
+        wire_at(8, 0, 3),
+        solid_at(8, 0, 4),
+        torch_south_at(8, 0, 5),
+        // right rail z5: NOT S (torch x6) + NOT B (torch x8) merge on x7
+        wire_at(7, 0, 5),
+        // right tap -> invert -> B AND S
+        wire_at(7, 0, 6),
+        solid_at(7, 0, 7),
+        torch_south_at(7, 0, 8),
+        wire_at(7, 0, 9),
+        // final OR: diodes into the z11 merge row, N-S tap to Y
+        repeater_south_at(1, 0, 10),
+        repeater_south_at(7, 0, 10),
+        wire_at(1, 0, 11),
+        wire_at(2, 0, 11),
+        wire_at(3, 0, 11),
+        wire_at(4, 0, 11),
+        wire_at(5, 0, 11),
+        wire_at(6, 0, 11),
+        wire_at(7, 0, 11),
+        wire_at(4, 0, 12),
+        wire_at(4, 0, 13),
+    ];
+    CellDef {
+        name: "$_MUX_".into(),
+        width: 9,
+        height: 2,
+        depth: 14,
+        delay_ticks: 4,
+        ports: vec![
+            in_port("A", 0, 0),
+            in_port("B", 8, 0),
+            in_port("S", 4, 0),
+            out_port("Y", 4, 13),
+        ],
+        blocks,
+    }
+}
+
+/// Positive-edge D flip-flop: master/slave repeater-lock latches.
+///   master (z2) locked by C        -> transparent while C low
+///   slave  (z4) locked by NOT C    -> transparent while C high
+/// Rising edge: master freezes the current D, slave opens and passes it.
+/// Data repeaters use delay=2, lock repeaters delay=1, so locks always
+/// engage before data can race through.
+fn dff_pos() -> CellDef {
+    let data_rep = |z: i32| BlockPlacement {
+        pos: Pos3::new(1, 0, z),
+        block: "minecraft:repeater[facing=north,delay=2,locked=false,powered=false]".into(),
+    };
+    let lock_rep = |z: i32| BlockPlacement {
+        pos: Pos3::new(2, 0, z),
+        block: "minecraft:repeater[facing=east,delay=1,locked=false,powered=false]".into(),
+    };
+    let blocks = vec![
+        // data lane x1: D -> master rep -> slave rep -> Q
+        wire_at(1, 0, 0),
+        wire_at(1, 0, 1),
+        data_rep(2),
+        wire_at(1, 0, 3),
+        data_rep(4),
+        wire_at(1, 0, 5),
+        wire_at(1, 0, 6),
+        // clock: port x5, west spur to the master lock
+        wire_at(5, 0, 0),
+        wire_at(5, 0, 1),
+        wire_at(4, 0, 1),
+        wire_at(3, 0, 1),
+        wire_at(3, 0, 2),
+        lock_rep(2), // master lock, reads C at (3,0,2)
+        // NOT C: rail tap -> solid -> torch, routed back to the slave lock
+        wire_at(5, 0, 2),
+        wire_at(5, 0, 3),
+        solid_at(5, 0, 4),
+        torch_south_at(5, 0, 5),
+        wire_at(4, 0, 5),
+        wire_at(4, 0, 4),
+        wire_at(3, 0, 4),
+        lock_rep(4), // slave lock, reads NOT C at (3,0,4)
+    ];
+    CellDef {
+        name: "$_DFF_P_".into(),
+        width: 6,
+        height: 2,
+        depth: 7,
+        delay_ticks: 4,
+        ports: vec![
+            in_port("D", 1, 0),
+            in_port("C", 5, 0),
+            out_port("Q", 1, 6),
+        ],
+        blocks,
+    }
+}
+
+fn probe_cell() -> CellDef {
+    CellDef {
+        name: "$_PROBE_".into(),
+        width: 1,
+        height: 1,
+        depth: 1,
+        delay_ticks: 0,
+        ports: vec![CellPort {
+            name: "A".into(),
+            direction: PortDirection::Input,
+            position: Pos3::new(0, 0, 0),
+            facing: Direction::South,
+            min_strength: 1,
+            drive_strength: 15,
+        }],
+        blocks: vec![wire_at(0, 0, 0)],
+    }
+}
+
+#[cfg(test)]
+mod strength_tests {
+    use super::*;
+
+    /// Geometry-derived electrical model: pin drive strengths and minimum
+    /// arrival strengths for every gate, verified against hand-derived
+    /// values from the block layouts.
+    #[test]
+    fn port_strength_model() {
+        let lib = CellLibrary::new();
+        let port = |cell: &str, name: &str| -> CellPort {
+            lib.get(cell)
+                .unwrap()
+                .ports
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap()
+                .clone()
+        };
+        // outputs: strength the pin really carries
+        assert_eq!(port("$_NOT_", "Y").drive_strength, 15);
+        assert_eq!(port("$_NAND_", "Y").drive_strength, 14);
+        assert_eq!(port("$_AND_", "Y").drive_strength, 15);
+        assert_eq!(port("$_OR_", "Y").drive_strength, 13);
+        assert_eq!(port("$_NOR_", "Y").drive_strength, 15);
+        assert_eq!(port("$_XOR_", "Y").drive_strength, 15);
+        assert_eq!(port("$_MUX_", "Y").drive_strength, 10);
+        assert_eq!(port("$_DFF_P_", "Q").drive_strength, 14);
+        // inputs: minimum arrival strength for full internal fan-out
+        assert_eq!(port("$_NOT_", "A").min_strength, 1);
+        assert_eq!(port("$_NAND_", "A").min_strength, 1);
+        assert_eq!(port("$_OR_", "B").min_strength, 1);
+        assert_eq!(port("$_XOR_", "A").min_strength, 3);
+        assert_eq!(port("$_XOR_", "B").min_strength, 3);
+        assert_eq!(port("$_MUX_", "A").min_strength, 4);
+        assert_eq!(port("$_MUX_", "S").min_strength, 4);
+        assert_eq!(port("$_DFF_P_", "D").min_strength, 2);
+        assert_eq!(port("$_DFF_P_", "C").min_strength, 5);
+    }
+}

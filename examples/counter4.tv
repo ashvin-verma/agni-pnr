@@ -1,0 +1,15 @@
+# 4-bit counter: each vector applies inputs, runs one clock cycle, checks q.
+inputs: rst
+outputs: q[3] q[2] q[1] q[0]
+clock: clk
+1 | 0 0 0 0
+0 | 0 0 0 1
+0 | 0 0 1 0
+0 | 0 0 1 1
+0 | 0 1 0 0
+0 | 0 1 0 1
+0 | 0 1 1 0
+0 | 0 1 1 1
+0 | 1 0 0 0
+1 | 0 0 0 0
+0 | 0 0 0 1

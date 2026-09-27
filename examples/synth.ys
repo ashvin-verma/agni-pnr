@@ -1,0 +1,8 @@
+# Yosys synthesis script for AgniPnR
+# Usage: yosys -s synth.ys
+
+read_verilog full_adder.v
+synth -top full_adder
+abc -g AND,NAND,OR,NOR,XOR,MUX
+clean
+write_json full_adder_yosys.json

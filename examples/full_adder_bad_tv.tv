@@ -1,0 +1,11 @@
+# Test vectors with one deliberately wrong expected output
+inputs: a b cin
+outputs: sum cout
+0 0 0 | 0 0
+0 0 1 | 1 0
+0 1 0 | 1 0
+0 1 1 | 0 1
+1 0 0 | 1 0
+1 0 1 | 0 1
+1 1 0 | 1 1
+1 1 1 | 1 1

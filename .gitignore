@@ -1,0 +1,8 @@
+/target
+.DS_Store
+.claude/settings.local.json
+.claude/worktrees/
+sim-env/logs/
+sim-env/world/
+tmp/
+*.log

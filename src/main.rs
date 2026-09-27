@@ -1,0 +1,753 @@
+mod celllib;
+mod export;
+mod netlist;
+mod placer;
+mod router;
+mod sim;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "agni-pnr",
+    about = "Place-and-route compiler targeting Minecraft redstone"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Yosys JSON netlist file
+    #[arg(short, long)]
+    netlist: Option<PathBuf>,
+
+    /// Output .schem file
+    #[arg(short, long, default_value = "output.schem")]
+    output: PathBuf,
+
+    /// Max chunks in X direction
+    #[arg(long, default_value = "4")]
+    max_chunks_x: i32,
+
+    /// Max chunks in Z direction
+    #[arg(long, default_value = "4")]
+    max_chunks_z: i32,
+
+    /// Number of Y-levels for routing
+    #[arg(long, default_value = "8")]
+    routing_layers: i32,
+
+    /// Use simulated annealing placer
+    #[arg(long)]
+    anneal: bool,
+
+    /// Annealing temperature
+    #[arg(long, default_value = "1000.0")]
+    anneal_temp: f64,
+
+    /// Annealing cooling rate (0-1)
+    #[arg(long, default_value = "0.995")]
+    anneal_cooling: f64,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run PNR pipeline (default)
+    Build {
+        #[arg(short, long)]
+        netlist: PathBuf,
+    },
+    /// Run post-PNR simulation with test vectors
+    Sim {
+        /// Yosys JSON netlist
+        #[arg(short, long)]
+        netlist: PathBuf,
+
+        /// Test vector file
+        #[arg(short, long)]
+        testbench: PathBuf,
+
+        /// Ticks to wait for signals to settle
+        #[arg(long, default_value = "20")]
+        settle_ticks: u32,
+
+        /// Max router iterations (reduce to force routing failures)
+        #[arg(long, default_value = "500000")]
+        max_router_iter: usize,
+    },
+    /// Simulate a CPU netlist with the picorv32 bus-functional harness
+    SimCpu {
+        /// Yosys JSON netlist (picorv32 interface: clk/resetn/mem_*)
+        #[arg(short, long)]
+        netlist: PathBuf,
+
+        /// Reset cycles before execution
+        #[arg(long, default_value = "8")]
+        reset_cycles: u32,
+
+        /// Execution cycles after reset
+        #[arg(long, default_value = "1100")]
+        cycles: u32,
+
+        /// Skip PnR: simulate the netlist with ideal routing
+        #[arg(long)]
+        ideal: bool,
+
+        /// Use simulated annealing placer (when not --ideal)
+        #[arg(long)]
+        anneal: bool,
+    },
+    /// Run test vectors against the design inside MCHPRS (ground truth)
+    SimMc {
+        /// Yosys JSON netlist
+        #[arg(short, long)]
+        netlist: PathBuf,
+
+        /// Test vector file
+        #[arg(short, long)]
+        testbench: PathBuf,
+
+        /// Game ticks to settle after each input change
+        #[arg(long, default_value = "24")]
+        settle_ticks: u32,
+
+        /// Use simulated annealing placer
+        #[arg(long)]
+        anneal: bool,
+    },
+    /// Route-only benchmark: parse + place + route, print routing stats, no
+    /// export/sim. Fast experiment loop for capacity work. Honors the
+    /// AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
+    /// AGNI_FAIL_DIAG env knobs read inside the router.
+    RouteBench {
+        /// Yosys JSON netlist
+        #[arg(short, long)]
+        netlist: PathBuf,
+
+        /// Use simulated annealing placer
+        #[arg(long)]
+        anneal: bool,
+    },
+    /// Run full flow: synth check + PNR + post-PNR sim
+    Test {
+        /// Verilog source file
+        #[arg(short, long)]
+        verilog: PathBuf,
+
+        /// Testbench Verilog file for pre/post-synth sim
+        #[arg(long)]
+        testbench_v: Option<PathBuf>,
+
+        /// Test vector file for post-PNR sim
+        #[arg(short, long)]
+        testbench: Option<PathBuf>,
+
+        /// Use simulated annealing placer
+        #[arg(long)]
+        anneal: bool,
+    },
+}
+
+fn main() -> Result<()> {
+    env_logger::init();
+    let cli = Cli::parse();
+
+    match cli.command {
+        Some(Commands::Sim {
+            ref netlist,
+            ref testbench,
+            settle_ticks,
+            max_router_iter,
+        }) => run_post_pnr_sim(netlist, testbench, settle_ticks, max_router_iter, &cli),
+        Some(Commands::SimCpu {
+            netlist,
+            reset_cycles,
+            cycles,
+            ideal,
+            anneal,
+        }) => {
+            let cli = Cli {
+                anneal,
+                command: None,
+                netlist: None,
+                ..cli
+            };
+            run_sim_cpu(&netlist, reset_cycles, cycles, ideal, &cli)
+        }
+        Some(Commands::SimMc {
+            netlist,
+            testbench,
+            settle_ticks,
+            anneal,
+        }) => {
+            let cli = Cli {
+                anneal,
+                command: None,
+                netlist: None,
+                ..cli
+            };
+            run_sim_mc(&netlist, &testbench, settle_ticks, &cli)
+        }
+        Some(Commands::Test {
+            verilog,
+            testbench_v,
+            testbench,
+            anneal,
+        }) => {
+            let cli = Cli {
+                anneal,
+                command: None,
+                netlist: None,
+                ..cli
+            };
+            run_full_test(&verilog, testbench_v.as_deref(), testbench.as_deref(), &cli)
+        }
+        Some(Commands::RouteBench { netlist, anneal }) => {
+            let cli = Cli {
+                anneal,
+                command: None,
+                netlist: None,
+                ..cli
+            };
+            run_route_bench(&netlist, &cli)
+        }
+        Some(Commands::Build { ref netlist }) => run_build(netlist, &cli.output, &cli),
+        None => {
+            let netlist_path = cli
+                .netlist
+                .as_ref()
+                .expect("--netlist is required for build mode");
+            run_build(netlist_path, &cli.output, &cli)
+        }
+    }
+}
+
+/// Place + route, auto-selecting cell spacing.
+///
+/// Under the physical isolation rules a routed wire reserves a 3-wide
+/// corridor, and the best cell spacing is design-dependent: high fan-out
+/// designs (shift registers, clock trees) route best packed tight (short
+/// trunk nets), while congested combinational logic needs wide channels.
+/// No single spacing wins for every design, so try a small ladder of
+/// spacings, keep the placement+routing with the fewest unrouted nets, and
+/// stop as soon as one routes cleanly. Large designs (picorv32-scale) skip
+/// the sweep — re-placing 11k cells five times is not worth it and they
+/// already route at the default spacing.
+pub(crate) fn pnr_best_spacing(
+    netlist: &netlist::Netlist,
+    celllib: &celllib::CellLibrary,
+    cli: &Cli,
+    anneal: bool,
+    router_config: &router::RouterConfig,
+) -> Result<(placer::Placement, router::RoutingResult)> {
+    // Diagnostic hook: AGNI_ONLY_SPACING=N restricts the ladder to a single
+    // spacing so a design's routing can be studied in isolation under debug
+    // logging. Never set in normal runs.
+    let only_spacing: Option<i32> = std::env::var("AGNI_ONLY_SPACING")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let single;
+    let spacings: &[i32] = if let Some(sp) = only_spacing {
+        single = [sp];
+        &single
+    } else if netlist.cells.len() > 1000 {
+        &[8]
+    } else {
+        // 14/16 exist for saturation-adjacent designs (mult4's 69 cells
+        // under the electrical arrival-strength rules); the ladder stops at
+        // the first clean route, so designs that route at tighter spacings
+        // never see them.
+        &[4, 5, 6, 8, 10, 12, 14, 16]
+    };
+
+    // Diagnostic/lever hook: AGNI_SPACING_Z_OVERRIDE widens the inter-row
+    // routing channel (z spacing) independently of the in-row (x) spacing.
+    // The picorv32 capacity wall is pin-APPROACH congestion at y=0 (pins are
+    // entered from the north, so a wider z-channel north of each row gives the
+    // straight-flat approach room that sealed/strength-starved sinks need)
+    // while the chip is only ~4% full — widening z costs abundant z-area, not
+    // x. Left unset (None) keeps square spacing, so the suite is untouched.
+    let spacing_z_override: Option<i32> = std::env::var("AGNI_SPACING_Z_OVERRIDE")
+        .ok()
+        .and_then(|s| s.parse().ok());
+
+    let mut best: Option<(placer::Placement, router::RoutingResult)> = None;
+    for &sp in spacings {
+        let placer_config = placer::PlacerConfig {
+            max_chunks_x: cli.max_chunks_x,
+            max_chunks_z: cli.max_chunks_z,
+            cell_spacing_x: sp,
+            cell_spacing_z: spacing_z_override.unwrap_or(sp),
+            ..Default::default()
+        };
+        let placement = if anneal {
+            let anneal_config = placer::AnnealConfig {
+                initial_temp: cli.anneal_temp,
+                cooling_rate: cli.anneal_cooling,
+                ..Default::default()
+            };
+            placer::place_annealing(netlist, celllib, &placer_config, &anneal_config)?
+        } else {
+            placer::place(netlist, celllib, &placer_config)?
+        };
+        let routing = router::route(netlist, celllib, &placement, router_config)?;
+        let failed = routing.stats.failed_nets;
+        log::info!(
+            "pnr spacing {}: {} wire blocks, {} repeaters, {} failed nets",
+            sp,
+            routing.stats.total_wire_blocks,
+            routing.stats.total_repeaters,
+            failed,
+        );
+        if !routing.violations.is_empty() {
+            eprintln!(
+                "ROUTER INVARIANT VIOLATIONS (spacing {}): {} committed paths break the physical rules:",
+                sp,
+                routing.violations.len()
+            );
+            for msg in &routing.violations {
+                eprintln!("  VIOLATION: {}", msg);
+            }
+        }
+        let improved = best
+            .as_ref()
+            .map_or(true, |(_, r)| failed < r.stats.failed_nets);
+        if improved {
+            best = Some((placement, routing));
+        }
+        if failed == 0 {
+            break;
+        }
+    }
+
+    Ok(best.expect("spacing ladder is never empty"))
+}
+
+fn do_pnr(
+    netlist: &netlist::Netlist,
+    cli: &Cli,
+) -> Result<(placer::Placement, router::RoutingResult)> {
+    let celllib = celllib::CellLibrary::new();
+    // Diagnostic overrides for the capacity fast loop (never set in normal
+    // runs). AGNI_VIA_PENALTY tunes the A* staircase cost — lowering it lets
+    // routes spread into the empty upper layers instead of jamming y=0.
+    let mut router_config = router::RouterConfig {
+        routing_layers: cli.routing_layers,
+        ..Default::default()
+    };
+    if let Some(v) = std::env::var("AGNI_VIA_PENALTY").ok().and_then(|s| s.parse().ok()) {
+        router_config.via_penalty = v;
+    }
+    if let Some(v) = std::env::var("AGNI_BEND_PENALTY").ok().and_then(|s| s.parse().ok()) {
+        router_config.bend_penalty = v;
+    }
+    pnr_best_spacing(netlist, &celllib, cli, cli.anneal, &router_config)
+}
+
+fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let json_str = std::fs::read_to_string(netlist_path)?;
+    let nl = netlist::parse_yosys_json(&json_str)?;
+    println!(
+        "netlist '{}': {} cells, {} nets (parse+load {:.1}s)",
+        nl.top_module,
+        nl.cells.len(),
+        nl.nets.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    let (placement, routing) = do_pnr(&nl, cli)?;
+    println!(
+        "route-bench: {} wires, {} repeaters, {} failed nets, {} cells placed ({:.1}s total)",
+        routing.wires.len(),
+        routing.stats.total_repeaters,
+        routing.stats.failed_nets,
+        placement.cell_positions.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    if !routing.violations.is_empty() {
+        println!("VIOLATIONS: {}", routing.violations.len());
+    }
+    Ok(())
+}
+
+fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli) -> Result<()> {
+    let json_str = std::fs::read_to_string(netlist_path)?;
+    let nl = netlist::parse_yosys_json(&json_str)?;
+    log::info!(
+        "parsed netlist '{}': {} cells, {} nets, {} ports",
+        nl.top_module,
+        nl.cells.len(),
+        nl.nets.len(),
+        nl.ports.len()
+    );
+
+    let celllib = celllib::CellLibrary::new();
+    let (placement, routing) = do_pnr(&nl, cli)?;
+
+    export::export_schem(output, &nl, &celllib, &placement, &routing)?;
+    println!("wrote {}", output.display());
+
+    if !placement.probe_positions.is_empty() {
+        println!("probes:");
+        for (name, pos) in &placement.probe_positions {
+            println!("  {} @ ({}, {}, {})", name, pos.x, pos.y, pos.z);
+        }
+    }
+
+    Ok(())
+}
+
+fn run_post_pnr_sim(
+    netlist_path: &std::path::Path,
+    testbench_path: &std::path::Path,
+    settle_ticks: u32,
+    max_router_iter: usize,
+    cli: &Cli,
+) -> Result<()> {
+    let json_str = std::fs::read_to_string(netlist_path)?;
+    let nl = netlist::parse_yosys_json(&json_str)?;
+    let celllib = celllib::CellLibrary::new();
+
+    // negotiation stays enabled unless the caller crippled the iteration
+    // budget on purpose (used by tests that force routing failures)
+    let crippled = max_router_iter < 100_000;
+    let router_config = router::RouterConfig {
+        routing_layers: cli.routing_layers,
+        max_iterations: max_router_iter,
+        rip_up_rounds: if crippled { 0 } else { 8 },
+        ..Default::default()
+    };
+    // Anneal (deterministic seed) and auto-select spacing: minimizing HPWL
+    // plus the right channel width is what makes a design routable under
+    // the physical isolation rules.
+    let (placement, routing) = pnr_best_spacing(&nl, &celllib, cli, true, &router_config)?;
+    println!(
+        "routed {} wires, {} failed nets",
+        routing.wires.len(),
+        routing.stats.failed_nets
+    );
+
+    println!("=== Post-PNR simulation ===");
+    let tb = sim::parse_test_vectors(testbench_path)?;
+    let mut post_pnr = sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing)?;
+
+    let failures = post_pnr.routing_failures();
+    if !failures.is_empty() {
+        println!(
+            "  WARNING: {} nets with failed routes: {:?}",
+            failures.len(),
+            failures
+        );
+    }
+
+    let _ = settle_ticks; // levelized sim needs no settle budget
+    run_test_vectors(&mut post_pnr, &tb)?;
+    Ok(())
+}
+
+fn run_sim_cpu(
+    netlist_path: &std::path::Path,
+    reset_cycles: u32,
+    cycles: u32,
+    ideal: bool,
+    cli: &Cli,
+) -> Result<()> {
+    let json_str = std::fs::read_to_string(netlist_path)?;
+    let nl = netlist::parse_yosys_json(&json_str)?;
+    let celllib = celllib::CellLibrary::new();
+    println!(
+        "netlist '{}': {} cells, {} nets",
+        nl.top_module,
+        nl.cells.len(),
+        nl.nets.len()
+    );
+
+    let mut cpu_sim = if ideal {
+        println!("mode: ideal routing (netlist-level simulation, no PnR)");
+        sim::redstone::PostPnrSim::new_ideal(&nl, &celllib)?
+    } else {
+        let (placement, routing) = do_pnr(&nl, cli)?;
+        println!(
+            "PnR: {} wires, {} failed nets",
+            routing.wires.len(),
+            routing.stats.failed_nets
+        );
+        sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing)?
+    };
+
+    let report = sim::cpu_harness::run(&mut cpu_sim, reset_cycles, cycles)?;
+    println!(
+        "ran {} cycles, {} writes to 0x3fc, trap={}",
+        report.cycles_run,
+        report.writes_to_3fc.len(),
+        report.trap
+    );
+    if let (Some(first), Some(last)) = (report.writes_to_3fc.first(), report.writes_to_3fc.last())
+    {
+        println!("write sequence: {:#x} .. {:#x}", first, last);
+    }
+
+    if report.pass() {
+        println!("CHECK PASS: incrementing write sequence verified");
+        Ok(())
+    } else {
+        println!("CHECK FAIL");
+        std::process::exit(1);
+    }
+}
+
+fn run_sim_mc(
+    netlist_path: &std::path::Path,
+    testbench_path: &std::path::Path,
+    settle_ticks: u32,
+    cli: &Cli,
+) -> Result<()> {
+    let json_str = std::fs::read_to_string(netlist_path)?;
+    let nl = netlist::parse_yosys_json(&json_str)?;
+    let celllib = celllib::CellLibrary::new();
+    let (placement, routing) = do_pnr(&nl, cli)?;
+    if routing.stats.failed_nets > 0 {
+        anyhow::bail!(
+            "{} nets failed to route — refusing to simulate a broken schematic",
+            routing.stats.failed_nets
+        );
+    }
+
+    let schem_path = std::env::temp_dir().join(format!(
+        "{}_simmc.schem",
+        nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_")
+    ));
+    let schem_origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
+    println!("exported {} for MCHPRS", schem_path.display());
+
+    let mut mc = sim::mc::McSim::load(&schem_path)?;
+    let violations = sim::mc::verify_physical(&mc, &routing, schem_origin);
+    if violations > 0 {
+        println!("WARNING: {} physical violations in routed paths", violations);
+    }
+    println!(
+        "MCHPRS world loaded: {} inputs, {} outputs",
+        mc.input_names().len(),
+        mc.output_names().len()
+    );
+
+    let tb = sim::parse_test_vectors(testbench_path)?;
+    let mut total = 0;
+    let mut passed = 0;
+
+    for (i, tv) in tb.vectors.iter().enumerate() {
+        let inputs: Vec<(&str, bool)> = tv.inputs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let expected: Vec<(&str, bool)> =
+            tv.expected.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+
+        let (pass, results) =
+            mc.run_test_vector(&inputs, &expected, tb.clock.as_deref(), settle_ticks)?;
+        total += 1;
+        if pass {
+            passed += 1;
+        }
+
+        let status = if pass { "PASS" } else { "FAIL" };
+        let in_str: Vec<String> = tv
+            .inputs
+            .iter()
+            .map(|(n, v)| format!("{}={}", n, *v as u8))
+            .collect();
+        let out_str: Vec<String> = results
+            .iter()
+            .map(|(n, exp, act)| {
+                if exp == act {
+                    format!("{}={}", n, *act as u8)
+                } else {
+                    format!("{}={} (expected {})", n, *act as u8, *exp as u8)
+                }
+            })
+            .collect();
+        println!(
+            "  [{}] #{}: {} -> {}",
+            status,
+            i,
+            in_str.join(" "),
+            out_str.join(" ")
+        );
+    }
+
+    println!("{}/{} passed (in MCHPRS)", passed, total);
+    if passed < total {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_test_vectors(post_pnr: &mut sim::redstone::PostPnrSim, tb: &sim::Testbench) -> Result<()> {
+    let mut total = 0;
+    let mut passed = 0;
+
+    for (i, tv) in tb.vectors.iter().enumerate() {
+        let inputs: Vec<(&str, bool)> = tv.inputs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let expected: Vec<(&str, bool)> =
+            tv.expected.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+
+        let (pass, results) = post_pnr.run_test_vector(&inputs, &expected, tb.clock.as_deref())?;
+        total += 1;
+        if pass {
+            passed += 1;
+        }
+
+        let status = if pass { "PASS" } else { "FAIL" };
+        let in_str: Vec<String> = tv
+            .inputs
+            .iter()
+            .map(|(n, v)| format!("{}={}", n, *v as u8))
+            .collect();
+        let out_str: Vec<String> = results
+            .iter()
+            .map(|(n, exp, act)| {
+                if exp == act {
+                    format!("{}={}", n, *act as u8)
+                } else {
+                    format!("{}={} (expected {})", n, *act as u8, *exp as u8)
+                }
+            })
+            .collect();
+        println!(
+            "  [{}] #{}: {} -> {}",
+            status,
+            i,
+            in_str.join(" "),
+            out_str.join(" ")
+        );
+    }
+
+    println!("{}/{} passed", passed, total);
+    if passed < total {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_full_test(
+    verilog_path: &std::path::Path,
+    testbench_v: Option<&std::path::Path>,
+    testbench_tv: Option<&std::path::Path>,
+    cli: &Cli,
+) -> Result<()> {
+    let dir = verilog_path.parent().unwrap_or(std::path::Path::new("."));
+    let stem = verilog_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("design");
+
+    // 1. Pre-synth simulation
+    if let Some(tb) = testbench_v {
+        println!("=== Stage 1: Pre-synth simulation ===");
+        let status = std::process::Command::new("iverilog")
+            .args(["-o", &format!("{}/{}_pre", dir.display(), stem)])
+            .arg(verilog_path)
+            .arg(tb)
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("iverilog compilation failed");
+        }
+        let output = std::process::Command::new("vvp")
+            .arg(format!("{}/{}_pre", dir.display(), stem))
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        print!("{}", stdout);
+        if stdout.contains("FAIL") || !output.status.success() {
+            anyhow::bail!("pre-synth simulation failed");
+        }
+    } else {
+        println!("=== Stage 1: Pre-synth simulation (skipped, no --testbench-v) ===");
+    }
+
+    // 2. Synthesis
+    println!("\n=== Stage 2: Synthesis ===");
+    let synth_json = format!("{}/{}_synth.json", dir.display(), stem);
+    let synth_v = format!("{}/{}_synth.v", dir.display(), stem);
+    let yosys_cmd = format!(
+        "read_verilog {}; synth -top {}; dfflegalize -cell $_DFF_P_ 01; abc -g AND,NAND,OR,NOR,XOR,MUX; clean; write_json {}; write_verilog -noattr {}",
+        verilog_path.display(), stem, synth_json, synth_v
+    );
+    let status = std::process::Command::new("yosys")
+        .args(["-p", &yosys_cmd])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("yosys synthesis failed");
+    }
+    println!("synthesized -> {}", synth_json);
+
+    // 3. Post-synth simulation
+    if let Some(tb) = testbench_v {
+        println!("\n=== Stage 3: Post-synth simulation ===");
+        let status = std::process::Command::new("iverilog")
+            .args(["-o", &format!("{}/{}_post", dir.display(), stem)])
+            .arg(&synth_v)
+            .arg(tb)
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("post-synth iverilog compilation failed");
+        }
+        let output = std::process::Command::new("vvp")
+            .arg(format!("{}/{}_post", dir.display(), stem))
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        print!("{}", stdout);
+        if stdout.contains("FAIL") || !output.status.success() {
+            anyhow::bail!("post-synth simulation failed");
+        }
+    } else {
+        println!("\n=== Stage 3: Post-synth simulation (skipped) ===");
+    }
+
+    // 4. PNR
+    println!("\n=== Stage 4: Place and Route ===");
+    let json_str = std::fs::read_to_string(&synth_json)?;
+    let nl = netlist::parse_yosys_json(&json_str)?;
+    println!("netlist: {} cells, {} nets", nl.cells.len(), nl.nets.len());
+
+    let celllib = celllib::CellLibrary::new();
+    let (placement, routing) = do_pnr(&nl, cli)?;
+    println!(
+        "placed {} cells, routed {} wires ({} failed)",
+        placement.cell_positions.len(),
+        routing.wires.len(),
+        routing.stats.failed_nets
+    );
+
+    let schem_path = format!("{}/{}.schem", dir.display(), stem);
+    export::export_schem(
+        std::path::Path::new(&schem_path),
+        &nl,
+        &celllib,
+        &placement,
+        &routing,
+    )?;
+    println!("wrote {}", schem_path);
+
+    // 5. Post-PNR simulation
+    if let Some(tb_path) = testbench_tv {
+        println!("\n=== Stage 5: Post-PNR simulation ===");
+        let tb = sim::parse_test_vectors(tb_path)?;
+        let mut post_pnr = sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing)?;
+
+        let failures = post_pnr.routing_failures();
+        if !failures.is_empty() {
+            println!(
+                "  WARNING: {} nets with failed routes: {:?}",
+                failures.len(),
+                failures
+            );
+        }
+
+        run_test_vectors(&mut post_pnr, &tb)?;
+    } else {
+        println!("\n=== Stage 5: Post-PNR simulation (skipped, no --testbench) ===");
+    }
+
+    println!("\n=== All stages complete ===");
+    Ok(())
+}

@@ -1,0 +1,12 @@
+# Test vectors for 1-bit full adder
+# Format: inputs | expected outputs
+inputs: a b cin
+outputs: sum cout
+0 0 0 | 0 0
+0 0 1 | 1 0
+0 1 0 | 1 0
+0 1 1 | 0 1
+1 0 0 | 1 0
+1 0 1 | 0 1
+1 1 0 | 0 1
+1 1 1 | 1 1

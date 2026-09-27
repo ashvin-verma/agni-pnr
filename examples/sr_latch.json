@@ -1,0 +1,32 @@
+{
+  "modules": {
+    "sr_latch": {
+      "ports": {
+        "S": { "direction": "input",  "bits": [2] },
+        "R": { "direction": "input",  "bits": [3] },
+        "Q": { "direction": "output", "bits": [4] },
+        "Qn": { "direction": "output", "bits": [5] }
+      },
+      "cells": {
+        "nor0": {
+          "type": "$_NOR_",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": { "A": [2], "B": [5], "Y": [4] },
+          "parameters": {}
+        },
+        "nor1": {
+          "type": "$_NOR_",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": { "A": [3], "B": [4], "Y": [5] },
+          "parameters": {}
+        }
+      },
+      "netnames": {
+        "S":  { "bits": [2] },
+        "R":  { "bits": [3] },
+        "Q":  { "bits": [4] },
+        "Qn": { "bits": [5] }
+      }
+    }
+  }
+}

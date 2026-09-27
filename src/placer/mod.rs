@@ -1,0 +1,1016 @@
+use std::collections::HashMap;
+
+use anyhow::{bail, Result};
+
+use crate::celllib::{CellDef, CellLibrary, Pos3};
+use crate::netlist::{CellId, Netlist};
+
+const MIN_CELL_SPACING: i32 = 2;
+const DETAIL_PASSES: usize = 3;
+/// Spacing between top-level port bits on the I/O row. Wider than cell
+/// spacing: every port net funnels through this one row, and pitch is
+/// the row's routing capacity.
+fn port_pitch() -> i32 {
+    std::env::var("AGNI_PORT_PITCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4)
+}
+const TOP_LEVEL_PORT_CELL_ID: CellId = u32::MAX;
+
+/// z coordinate of the top-level port row. Must leave enough corridor to
+/// the first cell row (z=0) that port pin-access stubs (z±1) and cell pin
+/// stubs (z±1) can never sit within cardinal isolation distance of each
+/// other.
+pub const PORT_ROW_Z: i32 = -5;
+
+#[derive(Debug, Clone)]
+pub struct Placement {
+    pub cell_positions: HashMap<CellId, Pos3>,
+    pub port_positions: HashMap<String, Pos3>,
+    pub probe_positions: Vec<(String, Pos3)>,
+}
+
+pub struct PlacerConfig {
+    pub chunk_size: i32,
+    pub max_chunks_x: i32,
+    pub max_chunks_z: i32,
+    pub row_height: i32,
+    pub cell_spacing_x: i32,
+    pub cell_spacing_z: i32,
+}
+
+impl Default for PlacerConfig {
+    fn default() -> Self {
+        let envi = |k: &str, d: i32| {
+            std::env::var(k)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(d)
+        };
+        Self {
+            chunk_size: 16,
+            max_chunks_x: 4,
+            max_chunks_z: 4,
+            row_height: 4,
+            // Wider than the historical 4: under the physical isolation
+            // rules a routed wire reserves a 3-wide corridor, so tight
+            // channels saturate and nets flood-fail near the port row.
+            // At 8, the 40-70 cell designs route cleanly (see run_suite).
+            cell_spacing_x: envi("AGNI_SPACING_X", 8),
+            cell_spacing_z: envi("AGNI_SPACING_Z", 8),
+        }
+    }
+}
+
+pub struct AnnealConfig {
+    pub initial_temp: f64,
+    pub cooling_rate: f64,
+    pub min_temp: f64,
+    pub moves_per_step: usize,
+    pub max_displacement: i32,
+    pub seed: u64,
+}
+
+impl Default for AnnealConfig {
+    fn default() -> Self {
+        Self {
+            initial_temp: 1000.0,
+            cooling_rate: 0.995,
+            min_temp: 0.01,
+            moves_per_step: 10,
+            max_displacement: 8,
+            seed: 42,
+        }
+    }
+}
+
+/// Simple row-based placer — baseline.
+/// Placement area in blocks. Uses the configured chunk area, auto-grown
+/// when the design cannot fit at ~40% utilization (or the port row is
+/// wider than the area). Grown sizes are rounded up to whole chunks.
+pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) -> (i32, i32) {
+    let spacing_x = config.cell_spacing_x.max(MIN_CELL_SPACING);
+    let spacing_z = config.cell_spacing_z.max(MIN_CELL_SPACING);
+
+    let mut footprint: i64 = 0;
+    for cell in &netlist.cells {
+        let def = cell_def_for(celllib, &cell.cell_type);
+        footprint += i64::from(def.width + spacing_x) * i64::from(def.depth + spacing_z);
+    }
+    let port_bits: i64 = netlist
+        .ports
+        .iter()
+        .map(|p| p.net_ids.len().max(1) as i64)
+        .sum();
+    let port_span = (port_bits * i64::from(port_pitch()) + 4) as i32;
+
+    let target = footprint * 10 / 3; // ~30% utilization for routing channels
+    let cfg_x = config.max_chunks_x * config.chunk_size;
+    let cfg_z = config.max_chunks_z * config.chunk_size;
+
+    let round_chunk = |v: i32| ((v + config.chunk_size - 1) / config.chunk_size) * config.chunk_size;
+
+    let side = (target as f64).sqrt().ceil() as i32;
+    let need_x = round_chunk(side.max(port_span).max(cfg_x));
+    let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z));
+
+    if need_x > cfg_x || need_z > cfg_z {
+        log::info!(
+            "placement area auto-grown from {}x{} to {}x{} blocks ({} cells, {} port bits)",
+            cfg_x, cfg_z, need_x, need_z, netlist.cells.len(), port_bits
+        );
+    }
+    (need_x, need_z)
+}
+
+pub fn place(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) -> Result<Placement> {
+    let mut cell_positions = HashMap::new();
+    let mut port_positions = HashMap::new();
+    let mut probe_positions = Vec::new();
+
+    let mut cursor_x: i32 = 0;
+    let mut cursor_z: i32 = 0;
+    let mut row_max_depth: i32 = 0;
+    let (max_x, _) = effective_area(netlist, celllib, config);
+
+    for cell in &netlist.cells {
+        let celldef = cell_def_for(celllib, &cell.cell_type);
+
+        if cursor_x + celldef.width > max_x {
+            cursor_z += row_max_depth + config.cell_spacing_z;
+            cursor_x = 0;
+            row_max_depth = 0;
+        }
+
+        let pos = Pos3::new(cursor_x, 0, cursor_z);
+        cell_positions.insert(cell.id, pos);
+
+        if cell.cell_type == "$_PROBE_" {
+            probe_positions.push((cell.name.clone(), pos));
+        }
+
+        row_max_depth = row_max_depth.max(celldef.depth);
+        cursor_x += celldef.width + config.cell_spacing_x;
+    }
+
+    // one physical position per port BIT — multi-bit ports use the same
+    // "name[i]" endpoint names the netlist parser assigns
+    let mut port_x = 0;
+    for port in &netlist.ports {
+        let multi_bit = port.net_ids.len() > 1;
+        for bit_idx in 0..port.net_ids.len().max(1) {
+            let endpoint_name = if multi_bit {
+                format!("{}[{}]", port.name, bit_idx)
+            } else {
+                port.name.clone()
+            };
+            // Port row sits at z=-5, leaving a 4-row I/O corridor
+            // (z=-4..-1) between ports and the first cell row (z=0). The
+            // corridor must be wide enough that a port's pin-access stubs
+            // (z-1/z+1) can never adjoin a cell pin's stubs — at z=-2 the
+            // two stub sets met in the single z=-1 row and either shorted
+            // (pre-isolation-fix) or sealed every pin (post-fix).
+            port_positions.insert(endpoint_name, Pos3::new(port_x, 0, PORT_ROW_Z));
+            port_x += port_pitch();
+        }
+    }
+
+    log::info!(
+        "placed {} cells ({} probes), bounding box: {}x x {}z",
+        cell_positions.len(),
+        probe_positions.len(),
+        cursor_x,
+        cursor_z + row_max_depth
+    );
+
+    Ok(Placement {
+        cell_positions,
+        port_positions,
+        probe_positions,
+    })
+}
+
+/// Simulated annealing placer — optimize HPWL globally, then legalize and detail-place.
+pub fn place_annealing(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    config: &PlacerConfig,
+    anneal: &AnnealConfig,
+) -> Result<Placement> {
+    let mut placement = place(netlist, celllib, config)?;
+    let mut state = PlacementState::build(netlist, celllib, &placement, config)?;
+
+    log::info!("placer hpwl: initial = {}", state.total_hpwl);
+
+    // Canonicalize the initial placement into rows, then anneal over
+    // row-slot permutations. Every state the annealer visits is legal by
+    // construction, so no lossy end-of-flow legalization is needed and
+    // the reported HPWL is the HPWL we actually route against.
+    let mut rng = SimpleRng::new(anneal.seed);
+    let mut rows = legalize_rows(&mut state)?;
+    log::info!("placer hpwl: post-initial-legalize = {}", state.total_hpwl);
+
+    let max_depth = state.cells.iter().map(|cell| cell.depth).max().unwrap_or(1);
+    let row_pitch = max_depth + state.spacing_z;
+    run_slot_anneal(&mut state, &mut rows, row_pitch, anneal, &mut rng);
+    log::info!("placer hpwl: post-anneal = {}", state.total_hpwl);
+
+    detail_place(&mut state, &mut rows);
+    log::info!("placer hpwl: post-detail = {}", state.total_hpwl);
+
+    placement.cell_positions = state.to_cell_position_map();
+    rebuild_probe_positions(
+        netlist,
+        &placement.cell_positions,
+        &mut placement.probe_positions,
+    );
+
+    Ok(placement)
+}
+
+#[derive(Clone, Copy)]
+struct CellData {
+    id: CellId,
+    width: i32,
+    depth: i32,
+}
+
+#[derive(Clone, Copy)]
+enum NetEndpoint {
+    Cell { cell_idx: usize, offset: Pos3 },
+    Port { pos: Pos3 },
+}
+
+#[derive(Clone, Copy, Default)]
+struct NetBBox {
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+}
+
+impl NetBBox {
+    fn hpwl(self) -> i32 {
+        (self.max_x - self.min_x) + (self.max_z - self.min_z)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NetUpdate {
+    net_idx: usize,
+    bbox: NetBBox,
+    hpwl: i32,
+}
+
+struct PlacementState {
+    cells: Vec<CellData>,
+    anchor_positions: Vec<(i32, i32)>,
+    positions: Vec<(i32, i32)>,
+    nets: Vec<Vec<NetEndpoint>>,
+    cell_to_nets: Vec<Vec<usize>>,
+    net_bboxes: Vec<NetBBox>,
+    net_hpwl: Vec<i32>,
+    total_hpwl: i64,
+    net_marks: Vec<u32>,
+    mark_epoch: u32,
+    max_x: i32,
+    max_z: i32,
+    spacing_x: i32,
+    spacing_z: i32,
+}
+
+impl PlacementState {
+    fn build(
+        netlist: &Netlist,
+        celllib: &CellLibrary,
+        placement: &Placement,
+        config: &PlacerConfig,
+    ) -> Result<Self> {
+        let (max_x, max_z) = effective_area(netlist, celllib, config);
+        let mut cell_index_by_id = HashMap::new();
+        let mut cells = Vec::with_capacity(netlist.cells.len());
+        let mut positions = Vec::with_capacity(netlist.cells.len());
+
+        for (cell_idx, cell) in netlist.cells.iter().enumerate() {
+            let celldef = cell_def_for(celllib, &cell.cell_type);
+            cell_index_by_id.insert(cell.id, cell_idx);
+            cells.push(CellData {
+                id: cell.id,
+                width: celldef.width,
+                depth: celldef.depth,
+            });
+
+            let pos = placement
+                .cell_positions
+                .get(&cell.id)
+                .copied()
+                .unwrap_or_else(|| Pos3::new(0, 0, 0));
+            positions.push(clamp_origin(
+                (pos.x, pos.z),
+                celldef.width,
+                celldef.depth,
+                max_x,
+                max_z,
+            ));
+        }
+
+        let mut nets = Vec::with_capacity(netlist.nets.len());
+        let mut cell_to_nets = vec![Vec::new(); netlist.cells.len()];
+        for (net_idx, net) in netlist.nets.iter().enumerate() {
+            let mut endpoints = Vec::with_capacity(1 + net.sinks.len());
+
+            if let Some(endpoint) = build_endpoint(
+                netlist,
+                celllib,
+                placement,
+                &cell_index_by_id,
+                net.driver.as_ref(),
+            ) {
+                if let NetEndpoint::Cell { cell_idx, .. } = endpoint {
+                    cell_to_nets[cell_idx].push(net_idx);
+                }
+                endpoints.push(endpoint);
+            }
+
+            for sink in &net.sinks {
+                if let Some(endpoint) =
+                    build_endpoint(netlist, celllib, placement, &cell_index_by_id, Some(sink))
+                {
+                    if let NetEndpoint::Cell { cell_idx, .. } = endpoint {
+                        cell_to_nets[cell_idx].push(net_idx);
+                    }
+                    endpoints.push(endpoint);
+                }
+            }
+
+            nets.push(endpoints);
+        }
+
+        let mut state = Self {
+            cells,
+            anchor_positions: positions.clone(),
+            positions,
+            nets,
+            cell_to_nets,
+            net_bboxes: vec![NetBBox::default(); netlist.nets.len()],
+            net_hpwl: vec![0; netlist.nets.len()],
+            total_hpwl: 0,
+            net_marks: vec![0; netlist.nets.len()],
+            mark_epoch: 1,
+            max_x,
+            max_z,
+            spacing_x: config.cell_spacing_x.max(MIN_CELL_SPACING),
+            spacing_z: config.cell_spacing_z.max(MIN_CELL_SPACING),
+        };
+        state.recompute_all_hpwl();
+        Ok(state)
+    }
+
+    fn recompute_all_hpwl(&mut self) {
+        self.total_hpwl = 0;
+        for net_idx in 0..self.nets.len() {
+            let bbox = compute_net_bbox(&self.nets[net_idx], &self.positions);
+            let hpwl = bbox.hpwl();
+            self.net_bboxes[net_idx] = bbox;
+            self.net_hpwl[net_idx] = hpwl;
+            self.total_hpwl += i64::from(hpwl);
+        }
+    }
+
+    fn collect_affected_nets(&mut self, cell_indices: &[usize], scratch: &mut Vec<usize>) {
+        scratch.clear();
+        self.mark_epoch = self.mark_epoch.wrapping_add(1);
+        if self.mark_epoch == 0 {
+            self.net_marks.fill(0);
+            self.mark_epoch = 1;
+        }
+
+        for &cell_idx in cell_indices {
+            for &net_idx in &self.cell_to_nets[cell_idx] {
+                if self.net_marks[net_idx] != self.mark_epoch {
+                    self.net_marks[net_idx] = self.mark_epoch;
+                    scratch.push(net_idx);
+                }
+            }
+        }
+    }
+
+    fn evaluate_delta(
+        &mut self,
+        cell_indices: &[usize],
+        affected_nets: &mut Vec<usize>,
+        updates: &mut Vec<NetUpdate>,
+    ) -> i64 {
+        self.collect_affected_nets(cell_indices, affected_nets);
+        updates.clear();
+
+        let mut delta = 0i64;
+        for &net_idx in affected_nets.iter() {
+            let bbox = compute_net_bbox(&self.nets[net_idx], &self.positions);
+            let hpwl = bbox.hpwl();
+            delta += i64::from(hpwl - self.net_hpwl[net_idx]);
+            updates.push(NetUpdate {
+                net_idx,
+                bbox,
+                hpwl,
+            });
+        }
+        delta
+    }
+
+    fn commit_updates(&mut self, updates: &[NetUpdate], delta: i64) {
+        for update in updates {
+            self.net_bboxes[update.net_idx] = update.bbox;
+            self.net_hpwl[update.net_idx] = update.hpwl;
+        }
+        self.total_hpwl += delta;
+    }
+
+    fn to_cell_position_map(&self) -> HashMap<CellId, Pos3> {
+        let mut positions = HashMap::with_capacity(self.cells.len());
+        for (cell, &(x, z)) in self.cells.iter().zip(&self.positions) {
+            positions.insert(cell.id, Pos3::new(x, 0, z));
+        }
+        positions
+    }
+}
+
+/// Repack a row left-to-right and write the resulting positions.
+fn repack_row(state: &mut PlacementState, row: &[usize], row_z: i32) {
+    let mut cursor = 0i32;
+    for &cell_idx in row {
+        state.positions[cell_idx] = (cursor, row_z);
+        cursor += state.cells[cell_idx].width + state.spacing_x;
+    }
+}
+
+/// Total packed width of a row (end of last cell, without trailing spacing).
+fn row_width(state: &PlacementState, row: &[usize]) -> i32 {
+    let mut cursor = 0i32;
+    for (i, &cell_idx) in row.iter().enumerate() {
+        if i > 0 {
+            cursor += state.spacing_x;
+        }
+        cursor += state.cells[cell_idx].width;
+    }
+    cursor
+}
+
+/// Anneal over row-slot permutations: swap two cells (within or across
+/// rows) or relocate a cell to another row position. Rows are repacked
+/// left-to-right after each move, so every visited state is legal.
+fn run_slot_anneal(
+    state: &mut PlacementState,
+    rows: &mut Vec<Vec<usize>>,
+    row_pitch: i32,
+    anneal: &AnnealConfig,
+    rng: &mut SimpleRng,
+) {
+    let n_cells = state.cells.len();
+    if n_cells < 2 || rows.is_empty() {
+        return;
+    }
+
+    // cell index -> (row, slot) lookup, kept in sync with `rows`
+    let mut cell_slot: Vec<(usize, usize)> = vec![(0, 0); n_cells];
+    for (r, row) in rows.iter().enumerate() {
+        for (s, &cell_idx) in row.iter().enumerate() {
+            cell_slot[cell_idx] = (r, s);
+        }
+    }
+
+    let mut temp = anneal.initial_temp;
+    let mut accepted = 0u64;
+    let mut total = 0u64;
+    let mut best_hpwl = state.total_hpwl;
+    let mut best_positions = state.positions.clone();
+    let mut best_rows = rows.clone();
+    let mut affected_nets = Vec::new();
+    let mut updates = Vec::new();
+    let mut saved_positions: Vec<(usize, (i32, i32))> = Vec::new();
+
+    // scale effort with design size (~50-100 total moves per cell)
+    let moves_per_step = anneal.moves_per_step.max(n_cells / 25);
+
+    let total_steps = if anneal.cooling_rate < 1.0 && anneal.initial_temp > anneal.min_temp {
+        ((anneal.min_temp / anneal.initial_temp).ln() / anneal.cooling_rate.ln()).ceil() as u64
+    } else {
+        1
+    };
+    let mut step: u64 = 0;
+    let heartbeat = (total_steps / 10).max(1);
+
+    while temp > anneal.min_temp {
+        step += 1;
+        if step % heartbeat == 0 {
+            log::info!(
+                "slot anneal {}%: hpwl = {}, temp = {:.2}",
+                step * 100 / total_steps.max(1),
+                state.total_hpwl,
+                temp
+            );
+        }
+        for _ in 0..moves_per_step {
+            total += 1;
+
+            let a = rng.next_usize(n_cells);
+            let b = distinct_index(rng, n_cells, a);
+            let (row_a, slot_a) = cell_slot[a];
+            let (row_b, slot_b) = cell_slot[b];
+
+            let relocate = row_a != row_b && rng.next_f64() < 0.3;
+
+            // snapshot positions of every cell in the affected rows
+            saved_positions.clear();
+            for &r in &[row_a, row_b] {
+                for &cell_idx in &rows[r] {
+                    saved_positions.push((cell_idx, state.positions[cell_idx]));
+                }
+                if row_a == row_b {
+                    break;
+                }
+            }
+
+            // apply the move to the row structure
+            if relocate {
+                // move cell a from row_a into row_b at slot_b
+                let cell = rows[row_a].remove(slot_a);
+                rows[row_b].insert(slot_b, cell);
+            } else {
+                // swap the two slots
+                if row_a == row_b {
+                    rows[row_a].swap(slot_a, slot_b);
+                } else {
+                    let tmp = rows[row_a][slot_a];
+                    rows[row_a][slot_a] = rows[row_b][slot_b];
+                    rows[row_b][slot_b] = tmp;
+                }
+            }
+
+            // repack and check horizontal fit
+            let fits = {
+                let mut ok = row_width(state, &rows[row_a]) <= state.max_x;
+                if ok && row_a != row_b {
+                    ok = row_width(state, &rows[row_b]) <= state.max_x;
+                }
+                ok
+            };
+
+            let mut rollback = !fits;
+            let mut delta = 0i64;
+
+            if fits {
+                repack_row(state, &rows[row_a].clone(), row_a as i32 * row_pitch);
+                if row_a != row_b {
+                    repack_row(state, &rows[row_b].clone(), row_b as i32 * row_pitch);
+                }
+
+                // only cells whose position actually changed affect nets
+                // (equal-width swaps move just the two swapped cells)
+                let moved: Vec<usize> = saved_positions
+                    .iter()
+                    .filter(|&&(c, old)| state.positions[c] != old)
+                    .map(|&(c, _)| c)
+                    .collect();
+                delta = state.evaluate_delta(&moved, &mut affected_nets, &mut updates);
+                if delta <= 0 || rng.next_f64() < (-(delta as f64) / temp).exp() {
+                    state.commit_updates(&updates, delta);
+                    accepted += 1;
+                } else {
+                    rollback = true;
+                }
+            }
+
+            if rollback {
+                // undo row structure change
+                if relocate {
+                    let cell = rows[row_b].remove(slot_b);
+                    rows[row_a].insert(slot_a, cell);
+                } else if row_a == row_b {
+                    rows[row_a].swap(slot_a, slot_b);
+                } else {
+                    let tmp = rows[row_a][slot_a];
+                    rows[row_a][slot_a] = rows[row_b][slot_b];
+                    rows[row_b][slot_b] = tmp;
+                }
+                for &(cell_idx, pos) in &saved_positions {
+                    state.positions[cell_idx] = pos;
+                }
+            } else {
+                // resync slot lookup for the touched rows
+                for &r in &[row_a, row_b] {
+                    for (s, &cell_idx) in rows[r].iter().enumerate() {
+                        cell_slot[cell_idx] = (r, s);
+                    }
+                    if row_a == row_b {
+                        break;
+                    }
+                }
+                if state.total_hpwl < best_hpwl {
+                    best_hpwl = state.total_hpwl;
+                    best_positions.clone_from(&state.positions);
+                    best_rows.clone_from(rows);
+                }
+            }
+        }
+
+        temp *= anneal.cooling_rate;
+    }
+
+    state.positions = best_positions;
+    *rows = best_rows;
+    state.recompute_all_hpwl();
+
+    let accept_rate = if total == 0 {
+        0.0
+    } else {
+        accepted as f64 / total as f64
+    };
+    log::info!("slot annealing accept rate = {:.1}%", accept_rate * 100.0);
+}
+
+fn legalize_rows(state: &mut PlacementState) -> Result<Vec<Vec<usize>>> {
+    if state.cells.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let max_depth = state.cells.iter().map(|cell| cell.depth).max().unwrap_or(1);
+    let row_pitch = max_depth + state.spacing_z;
+    let available_rows = row_count(state.max_z, max_depth, row_pitch);
+    if available_rows == 0 {
+        bail!("placement area has no legal rows");
+    }
+
+    let min_rows = minimum_row_count(state);
+    let annealed_positions = state.positions.clone();
+
+    for num_rows in min_rows..=available_rows {
+        state.positions.clone_from(&annealed_positions);
+        if let Some(rows) = try_legalize_rows(state, row_pitch, num_rows) {
+            state.recompute_all_hpwl();
+            let legal = placement_is_legal(state);
+            debug_assert!(
+                legal,
+                "legalizer produced overlapping or out-of-bounds cells"
+            );
+            if !legal {
+                bail!("legalizer produced overlapping or out-of-bounds cells");
+            }
+            return Ok(rows);
+        }
+    }
+
+    bail!("legalizer could not place all cells within bounds")
+}
+
+fn try_legalize_rows(
+    state: &mut PlacementState,
+    row_pitch: i32,
+    num_rows: usize,
+) -> Option<Vec<Vec<usize>>> {
+    // Process cells in annealed-x order so left-to-right packing shifts
+    // each cell minimally from where the annealer put it.
+    let annealed: Vec<(i32, i32)> = state.positions.clone();
+    let mut order: Vec<usize> = (0..state.cells.len()).collect();
+    order.sort_by_key(|&cell_idx| (annealed[cell_idx].0, annealed[cell_idx].1, cell_idx));
+
+    let mut rows = vec![Vec::new(); num_rows];
+    let mut next_x = vec![0; num_rows];
+
+    for cell_idx in order {
+        let cell = state.cells[cell_idx];
+        let (annealed_x, annealed_z) = annealed[cell_idx];
+        let max_origin_x = max_origin(state.max_x, cell.width);
+        let mut best: Option<(usize, i32, i32)> = None;
+
+        for row_idx in 0..num_rows {
+            let row_z = row_idx as i32 * row_pitch;
+            if row_z + cell.depth > state.max_z {
+                continue;
+            }
+
+            // Pack densely at the row's current right edge. Honouring the
+            // annealed x here (max(next_x, target_x)) leaves gaps whenever a
+            // cell's annealed x runs ahead of the row fill; those gaps
+            // inflate every row's fill to the area's right edge and waste the
+            // bulk of the placement area, so a design near capacity (picorv32:
+            // 11.5k cells) reports every row "full" long before its packed
+            // width is used up and legalization fails spuriously. Packing at
+            // next_x keeps the annealed ORDER (cells are processed in
+            // annealed-x order) without the gaps; the annealer re-optimizes
+            // exact x afterward.
+            let candidate_x = next_x[row_idx];
+            if candidate_x > max_origin_x {
+                continue;
+            }
+
+            // minimize total displacement from the annealed spot
+            let displacement = (candidate_x - annealed_x).abs() + (row_z - annealed_z).abs();
+
+            match best {
+                None => best = Some((row_idx, candidate_x, displacement)),
+                Some((_, _, best_disp)) => {
+                    if displacement < best_disp {
+                        best = Some((row_idx, candidate_x, displacement));
+                    }
+                }
+            }
+        }
+
+        let Some((row_idx, x, _)) = best else {
+            return None;
+        };
+
+        let row_z = row_idx as i32 * row_pitch;
+        state.positions[cell_idx] = (x, row_z);
+        rows[row_idx].push(cell_idx);
+        next_x[row_idx] = x + cell.width + state.spacing_x;
+    }
+
+    Some(rows)
+}
+
+fn detail_place(state: &mut PlacementState, rows: &mut [Vec<usize>]) {
+    if rows.is_empty() {
+        return;
+    }
+
+    let mut affected_nets = Vec::new();
+    let mut updates = Vec::new();
+
+    for _ in 0..DETAIL_PASSES {
+        let mut improved = false;
+
+        for row in rows.iter_mut() {
+            if row.len() < 2 {
+                continue;
+            }
+
+            let mut idx = 0;
+            while idx + 1 < row.len() {
+                if try_adjacent_swap(state, row, idx, &mut affected_nets, &mut updates) {
+                    improved = true;
+                    idx = idx.saturating_sub(1);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        if !improved {
+            break;
+        }
+    }
+
+    debug_assert!(placement_is_legal(state), "detail placement broke legality");
+}
+
+fn try_adjacent_swap(
+    state: &mut PlacementState,
+    row: &mut [usize],
+    idx: usize,
+    affected_nets: &mut Vec<usize>,
+    updates: &mut Vec<NetUpdate>,
+) -> bool {
+    let a = row[idx];
+    let b = row[idx + 1];
+    let old_a = state.positions[a];
+    let old_b = state.positions[b];
+    let cell_a = state.cells[a];
+    let cell_b = state.cells[b];
+
+    if !origin_within_bounds(old_b, cell_a, state.max_x, state.max_z)
+        || !origin_within_bounds(old_a, cell_b, state.max_x, state.max_z)
+    {
+        return false;
+    }
+
+    if idx > 0 {
+        let left = row[idx - 1];
+        let left_end = state.positions[left].0 + state.cells[left].width + state.spacing_x;
+        if left_end > old_a.0 {
+            return false;
+        }
+    }
+
+    if old_a.0 + cell_b.width + state.spacing_x > old_b.0 {
+        return false;
+    }
+
+    if idx + 2 < row.len() {
+        let right = row[idx + 2];
+        let right_x = state.positions[right].0;
+        if old_b.0 + cell_a.width + state.spacing_x > right_x {
+            return false;
+        }
+    }
+
+    state.positions[a] = old_b;
+    state.positions[b] = old_a;
+
+    let delta = state.evaluate_delta(&[a, b], affected_nets, updates);
+    if delta < 0 {
+        state.commit_updates(updates, delta);
+        row.swap(idx, idx + 1);
+        true
+    } else {
+        state.positions[a] = old_a;
+        state.positions[b] = old_b;
+        false
+    }
+}
+
+fn rebuild_probe_positions(
+    netlist: &Netlist,
+    cell_positions: &HashMap<CellId, Pos3>,
+    probe_positions: &mut Vec<(String, Pos3)>,
+) {
+    probe_positions.clear();
+    for cell in &netlist.cells {
+        if cell.cell_type == "$_PROBE_" {
+            if let Some(pos) = cell_positions.get(&cell.id) {
+                probe_positions.push((cell.name.clone(), *pos));
+            }
+        }
+    }
+}
+
+fn build_endpoint(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    placement: &Placement,
+    cell_index_by_id: &HashMap<CellId, usize>,
+    endpoint: Option<&(CellId, String)>,
+) -> Option<NetEndpoint> {
+    let (cell_id, port_name) = endpoint?;
+    if *cell_id == TOP_LEVEL_PORT_CELL_ID {
+        return placement
+            .port_positions
+            .get(port_name)
+            .copied()
+            .map(|pos| NetEndpoint::Port { pos });
+    }
+
+    let cell_idx = *cell_index_by_id.get(cell_id)?;
+    let cell = netlist.cells.iter().find(|cell| cell.id == *cell_id)?;
+    let celldef = cell_def_for(celllib, &cell.cell_type);
+    let port = celldef.ports.iter().find(|port| port.name == *port_name)?;
+    Some(NetEndpoint::Cell {
+        cell_idx,
+        offset: port.position,
+    })
+}
+
+fn compute_net_bbox(net: &[NetEndpoint], positions: &[(i32, i32)]) -> NetBBox {
+    if net.is_empty() {
+        return NetBBox::default();
+    }
+
+    let mut min_x = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut min_z = i32::MAX;
+    let mut max_z = i32::MIN;
+
+    for endpoint in net {
+        let (x, z) = match endpoint {
+            NetEndpoint::Cell { cell_idx, offset } => {
+                let origin = positions[*cell_idx];
+                (origin.0 + offset.x, origin.1 + offset.z)
+            }
+            NetEndpoint::Port { pos } => (pos.x, pos.z),
+        };
+
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+    }
+
+    NetBBox {
+        min_x,
+        max_x,
+        min_z,
+        max_z,
+    }
+}
+
+fn placement_is_legal(state: &PlacementState) -> bool {
+    for (idx, &(x, z)) in state.positions.iter().enumerate() {
+        let cell = state.cells[idx];
+        if x < 0 || z < 0 || x + cell.width > state.max_x || z + cell.depth > state.max_z {
+            return false;
+        }
+    }
+
+    for a in 0..state.cells.len() {
+        let (ax, az) = state.positions[a];
+        let cell_a = state.cells[a];
+        for b in (a + 1)..state.cells.len() {
+            let (bx, bz) = state.positions[b];
+            let cell_b = state.cells[b];
+            let x_overlap = ax < bx + cell_b.width + state.spacing_x
+                && bx < ax + cell_a.width + state.spacing_x;
+            let z_overlap = az < bz + cell_b.depth + state.spacing_z
+                && bz < az + cell_a.depth + state.spacing_z;
+            if x_overlap && z_overlap {
+                return false;
+            }
+        }
+    }
+
+    true
+}
+
+fn cell_def_for<'a>(celllib: &'a CellLibrary, cell_type: &str) -> &'a CellDef {
+    celllib.get(cell_type).unwrap_or_else(|| {
+        log::warn!(
+            "no cell definition for '{}', using 1x1x1 placeholder",
+            cell_type
+        );
+        celllib.get("$_NOT_").unwrap()
+    })
+}
+
+fn clamp_origin(origin: (i32, i32), width: i32, depth: i32, max_x: i32, max_z: i32) -> (i32, i32) {
+    (
+        origin.0.clamp(0, max_origin(max_x, width)),
+        origin.1.clamp(0, max_origin(max_z, depth)),
+    )
+}
+
+fn origin_within_bounds(origin: (i32, i32), cell: CellData, max_x: i32, max_z: i32) -> bool {
+    origin.0 >= 0
+        && origin.1 >= 0
+        && origin.0 + cell.width <= max_x
+        && origin.1 + cell.depth <= max_z
+}
+
+fn max_origin(limit: i32, extent: i32) -> i32 {
+    (limit - extent).max(0)
+}
+
+fn row_count(max_z: i32, max_depth: i32, row_pitch: i32) -> usize {
+    if max_z <= 0 || max_depth <= 0 || row_pitch <= 0 || max_z < max_depth {
+        return 0;
+    }
+    ((max_z - max_depth) / row_pitch + 1) as usize
+}
+
+fn minimum_row_count(state: &PlacementState) -> usize {
+    if state.cells.is_empty() {
+        return 0;
+    }
+
+    let total_width: i32 = state
+        .cells
+        .iter()
+        .map(|cell| cell.width + state.spacing_x)
+        .sum();
+    ((total_width + state.max_x - 1) / state.max_x).max(1) as usize
+}
+
+fn distinct_index(rng: &mut SimpleRng, len: usize, first: usize) -> usize {
+    let candidate = rng.next_usize(len - 1);
+    if candidate >= first {
+        candidate + 1
+    } else {
+        candidate
+    }
+}
+
+struct SimpleRng {
+    state: u64,
+}
+
+impl SimpleRng {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: seed.wrapping_add(1),
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self
+            .state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn next_usize(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+
+    fn next_i32(&mut self, min: i32, max: i32) -> i32 {
+        let range = (max - min + 1) as u64;
+        min + (self.next_u64() % range) as i32
+    }
+}

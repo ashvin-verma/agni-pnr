@@ -1,0 +1,1341 @@
+//! MCHPRS-backed ground-truth simulation: load an exported .schem into an
+//! in-memory MCHPRS world and run it on the real (interpreted) redstone
+//! engine. Inputs are driven by placing levers at input-port positions;
+//! outputs are read as redstone wire power at output-port positions.
+
+use crate::export::PortsSidecar;
+use anyhow::{bail, Context, Result};
+use mchprs_blocks::blocks::Block;
+use mchprs_blocks::BlockPos;
+use mchprs_world::testing::TestWorld;
+use mchprs_world::World;
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Where the schematic gets pasted inside the TestWorld. Leaves room in
+/// -x/-z (chunk-local) and below for support blocks.
+const PASTE_ORIGIN: (i32, i32, i32) = (8, 16, 8);
+
+/// Parse a celllib block string like
+/// "minecraft:repeater[facing=north,delay=1]" into an MCHPRS Block.
+pub fn parse_block_string(s: &str) -> Option<Block> {
+    let (name, props) = match s.find('[') {
+        Some(i) => (&s[..i], Some(s[i + 1..].trim_end_matches(']'))),
+        None => (s, None),
+    };
+    let mut block = Block::from_name(name)?;
+    if let Some(props) = props {
+        let map: HashMap<&str, &str> = props
+            .split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .collect();
+        block.set_properties(map);
+    }
+    Some(block)
+}
+
+/// Does this block string need a solid support block beneath it?
+pub fn needs_support(block: &str) -> bool {
+    block.contains("redstone_wire")
+        || block.contains("repeater")
+        || block.contains("comparator")
+        || (block.contains("redstone_torch") && !block.contains("wall_torch"))
+        || block.contains("lever")
+}
+
+/// Place a cell definition's blocks into a world at `origin`, adding
+/// sandstone supports beneath anything that needs one. Returns false if
+/// any block string failed to parse.
+pub fn place_cell_blocks(
+    world: &mut TestWorld,
+    blocks: &[crate::celllib::BlockPlacement],
+    origin: BlockPos,
+) -> bool {
+    let mut ok = true;
+    // supports first so components attach correctly
+    for bp in blocks {
+        if needs_support(&bp.block) {
+            world.set_block(
+                BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y - 1, origin.z + bp.pos.z),
+                Block::Sandstone {},
+            );
+        }
+    }
+    for bp in blocks {
+        let pos = BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y, origin.z + bp.pos.z);
+        match parse_block_string(&bp.block) {
+            Some(block) => {
+                world.set_block(pos, block);
+            }
+            None => {
+                log::error!("unparseable block string: {}", bp.block);
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+
+/// Walk every routed path and verify it is physically conductive in the
+/// MCHPRS world: wires/repeaters present, staircase diagonals not cut,
+/// supports present, repeater inputs facing the previous cell. Returns
+/// the number of violations (each logged with world coordinates).
+pub fn verify_physical(
+    sim: &McSim,
+    routing: &crate::router::RoutingResult,
+    schem_origin: crate::celllib::Pos3,
+) -> usize {
+    use mchprs_blocks::BlockDirection;
+    let to_world = |p: &crate::celllib::Pos3| {
+        BlockPos::new(
+            p.x - schem_origin.x + PASTE_ORIGIN.0,
+            p.y - schem_origin.y + PASTE_ORIGIN.1,
+            p.z - schem_origin.z + PASTE_ORIGIN.2,
+        )
+    };
+
+    // Map every routed wire cell (world coords) to its owning net so we can
+    // detect electrical shorts: two different nets whose wires sit within
+    // cardinal±1y adjacency connect in redstone (same-level neighbour or
+    // staircase diagonal) and short the nets together.
+    let mut owner: HashMap<(i32, i32, i32), crate::netlist::NetId> = HashMap::new();
+    for wire in &routing.wires {
+        for p in &wire.path {
+            let w = to_world(p);
+            owner.insert((w.x, w.y, w.z), wire.net_id);
+        }
+    }
+    let mut shorts = 0usize;
+
+    let mut violations = 0;
+    for wire in &routing.wires {
+        let path = &wire.path;
+        for i in 0..path.len() {
+            // short check: any cardinal±1y neighbour owned by another net.
+            // Same-level cardinal wires always connect. A staircase-diagonal
+            // (dy=±1) pair connects ONLY if the block directly above the LOWER
+            // wire is air — a solid block there cuts the diagonal, so it is
+            // NOT a short (mirrors the intra-net staircase head-clearance rule
+            // below). Checking that solid condition before flagging keeps this
+            // from both missing real diagonal shorts and crying wolf on cut
+            // ones.
+            let wc = to_world(&path[i]);
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                for dy in -1..=1 {
+                    if let Some(&on) = owner.get(&(wc.x + dx, wc.y + dy, wc.z + dz)) {
+                        // count each unordered pair once (lower net id)
+                        if on == wire.net_id || wire.net_id >= on {
+                            continue;
+                        }
+                        let connects = if dy == 0 {
+                            true
+                        } else {
+                            // world coords of the lower of the two wires
+                            let lower = if dy > 0 {
+                                wc
+                            } else {
+                                BlockPos::new(wc.x + dx, wc.y + dy, wc.z + dz)
+                            };
+                            let head = BlockPos::new(lower.x, lower.y + 1, lower.z);
+                            matches!(sim.world.get_block(head), Block::Air {})
+                        };
+                        if connects {
+                            log::warn!(
+                                "net {} shorts to net {} at {:?}~{:?}",
+                                wire.net_id, on, path[i],
+                                crate::celllib::Pos3::new(
+                                    path[i].x + dx, path[i].y + dy, path[i].z + dz
+                                )
+                            );
+                            shorts += 1;
+                        }
+                    }
+                }
+            }
+            let w = to_world(&path[i]);
+            let block = sim.world.get_block(w);
+            let conductive = matches!(
+                block,
+                Block::RedstoneWire(_) | Block::Repeater(_) | Block::Lever { .. }
+            );
+            if !conductive {
+                log::warn!(
+                    "net {}: path cell {:?} (world {:?}) is {:?}, not conductive",
+                    wire.net_id, path[i], w, block
+                );
+                violations += 1;
+                continue;
+            }
+
+            if let Block::Repeater(rep) = block {
+                if i > 0 && i + 1 < path.len() {
+                    let (prev, cur) = (path[i - 1], path[i]);
+                    let expect = if prev.x < cur.x {
+                        BlockDirection::West
+                    } else if prev.x > cur.x {
+                        BlockDirection::East
+                    } else if prev.z < cur.z {
+                        BlockDirection::North
+                    } else {
+                        BlockDirection::South
+                    };
+                    if rep.facing != expect {
+                        log::warn!(
+                            "net {}: repeater at {:?} faces {:?}, input should face {:?}",
+                            wire.net_id, w, rep.facing, expect
+                        );
+                        violations += 1;
+                    }
+                }
+            }
+
+            if i + 1 < path.len() {
+                let (a, b) = (path[i], path[i + 1]);
+                if b.y != a.y {
+                    let (lower, upper) = if b.y > a.y { (a, b) } else { (b, a) };
+                    let head = to_world(&crate::celllib::Pos3::new(lower.x, lower.y + 1, lower.z));
+                    let head_block = sim.world.get_block(head);
+                    if !matches!(head_block, Block::Air {}) {
+                        log::warn!(
+                            "net {}: staircase {:?}->{:?} cut by {:?} above lower cell (world {:?})",
+                            wire.net_id, a, b, head_block, head
+                        );
+                        violations += 1;
+                    }
+                    let support = to_world(&crate::celllib::Pos3::new(upper.x, upper.y - 1, upper.z));
+                    let support_block = sim.world.get_block(support);
+                    if matches!(support_block, Block::Air {} | Block::RedstoneWire(_)) {
+                        log::warn!(
+                            "net {}: staircase {:?}->{:?} upper wire unsupported ({:?} at world {:?})",
+                            wire.net_id, a, b, support_block, support
+                        );
+                        violations += 1;
+                    }
+                }
+            }
+        }
+    }
+    if shorts > 0 {
+        log::warn!("physical verification: {} inter-net shorts", shorts);
+    }
+    let total = violations + shorts;
+    if total > 0 {
+        log::warn!("physical verification: {} violations", total);
+    } else {
+        log::info!("physical verification: all routed paths conductive");
+    }
+    total
+}
+
+pub struct McSim {
+    pub world: TestWorld,
+    inputs: HashMap<String, BlockPos>,
+    outputs: HashMap<String, BlockPos>,
+}
+
+impl McSim {
+    pub fn load(schem_path: &Path) -> Result<Self> {
+        let sidecar_path = schem_path.with_extension("ports.json");
+        let sidecar: PortsSidecar = serde_json::from_str(
+            &std::fs::read_to_string(&sidecar_path)
+                .context(format!("missing ports sidecar {}", sidecar_path.display()))?,
+        )?;
+
+        let clipboard = mchprs_schematic::load_schematic(schem_path)
+            .context(format!("failed to load {}", schem_path.display()))?;
+
+        // world sized to fit the schematic plus margins (chunks of 16)
+        let cx = ((clipboard.size_x as i32 + PASTE_ORIGIN.0 + 16) / 16) + 1;
+        let cy = ((clipboard.size_y as i32 + PASTE_ORIGIN.1 + 16) / 16) + 1;
+        let cz = ((clipboard.size_z as i32 + PASTE_ORIGIN.2 + 16) / 16) + 1;
+        let mut world = TestWorld::new(cx, cy, cz);
+
+        // paste_clipboard positions the clipboard at pos - offset; we want
+        // clipboard-relative (0,0,0) to land exactly at PASTE_ORIGIN
+        let paste_at = BlockPos::new(
+            PASTE_ORIGIN.0 + clipboard.offset_x,
+            PASTE_ORIGIN.1 + clipboard.offset_y,
+            PASTE_ORIGIN.2 + clipboard.offset_z,
+        );
+        mchprs_schematic::paste_clipboard(&mut world, &clipboard, paste_at, false);
+
+        let to_world = |rel: &[i32; 3]| {
+            BlockPos::new(
+                rel[0] + PASTE_ORIGIN.0,
+                rel[1] + PASTE_ORIGIN.1,
+                rel[2] + PASTE_ORIGIN.2,
+            )
+        };
+
+        let inputs: HashMap<String, BlockPos> =
+            sidecar.inputs.iter().map(|(n, p)| (n.clone(), to_world(p))).collect();
+        let outputs: HashMap<String, BlockPos> =
+            sidecar.outputs.iter().map(|(n, p)| (n.clone(), to_world(p))).collect();
+
+        let mut sim = Self {
+            world,
+            inputs,
+            outputs,
+        };
+
+        // sanity: every port position must hold a wire after paste — if
+        // not, the sidecar and the block data disagree about origins
+        for (name, &pos) in sim.inputs.iter().chain(sim.outputs.iter()) {
+            let b = sim.world.get_block(pos);
+            if !matches!(b, Block::RedstoneWire(_)) {
+                log::warn!("port '{}' at {:?} is {:?}, expected wire", name, pos, b);
+            }
+        }
+
+        // replace each input-port wire with a lever (on the support block
+        // already under it) so inputs are toggleable game objects
+        let input_positions: Vec<BlockPos> = sim.inputs.values().copied().collect();
+        for pos in input_positions {
+            sim.world.set_block(
+                pos,
+                Block::Lever {
+                    face: mchprs_blocks::blocks::LeverFace::Floor,
+                    facing: mchprs_blocks::BlockDirection::North,
+                    powered: false,
+                },
+            );
+        }
+
+        // prime the whole pasted region: pasted block states are
+        // internally inconsistent (torches lit, wires at 0) and MCHPRS
+        // only recomputes on neighbor updates
+        let x1 = PASTE_ORIGIN.0 + clipboard.size_x as i32;
+        let y1 = PASTE_ORIGIN.1 + clipboard.size_y as i32;
+        let z1 = PASTE_ORIGIN.2 + clipboard.size_z as i32;
+        for y in PASTE_ORIGIN.1..=y1 {
+            for z in PASTE_ORIGIN.2..=z1 {
+                for x in PASTE_ORIGIN.0..=x1 {
+                    let pos = BlockPos::new(x, y, z);
+                    let block = sim.world.get_block(pos);
+                    if !matches!(block, Block::Air {}) {
+                        mchprs_redstone::update(block, &mut sim.world, pos);
+                    }
+                }
+            }
+        }
+        sim.settle(256);
+
+        Ok(sim)
+    }
+
+    /// One game tick: the same dispatch loop MCHPRS's server and its own
+    /// integration tests use.
+    pub fn tick(&mut self) {
+        self.world
+            .to_be_ticked
+            .sort_by_key(|e| (e.ticks_left, e.tick_priority));
+        for pending in &mut self.world.to_be_ticked {
+            pending.ticks_left = pending.ticks_left.saturating_sub(1);
+        }
+        while self
+            .world
+            .to_be_ticked
+            .first()
+            .map_or(1, |e| e.ticks_left)
+            == 0
+        {
+            let entry = self.world.to_be_ticked.remove(0);
+            mchprs_redstone::tick(self.world.get_block(entry.pos), &mut self.world, entry.pos);
+        }
+    }
+
+    /// Tick until no pending scheduled ticks remain, up to `max` ticks.
+    /// Returns ticks executed.
+    pub fn settle(&mut self, max: u32) -> u32 {
+        for t in 0..max {
+            if self.world.to_be_ticked.is_empty() {
+                return t;
+            }
+            self.tick();
+        }
+        max
+    }
+
+    pub fn set_input(&mut self, name: &str, value: bool) -> Result<()> {
+        let &pos = self
+            .inputs
+            .get(name)
+            .with_context(|| format!("unknown input '{}'", name))?;
+        let block = self.world.get_block(pos);
+        match block {
+            Block::Lever { powered, .. } => {
+                if powered != value {
+                    // on_use toggles the lever and triggers neighbor updates
+                    mchprs_redstone::on_use(block, &mut self.world, pos);
+                }
+                Ok(())
+            }
+            other => bail!("input '{}' at {:?} is not a lever: {:?}", name, pos, other),
+        }
+    }
+
+    /// Redstone power at an output port (wire power 0-15, or lever/torch
+    /// style boolean mapped to 0/15).
+    pub fn read_output(&self, name: &str) -> Result<u8> {
+        let &pos = self
+            .outputs
+            .get(name)
+            .with_context(|| format!("unknown output '{}'", name))?;
+        Ok(match self.world.get_block(pos) {
+            Block::RedstoneWire(wire) => wire.power,
+            Block::RedstoneTorch { lit } => {
+                if lit {
+                    15
+                } else {
+                    0
+                }
+            }
+            Block::RedstoneLamp { lit } => {
+                if lit {
+                    15
+                } else {
+                    0
+                }
+            }
+            Block::Repeater(rep) => {
+                if rep.powered {
+                    15
+                } else {
+                    0
+                }
+            }
+            other => {
+                log::warn!("output '{}' at {:?} is {:?}, reading as 0", name, pos, other);
+                0
+            }
+        })
+    }
+
+
+    /// Debug: dump every non-air block in a region (world coords).
+    pub fn dump_region(&self, min: (i32, i32, i32), max: (i32, i32, i32)) {
+        for y in min.1..=max.1 {
+            for z in min.2..=max.2 {
+                for x in min.0..=max.0 {
+                    let b = self.world.get_block(BlockPos::new(x, y, z));
+                    if !matches!(b, Block::Air {}) {
+                        println!("({:3},{:2},{:3}) {:?}", x, y, z, b);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn input_pos(&self, name: &str) -> Option<BlockPos> {
+        self.inputs.get(name).copied()
+    }
+
+    pub fn input_names(&self) -> Vec<String> {
+        self.inputs.keys().cloned().collect()
+    }
+
+    pub fn output_names(&self) -> Vec<String> {
+        self.outputs.keys().cloned().collect()
+    }
+
+    /// Run one test vector: set inputs, settle, compare outputs.
+    /// With `clock`, a full cycle (rise, settle, fall, settle) runs after
+    /// the data inputs are applied.
+    pub fn run_test_vector(
+        &mut self,
+        inputs: &[(&str, bool)],
+        expected: &[(&str, bool)],
+        clock: Option<&str>,
+        settle_ticks: u32,
+    ) -> Result<(bool, Vec<(String, bool, bool)>)> {
+        for (name, value) in inputs {
+            self.set_input(name, *value)?;
+        }
+        self.settle(settle_ticks);
+
+        if let Some(clk) = clock {
+            self.set_input(clk, true)?;
+            self.settle(settle_ticks);
+            self.set_input(clk, false)?;
+            self.settle(settle_ticks);
+        }
+
+        let mut results = Vec::new();
+        let mut all_pass = true;
+        for (name, exp) in expected {
+            let actual = self.read_output(name)? > 0;
+            if actual != *exp {
+                all_pass = false;
+            }
+            results.push((name.to_string(), *exp, actual));
+        }
+        Ok((all_pass, results))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::celllib::{CellLibrary, PortDirection};
+    use mchprs_blocks::blocks::{LeverFace, RedstoneWire};
+    use mchprs_blocks::BlockDirection;
+
+    /// Build a gate cell in a fresh world with levers one block north of
+    /// each input port (mimicking an arriving routed wire) and assert its
+    /// full truth table. Input bit i of the mask drives inputs[i].
+    fn assert_gate_truth(cell_type: &str, inputs: &[&str], output: &str, table: &[(u8, bool)]) {
+        let lib = CellLibrary::new();
+        let def = lib.get(cell_type).unwrap();
+
+        for &(mask, expected) in table {
+            let mut world = TestWorld::new(4, 2, 4);
+            let origin = BlockPos::new(16, 8, 16);
+            assert!(
+                place_cell_blocks(&mut world, &def.blocks, origin),
+                "unparseable blocks in {}",
+                cell_type
+            );
+
+            let mut in_map = HashMap::new();
+            let mut out_map = HashMap::new();
+            for port in &def.ports {
+                let wp = BlockPos::new(
+                    origin.x + port.position.x,
+                    origin.y + port.position.y,
+                    origin.z + port.position.z,
+                );
+                match port.direction {
+                    PortDirection::Input => {
+                        let lever = BlockPos::new(wp.x, wp.y, wp.z - 1);
+                        world.set_block(
+                            BlockPos::new(lever.x, lever.y - 1, lever.z),
+                            Block::Sandstone {},
+                        );
+                        world.set_block(
+                            lever,
+                            Block::Lever {
+                                face: LeverFace::Floor,
+                                facing: BlockDirection::North,
+                                powered: false,
+                            },
+                        );
+                        in_map.insert(port.name.clone(), lever);
+                    }
+                    PortDirection::Output => {
+                        out_map.insert(port.name.clone(), wp);
+                    }
+                }
+            }
+
+            // prime: pasted component states may be inconsistent until
+            // their neighbors update them
+            for bp in &def.blocks {
+                let p = BlockPos::new(
+                    origin.x + bp.pos.x,
+                    origin.y + bp.pos.y,
+                    origin.z + bp.pos.z,
+                );
+                mchprs_redstone::update(world.get_block(p), &mut world, p);
+            }
+
+            let mut sim = McSim {
+                world,
+                inputs: in_map,
+                outputs: out_map,
+            };
+            sim.settle(64);
+
+            for (i, name) in inputs.iter().enumerate() {
+                sim.set_input(name, mask & (1 << i) != 0).unwrap();
+            }
+            sim.settle(64);
+
+            let got = sim.read_output(output).unwrap() > 0;
+            assert_eq!(
+                got, expected,
+                "{} inputs={:03b}: expected {}, got {}",
+                cell_type, mask, expected, got
+            );
+        }
+    }
+
+    /// Verifies the repeater orientation convention used by celllib:
+    /// facing=north must conduct -z -> +z.
+    #[test]
+    fn probe_repeater_orientation() {
+        let mut world = TestWorld::new(1, 1, 1);
+        for z in 0..4 {
+            world.set_block(BlockPos::new(0, 0, z), Block::Sandstone {});
+        }
+        world.set_block(
+            BlockPos::new(0, 1, 0),
+            Block::Lever {
+                face: LeverFace::Floor,
+                facing: BlockDirection::North,
+                powered: false,
+            },
+        );
+        world.set_block(BlockPos::new(0, 1, 1), wire_cross());
+        world.set_block(
+            BlockPos::new(0, 1, 2),
+            parse_block_string("minecraft:repeater[facing=north,delay=1,locked=false,powered=false]")
+                .unwrap(),
+        );
+        world.set_block(BlockPos::new(0, 1, 3), wire_cross());
+
+        let mut sim = McSim {
+            world,
+            inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
+            outputs: HashMap::from([("y".to_string(), BlockPos::new(0, 1, 3))]),
+        };
+        sim.settle(32);
+        sim.set_input("a", true).unwrap();
+        sim.settle(32);
+        assert!(
+            sim.read_output("y").unwrap() > 0,
+            "repeater[facing=north] must conduct -z -> +z; celllib orientation convention is wrong"
+        );
+    }
+
+    #[test]
+    fn gate_not() {
+        assert_gate_truth("$_NOT_", &["A"], "Y", &[(0b0, true), (0b1, false)]);
+    }
+
+    #[test]
+    fn gate_nand() {
+        assert_gate_truth(
+            "$_NAND_",
+            &["A", "B"],
+            "Y",
+            &[(0b00, true), (0b01, true), (0b10, true), (0b11, false)],
+        );
+    }
+
+    #[test]
+    fn gate_and() {
+        assert_gate_truth(
+            "$_AND_",
+            &["A", "B"],
+            "Y",
+            &[(0b00, false), (0b01, false), (0b10, false), (0b11, true)],
+        );
+    }
+
+    #[test]
+    fn gate_or() {
+        assert_gate_truth(
+            "$_OR_",
+            &["A", "B"],
+            "Y",
+            &[(0b00, false), (0b01, true), (0b10, true), (0b11, true)],
+        );
+    }
+
+    #[test]
+    fn gate_nor() {
+        assert_gate_truth(
+            "$_NOR_",
+            &["A", "B"],
+            "Y",
+            &[(0b00, true), (0b01, false), (0b10, false), (0b11, false)],
+        );
+    }
+
+    #[test]
+    fn gate_xor() {
+        assert_gate_truth(
+            "$_XOR_",
+            &["A", "B"],
+            "Y",
+            &[(0b00, false), (0b01, true), (0b10, true), (0b11, false)],
+        );
+    }
+
+    #[test]
+    fn gate_mux() {
+        // inputs bit order: A=1, B=2, S=4; Y = S ? B : A
+        assert_gate_truth(
+            "$_MUX_",
+            &["A", "B", "S"],
+            "Y",
+            &[
+                (0b000, false),
+                (0b001, true),
+                (0b010, false),
+                (0b011, true),
+                (0b100, false),
+                (0b101, false),
+                (0b110, true),
+                (0b111, true),
+            ],
+        );
+    }
+
+    fn wire_cross() -> Block {
+        Block::RedstoneWire(RedstoneWire {
+            north: mchprs_blocks::blocks::RedstoneWireSide::Side,
+            south: mchprs_blocks::blocks::RedstoneWireSide::Side,
+            east: mchprs_blocks::blocks::RedstoneWireSide::Side,
+            west: mchprs_blocks::blocks::RedstoneWireSide::Side,
+            power: 0,
+        })
+    }
+
+    /// Sanity: lever -> 3 wire -> read power, entirely in-process.
+    #[test]
+    fn lever_wire_power() {
+        let mut world = TestWorld::new(1, 1, 1);
+        // floor: sandstone at y=0, components at y=1
+        for x in 0..5 {
+            world.set_block(BlockPos::new(x, 0, 0), Block::Sandstone {});
+        }
+        world.set_block(
+            BlockPos::new(0, 1, 0),
+            Block::Lever {
+                face: LeverFace::Floor,
+                facing: BlockDirection::North,
+                powered: false,
+            },
+        );
+        for x in 1..5 {
+            world.set_block(BlockPos::new(x, 1, 0), wire_cross());
+        }
+        mchprs_redstone::update_surrounding_blocks(&mut world, BlockPos::new(0, 1, 0));
+
+        let mut sim = McSim {
+            world,
+            inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
+            outputs: HashMap::from([("y".to_string(), BlockPos::new(4, 1, 0))]),
+        };
+        sim.settle(16);
+        assert_eq!(sim.read_output("y").unwrap(), 0);
+
+        sim.set_input("a", true).unwrap();
+        sim.settle(16);
+        let p = sim.read_output("y").unwrap();
+        assert!(p > 0, "wire should be powered, got {}", p);
+
+        sim.set_input("a", false).unwrap();
+        sim.settle(16);
+        assert_eq!(sim.read_output("y").unwrap(), 0);
+    }
+// temp probe: appended to mc.rs tests
+#[test]
+fn probe_double_inverter() {
+    // lever -> wire -> solid -> torch -> wire -> solid -> torch -> wire
+    // = buffer. Dump every cell state at both lever positions.
+    let mut world = TestWorld::new(1, 1, 2);
+    for z in 0..9 {
+        world.set_block(BlockPos::new(0, 0, z), Block::Sandstone {});
+    }
+    world.set_block(BlockPos::new(0, 1, 0), Block::Lever {
+        face: LeverFace::Floor, facing: BlockDirection::North, powered: false });
+    world.set_block(BlockPos::new(0, 1, 1), wire_cross());
+    world.set_block(BlockPos::new(0, 1, 2), Block::Sandstone {});
+    world.set_block(BlockPos::new(0, 1, 3),
+        parse_block_string("minecraft:redstone_wall_torch[facing=south,lit=true]").unwrap());
+    world.set_block(BlockPos::new(0, 1, 4), wire_cross());
+    world.set_block(BlockPos::new(0, 1, 5), Block::Sandstone {});
+    world.set_block(BlockPos::new(0, 1, 6),
+        parse_block_string("minecraft:redstone_wall_torch[facing=south,lit=true]").unwrap());
+    world.set_block(BlockPos::new(0, 1, 7), wire_cross());
+
+    for z in 1..8 {
+        let p = BlockPos::new(0, 1, z);
+        mchprs_redstone::update(world.get_block(p), &mut world, p);
+    }
+    let mut sim = McSim {
+        world,
+        inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
+        outputs: HashMap::from([("y".to_string(), BlockPos::new(0, 1, 7))]),
+    };
+    sim.settle(64);
+    for z in 0..8 { println!("OFF z={}: {:?}", z, sim.world.get_block(BlockPos::new(0,1,z))); }
+    let y_off = sim.read_output("y").unwrap();
+    sim.set_input("a", true).unwrap();
+    sim.settle(64);
+    for z in 0..8 { println!("ON  z={}: {:?}", z, sim.world.get_block(BlockPos::new(0,1,z))); }
+    let y_on = sim.read_output("y").unwrap();
+    println!("y_off={} y_on={}", y_off, y_on);
+    assert!(y_off == 0 || y_off > 0); // never fails; we just want the dump
+}
+
+
+#[test]
+fn gate_dff() {
+    // posedge DFF: Q captures D on rising C, holds otherwise
+    let lib = CellLibrary::new();
+    let def = lib.get("$_DFF_P_").unwrap();
+    let mut world = TestWorld::new(4, 2, 4);
+    let origin = BlockPos::new(16, 8, 16);
+    assert!(place_cell_blocks(&mut world, &def.blocks, origin));
+    let mut in_map = HashMap::new();
+    let mut out_map = HashMap::new();
+    for port in &def.ports {
+        let wp = BlockPos::new(origin.x + port.position.x, origin.y + port.position.y, origin.z + port.position.z);
+        match port.direction {
+            PortDirection::Input => {
+                let lever = BlockPos::new(wp.x, wp.y, wp.z - 1);
+                world.set_block(BlockPos::new(lever.x, lever.y - 1, lever.z), Block::Sandstone {});
+                world.set_block(lever, Block::Lever { face: LeverFace::Floor, facing: BlockDirection::North, powered: false });
+                in_map.insert(port.name.clone(), lever);
+            }
+            PortDirection::Output => { out_map.insert(port.name.clone(), wp); }
+        }
+    }
+    for bp in &def.blocks {
+        let p = BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y, origin.z + bp.pos.z);
+        mchprs_redstone::update(world.get_block(p), &mut world, p);
+    }
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map };
+    sim.settle(64);
+
+    let q = |s: &McSim| s.read_output("Q").unwrap() > 0;
+
+    sim.set_input("D", true).unwrap();
+    sim.settle(64);
+    assert!(!q(&sim), "Q must not change while C low (got high)");
+
+    sim.set_input("C", true).unwrap();
+    sim.settle(64);
+    assert!(q(&sim), "Q must capture D=1 on rising edge");
+
+    sim.set_input("D", false).unwrap();
+    sim.settle(64);
+    assert!(q(&sim), "Q must hold while C high despite D change");
+
+    sim.set_input("C", false).unwrap();
+    sim.settle(64);
+    assert!(q(&sim), "Q must hold through falling edge");
+
+    sim.set_input("C", true).unwrap();
+    sim.settle(64);
+    assert!(!q(&sim), "Q must capture D=0 on second rising edge");
+}
+
+
+#[test]
+#[ignore] // manual debug: needs the sim-mc temp schem from a prior run
+fn dump_xor_world() {
+    let schem = std::env::temp_dir().join("xor_gate_simmc.schem");
+    let mut sim = McSim::load(&schem).unwrap();
+    println!("inputs: {:?}", sim.inputs);
+    println!("outputs: {:?}", sim.outputs);
+    sim.set_input("a", true).unwrap();
+    sim.settle(64);
+    println!("=== powered wires + components ===");
+    sim.dump_region((6, 14, 4), (48, 22, 48));
+}
+
+
+#[test]
+#[ignore] // manual: requires adder4 simmc temp schem from a prior run
+fn trace_adder4_cout() {
+    let schem = std::env::temp_dir().join("adder4_simmc.schem");
+    let mut sim = McSim::load(&schem).unwrap();
+    // all inputs low
+    let names = sim.input_names();
+    for n in &names {
+        sim.set_input(n, false).unwrap();
+    }
+    sim.settle(64);
+    let &out = sim.outputs.get("cout").unwrap();
+    println!("cout port at {:?}: {:?}", out, sim.world.get_block(out));
+    // flood backward from cout: repeatedly hop to the powered neighbor with
+    // higher power to find the injection point
+    let mut cur = out;
+    for hop in 0..40 {
+        let cur_power = match sim.world.get_block(cur) {
+            Block::RedstoneWire(w) => w.power,
+            _ => 0,
+        };
+        let mut best = (cur, cur_power);
+        for (dx, dy, dz) in [
+            (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1),
+            (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1),
+            (1, -1, 0), (-1, -1, 0), (0, -1, 1), (0, -1, -1),
+        ] {
+            let p = BlockPos::new(cur.x + dx, cur.y + dy, cur.z + dz);
+            if let Block::RedstoneWire(w) = sim.world.get_block(p) {
+                if w.power > best.1 {
+                    best = (p, w.power);
+                }
+            }
+        }
+        if best.0 == cur {
+            println!("hop {}: LOCAL MAX at {:?} power {}", hop, cur, cur_power);
+            // dump 3x3x3 neighborhood of the injection point
+            for dy in -1..=1 {
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        let p = BlockPos::new(cur.x + dx, cur.y + dy, cur.z + dz);
+                        let b = sim.world.get_block(p);
+                        if !matches!(b, Block::Air {}) {
+                            println!("  ({},{},{}) {:?}", p.x, p.y, p.z, b);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        println!("hop {}: {:?} power {}", hop, best.0, best.1);
+        cur = best.0;
+    }
+}
+
+
+#[test]
+#[ignore] // diagnostic: electrical differ, run with --ignored --nocapture
+fn diff_adder4_electrical() {
+    diff_electrical("examples/adder4_synth.json", "examples/adder4.tv");
+}
+
+#[test]
+#[ignore] // diagnostic: electrical differ, run with --ignored --nocapture
+fn diff_sevenseg_electrical() {
+    diff_electrical("examples/sevenseg_synth.json", "examples/sevenseg.tv");
+}
+
+#[test]
+#[ignore] // diagnostic: electrical differ, run with --ignored --nocapture
+fn diff_mult4_electrical() {
+    diff_electrical("examples/mult4_synth.json", "examples/mult4.tv");
+}
+
+/// Reusable electrical differ: run full PnR in-process for any design, then
+/// for the all-zero input and every test vector compare the gate-level
+/// expected per-net value against the actual in-world power at each net's
+/// routed cells. Reports dead-high nets (mid-path power death localized),
+/// expected-low-but-hot nets, and "liar" cells (inputs match expectation,
+/// output does not) — the highest-signal broken-geometry finding.
+fn diff_electrical(synth_json_path: &str, tv_path: &str) {
+    use crate::celllib::CellLibrary;
+    use crate::sim::redstone::PostPnrSim;
+
+    let json = std::fs::read_to_string(synth_json_path).unwrap();
+    let nl = crate::netlist::parse_yosys_json(&json).unwrap();
+    let celllib = CellLibrary::new();
+    let cli = crate::Cli {
+        command: None,
+        netlist: None,
+        output: "unused.schem".into(),
+        max_chunks_x: 4,
+        max_chunks_z: 4,
+        routing_layers: 8,
+        anneal: true,
+        anneal_temp: 1000.0,
+        anneal_cooling: 0.995,
+    };
+    let rc = crate::router::RouterConfig {
+        routing_layers: 8,
+        ..Default::default()
+    };
+    let (placement, routing) = crate::pnr_best_spacing(&nl, &celllib, &cli, true, &rc).unwrap();
+    assert_eq!(routing.stats.failed_nets, 0);
+    println!("=== router invariant violations: {} ===", routing.violations.len());
+    for msg in &routing.violations {
+        println!("VIOLATION: {}", msg);
+    }
+
+    let schem = std::env::temp_dir().join(format!(
+        "{}_diff.schem",
+        nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_")
+    ));
+    let origin = crate::export::export_schem(&schem, &nl, &celllib, &placement, &routing).unwrap();
+
+    // expected values at all-zero inputs (gate-level)
+    let mut gl = PostPnrSim::new(&nl, &celllib, &placement, &routing).unwrap();
+    let mut sim = McSim::load(&schem).unwrap();
+    for n in sim.input_names() {
+        gl.set_input(&n, false);
+        sim.set_input(&n, false).unwrap();
+    }
+    gl.propagate();
+    sim.settle(64);
+    let expected: std::collections::HashMap<_, _> = gl.net_values().into_iter().collect();
+
+    let to_world = |p: &crate::celllib::Pos3| {
+        BlockPos::new(
+            p.x - origin.x + PASTE_ORIGIN.0,
+            p.y - origin.y + PASTE_ORIGIN.1,
+            p.z - origin.z + PASTE_ORIGIN.2,
+        )
+    };
+    // ownership map
+    let mut owner: HashMap<(i32, i32, i32), u32> = HashMap::new();
+    for w in &routing.wires {
+        for p in &w.path {
+            let c = to_world(p);
+            owner.insert((c.x, c.y, c.z), w.net_id);
+        }
+    }
+
+    // PRIMARY check: expected-HIGH nets that fail to deliver (these are
+    // the true breaks; expected-LOW-but-hot nets are their downstream
+    // consequences)
+    let mut dead_high: Vec<u32> = Vec::new();
+    for w in &routing.wires {
+        let exp = expected.get(&w.net_id).copied().unwrap_or(false);
+        if !exp {
+            continue;
+        }
+        let mut max_p = 0u8;
+        let mut end_world = None;
+        for p in &w.path {
+            let c = to_world(p);
+            if let Block::RedstoneWire(rw) = sim.world.get_block(c) {
+                max_p = max_p.max(rw.power);
+            }
+            end_world = Some((*p, c));
+        }
+        // sink-end delivery check: last path cell must be powered
+        let sink_cell = to_world(w.path.last().unwrap());
+        let sink_p = match sim.world.get_block(sink_cell) {
+            Block::RedstoneWire(rw) => rw.power,
+            Block::Repeater(r) => {
+                if r.powered {
+                    15
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        if sink_p == 0 && max_p > 0 {
+            // find where power dies along the path
+            let mut last_powered = None;
+            for (i, p) in w.path.iter().enumerate() {
+                let c = to_world(p);
+                let pw = match sim.world.get_block(c) {
+                    Block::RedstoneWire(rw) => rw.power,
+                    Block::Repeater(r) => {
+                        if r.powered {
+                            15
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
+                if pw > 0 {
+                    last_powered = Some((i, *p, pw));
+                }
+            }
+            let (i, lp, pw) = last_powered.unwrap();
+            println!(
+                "NET {} expected HIGH: dies mid-path at idx {}/{} local {:?} (power {}), next cell {:?}",
+                w.net_id,
+                i,
+                w.path.len(),
+                lp,
+                pw,
+                w.path.get(i + 1)
+            );
+            let c = to_world(&lp);
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let n = BlockPos::new(c.x + dx, c.y + dy, c.z + dz);
+                        let b = sim.world.get_block(n);
+                        if !matches!(b, Block::Air {}) {
+                            println!("    ({},{},{}) {:?}", n.x, n.y, n.z, b);
+                        }
+                    }
+                }
+            }
+        }
+        if max_p == 0 {
+            dead_high.push(w.net_id);
+            let (lp, wp) = end_world.unwrap();
+            println!(
+                "NET {} expected HIGH but path is DEAD (max power 0), sink end local {:?} world {:?}",
+                w.net_id, lp, wp
+            );
+            // dump around the SOURCE end (path[0] = driving pin)
+            let s = to_world(&w.path[0]);
+            println!("  source pin local {:?} world {:?}:", w.path[0], s);
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let n = BlockPos::new(s.x + dx, s.y + dy, s.z + dz);
+                        let b = sim.world.get_block(n);
+                        if !matches!(b, Block::Air {}) {
+                            println!("    ({},{},{}) {:?}", n.x, n.y, n.z, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("dead-high nets: {:?}", dead_high);
+
+    for w in &routing.wires {
+        let exp = expected.get(&w.net_id).copied().unwrap_or(false);
+        if exp {
+            continue; // net legitimately high at all-zero
+        }
+        // expected LOW: find hottest cell on this path
+        let mut hottest = (0u8, None::<BlockPos>, None::<crate::celllib::Pos3>);
+        for p in &w.path {
+            let c = to_world(p);
+            if let Block::RedstoneWire(rw) = sim.world.get_block(c) {
+                if rw.power > hottest.0 {
+                    hottest = (rw.power, Some(c), Some(*p));
+                }
+            }
+        }
+        if hottest.0 > 1 {
+            let c = hottest.1.unwrap();
+            println!(
+                "NET {} expected LOW but has power {} at local {:?} (world {:?})",
+                w.net_id, hottest.0, hottest.2.unwrap(), c
+            );
+            // neighborhood with ownership
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let n = BlockPos::new(c.x + dx, c.y + dy, c.z + dz);
+                        let b = sim.world.get_block(n);
+                        if !matches!(b, Block::Air {}) {
+                            let own = owner
+                                .get(&(n.x, n.y, n.z))
+                                .map(|o| format!("net{}", o))
+                                .unwrap_or_else(|| "-".into());
+                            println!("   ({},{},{}) [{}] {:?}", n.x, n.y, n.z, own, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // PER-VECTOR liar analysis: apply each test vector to both sims and
+    // find the first physical liar under that input pattern.
+    let tb = crate::sim::parse_test_vectors(std::path::Path::new(tv_path)).unwrap();
+    for (vi, tv) in tb.vectors.iter().enumerate() {
+        for (n, v) in &tv.inputs {
+            gl.set_input(n, *v);
+            sim.set_input(n, *v).unwrap();
+        }
+        gl.propagate();
+        sim.settle(128);
+        let exp_v: std::collections::HashMap<_, _> = gl.net_values().into_iter().collect();
+        // per-vector dead-high: expected-HIGH nets whose sink end reads 0
+        for w in &routing.wires {
+            if !exp_v.get(&w.net_id).copied().unwrap_or(false) {
+                continue;
+            }
+            let sink_cell = to_world(w.path.last().unwrap());
+            let sink_p = match sim.world.get_block(sink_cell) {
+                Block::RedstoneWire(rw) => rw.power,
+                Block::Repeater(r) => if r.powered { 15 } else { 0 },
+                Block::Lever { powered, .. } => if powered { 15 } else { 0 },
+                _ => 0,
+            };
+            if sink_p == 0 {
+                let mut maxp = 0u8;
+                let mut lastp = (0usize, w.path[0], 0u8);
+                for (i, p) in w.path.iter().enumerate() {
+                    let pw = match sim.world.get_block(to_world(p)) {
+                        Block::RedstoneWire(rw) => rw.power,
+                        Block::Repeater(r) => if r.powered { 15 } else { 0 },
+                        _ => 0,
+                    };
+                    maxp = maxp.max(pw);
+                    if pw > 0 { lastp = (i, *p, pw); }
+                }
+                println!("V{vi} DEAD-HIGH net {} maxp {} lastpwr idx {}/{} at {:?} p{} next {:?}",
+                    w.net_id, maxp, lastp.0, w.path.len(), lastp.1, lastp.2, w.path.get(lastp.0 + 1));
+                // dump the death-point neighborhood (with ownership) so the
+                // physical break is visible without a rerun
+                let c = to_world(&lastp.1);
+                for dy in -2..=1 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            let n = BlockPos::new(c.x + dx, c.y + dy, c.z + dz);
+                            let b = sim.world.get_block(n);
+                            if !matches!(b, Block::Air {}) {
+                                let own = owner
+                                    .get(&(n.x, n.y, n.z))
+                                    .map(|o| format!("net{}", o))
+                                    .unwrap_or_else(|| "-".into());
+                                println!("    d({},{},{}) [{}] {:?}", dx, dy, dz, own, b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // per-vector HOT: expected-LOW nets carrying power anywhere — a
+        // stuck-high root (short) cascades dead/hot downstream without any
+        // liar cell, so dead-high dumps alone can never localize it
+        for w in &routing.wires {
+            if exp_v.get(&w.net_id).copied().unwrap_or(false) {
+                continue;
+            }
+            let mut maxp = 0u8;
+            let mut where_max = w.path[0];
+            for p in w.path.iter() {
+                let pw = match sim.world.get_block(to_world(p)) {
+                    Block::RedstoneWire(rw) => rw.power,
+                    Block::Repeater(r) => if r.powered { 15 } else { 0 },
+                    _ => 0,
+                };
+                if pw > maxp {
+                    maxp = pw;
+                    where_max = *p;
+                }
+            }
+            if maxp > 0 {
+                println!(
+                    "V{vi} HOT-LOW net {} maxp {} at {:?} (path len {})",
+                    w.net_id,
+                    maxp,
+                    where_max,
+                    w.path.len()
+                );
+                // full power profile: where does power FIRST appear along
+                // the branch? (idx:power for every powered cell)
+                let profile: Vec<String> = w
+                    .path
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        let pw = match sim.world.get_block(to_world(p)) {
+                            Block::RedstoneWire(rw) => rw.power,
+                            Block::Repeater(r) => if r.powered { 15 } else { 0 },
+                            _ => 0,
+                        };
+                        (pw > 0).then(|| format!("{}@{:?}={}", i, p, pw))
+                    })
+                    .collect();
+                println!("    profile: {}", profile.join(" "));
+                let c = to_world(&where_max);
+                for dy in -2..=1 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            let n = BlockPos::new(c.x + dx, c.y + dy, c.z + dz);
+                            let b = sim.world.get_block(n);
+                            if !matches!(b, Block::Air {}) {
+                                let own = owner
+                                    .get(&(n.x, n.y, n.z))
+                                    .map(|o| format!("net{}", o))
+                                    .unwrap_or_else(|| "-".into());
+                                println!("    h({},{},{}) [{}] {:?}", dx, dy, dz, own, b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut liars = 0;
+        for cell in &nl.cells {
+            let Some(cpos) = placement.cell_positions.get(&cell.id) else { continue };
+            let Some(cdef) = celllib.get(&cell.cell_type) else { continue };
+            let mut in_ok = true;
+            let mut out_bad = false;
+            let mut report = String::new();
+            for pd in &cdef.ports {
+                let Some(nids) = cell.connections.get(&pd.name) else { continue };
+                let Some(&nid) = nids.first() else { continue };
+                let exp = exp_v.get(&nid).copied().unwrap_or(false);
+                let wp = to_world(&crate::celllib::Pos3::new(
+                    cpos.x + pd.position.x,
+                    cpos.y + pd.position.y,
+                    cpos.z + pd.position.z,
+                ));
+                let actual = match sim.world.get_block(wp) {
+                    Block::RedstoneWire(rw) => rw.power > 0,
+                    Block::Lever { powered, .. } => powered,
+                    _ => false,
+                };
+                let m = actual == exp;
+                report += &format!(" {}={}(exp {})", pd.name, actual as u8, exp as u8);
+                match pd.direction {
+                    crate::celllib::PortDirection::Input => { if !m { in_ok = false; } }
+                    crate::celllib::PortDirection::Output => { if !m { out_bad = true; } }
+                }
+            }
+            if in_ok && out_bad && liars < 2 {
+                println!("V{} LIAR {} ({}) at {:?}:{}", vi, cell.name, cell.cell_type, cpos, report);
+                liars += 1;
+                if vi == 0 {
+                    // dump full footprint + border for the first V0 liar
+                    for dy in -1..=2 {
+                        for dz in -1..=cdef.depth {
+                            for dx in -1..=cdef.width {
+                                let wp = to_world(&crate::celllib::Pos3::new(
+                                    cpos.x + dx,
+                                    cpos.y + dy,
+                                    cpos.z + dz,
+                                ));
+                                let b = sim.world.get_block(wp);
+                                if !matches!(b, Block::Air {}) {
+                                    let own = owner
+                                        .get(&(wp.x, wp.y, wp.z))
+                                        .map(|o| format!("net{}", o))
+                                        .unwrap_or_else(|| "-".into());
+                                    println!(
+                                        "    d({},{},{}) [{}] {:?}",
+                                        dx, dy, dz, own, b
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if liars == 0 {
+            println!("V{}: no liar cells", vi);
+        }
+    }
+
+    // CELL-LEVEL differ: find cells whose in-world INPUTS match the
+    // gate-level expectation but whose OUTPUT does not — the physical liars.
+    println!("=== cell-level diff ===");
+    for cell in &nl.cells {
+        let Some(cpos) = placement.cell_positions.get(&cell.id) else { continue };
+        let Some(cdef) = celllib.get(&cell.cell_type) else { continue };
+        let mut in_ok = true;
+        let mut report = String::new();
+        let mut out_bad = false;
+        for pd in &cdef.ports {
+            let Some(nids) = cell.connections.get(&pd.name) else { continue };
+            let Some(&nid) = nids.first() else { continue };
+            let exp = expected.get(&nid).copied().unwrap_or(false);
+            let wp = to_world(&crate::celllib::Pos3::new(
+                cpos.x + pd.position.x,
+                cpos.y + pd.position.y,
+                cpos.z + pd.position.z,
+            ));
+            let actual = match sim.world.get_block(wp) {
+                Block::RedstoneWire(rw) => rw.power > 0,
+                Block::Lever { powered, .. } => powered,
+                _ => false,
+            };
+            let matches = actual == exp;
+            report += &format!(
+                " {}={} (exp {}, net {}){}",
+                pd.name, actual as u8, exp as u8, nid,
+                if matches { "" } else { " MISMATCH" }
+            );
+            match pd.direction {
+                crate::celllib::PortDirection::Input => {
+                    if !matches { in_ok = false; }
+                }
+                crate::celllib::PortDirection::Output => {
+                    if !matches { out_bad = true; }
+                }
+            }
+        }
+        if in_ok && out_bad {
+            println!("LIAR CELL {} ({}) at {:?}:{}", cell.name, cell.cell_type, cpos, report);
+        }
+    }
+    println!("diff done");
+}
+
+}

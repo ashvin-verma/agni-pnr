@@ -1,0 +1,417 @@
+use crate::celllib::{CellLibrary, PortDirection};
+use crate::netlist::{NetId, Netlist, PortDir, CONST0_NET, CONST1_NET};
+use crate::placer::Placement;
+use crate::router::RoutingResult;
+use anyhow::{bail, Result};
+use std::collections::{HashMap, HashSet};
+
+/// Post-PNR gate-level simulator.
+///
+/// - Combinational cells are topologically levelized once at build time and
+///   evaluated in a single ordered pass (no fixpoint iteration).
+/// - `$_DFF_P_` is edge-triggered: Q captures D on a 0->1 transition of C,
+///   all captures applied simultaneously between passes.
+/// - A net whose route failed delivers 0 to its readers, so routing
+///   failures visibly break the circuit under test.
+pub struct PostPnrSim {
+    /// dense net values (driver side)
+    values: Vec<bool>,
+    /// per dense net: all routes present (false floors reads to 0)
+    delivered_ok: Vec<bool>,
+    /// combinational cells in topological order
+    comb: Vec<CombCell>,
+    dffs: Vec<Dff>,
+    net_index: HashMap<NetId, usize>,
+    input_ports: HashMap<String, usize>,
+    output_ports: HashMap<String, usize>,
+    failed_nets: Vec<NetId>,
+}
+
+struct CombCell {
+    op: GateOp,
+    inputs: [usize; 3],
+    n_inputs: usize,
+    output: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum GateOp {
+    Not,
+    And,
+    Nand,
+    Or,
+    Nor,
+    Xor,
+    Mux,
+}
+
+struct Dff {
+    d: usize,
+    c: usize,
+    q: usize,
+    last_c: bool,
+}
+
+impl PostPnrSim {
+    pub fn new(
+        netlist: &Netlist,
+        celllib: &CellLibrary,
+        placement: &Placement,
+        routing: &RoutingResult,
+    ) -> Result<Self> {
+        let _ = placement;
+        Self::build(netlist, celllib, Some(routing))
+    }
+
+    /// Netlist-level simulation with ideal (perfect) routing — every net
+    /// delivers. Lets sequential designs be validated before PnR works.
+    pub fn new_ideal(netlist: &Netlist, celllib: &CellLibrary) -> Result<Self> {
+        Self::build(netlist, celllib, None)
+    }
+
+    fn build(
+        netlist: &Netlist,
+        celllib: &CellLibrary,
+        routing: Option<&RoutingResult>,
+    ) -> Result<Self> {
+        // dense net indexing (netlist ids are sparse yosys bit numbers)
+        let mut net_index: HashMap<NetId, usize> = HashMap::new();
+        for net in &netlist.nets {
+            let next = net_index.len();
+            net_index.entry(net.id).or_insert(next);
+        }
+        for id in [CONST0_NET, CONST1_NET] {
+            let next = net_index.len();
+            net_index.entry(id).or_insert(next);
+        }
+        let n_nets = net_index.len();
+
+        // routing connectivity: net delivers only if every sink route exists
+        let mut delivered_ok = vec![true; n_nets];
+        let mut failed_nets = Vec::new();
+        if let Some(routing) = routing {
+            let routed: HashSet<NetId> = routing.wires.iter().map(|w| w.net_id).collect();
+            for net in &netlist.nets {
+                let needs_route = net.driver.is_some()
+                    && !net.sinks.is_empty()
+                    && !(matches!(net.driver, Some((id, _)) if id == u32::MAX)
+                        && net.sinks.iter().all(|(id, _)| *id == u32::MAX));
+                if needs_route && !routed.contains(&net.id) {
+                    delivered_ok[net_index[&net.id]] = false;
+                    failed_nets.push(net.id);
+                }
+            }
+        }
+
+        // port name -> dense net (multi-bit ports use "name[i]")
+        let mut input_ports = HashMap::new();
+        let mut output_ports = HashMap::new();
+        for port in &netlist.ports {
+            let multi_bit = port.net_ids.len() > 1;
+            for (bit_idx, &net_id) in port.net_ids.iter().enumerate() {
+                let endpoint_name = if multi_bit {
+                    format!("{}[{}]", port.name, bit_idx)
+                } else {
+                    port.name.clone()
+                };
+                let dense = net_index[&net_id];
+                match port.direction {
+                    PortDir::Input => {
+                        input_ports.insert(endpoint_name, dense);
+                    }
+                    PortDir::Output => {
+                        output_ports.insert(endpoint_name, dense);
+                    }
+                    PortDir::InOut => {
+                        input_ports.insert(endpoint_name.clone(), dense);
+                        output_ports.insert(endpoint_name, dense);
+                    }
+                }
+            }
+        }
+
+        // build cells with celldef-port-ordered inputs
+        let mut comb_unordered = Vec::new();
+        let mut dffs = Vec::new();
+
+        for cell in &netlist.cells {
+            if cell.cell_type == "$_PROBE_" {
+                continue;
+            }
+            let op = match cell.cell_type.as_str() {
+                "$_NOT_" => Some(GateOp::Not),
+                "$_AND_" => Some(GateOp::And),
+                "$_NAND_" => Some(GateOp::Nand),
+                "$_OR_" => Some(GateOp::Or),
+                "$_NOR_" => Some(GateOp::Nor),
+                "$_XOR_" => Some(GateOp::Xor),
+                "$_MUX_" => Some(GateOp::Mux),
+                "$_DFF_P_" => None,
+                other => bail!("simulator: unknown cell type '{}' ({})", other, cell.name),
+            };
+
+            let celldef = celllib
+                .get(&cell.cell_type)
+                .ok_or_else(|| anyhow::anyhow!("no celldef for {}", cell.cell_type))?;
+
+            let mut inputs: Vec<usize> = Vec::new();
+            let mut output: Option<usize> = None;
+            for port_def in &celldef.ports {
+                let Some(net_ids) = cell.connections.get(&port_def.name) else {
+                    continue;
+                };
+                let Some(&nid) = net_ids.first() else {
+                    continue;
+                };
+                let dense = *net_index
+                    .get(&nid)
+                    .ok_or_else(|| anyhow::anyhow!("unmapped net {} on {}", nid, cell.name))?;
+                match port_def.direction {
+                    PortDirection::Input => inputs.push(dense),
+                    PortDirection::Output => output = Some(dense),
+                }
+            }
+            let output = output
+                .ok_or_else(|| anyhow::anyhow!("cell {} has no connected output", cell.name))?;
+
+            match op {
+                Some(op) => {
+                    let expected = match op {
+                        GateOp::Not => 1,
+                        GateOp::Mux => 3,
+                        _ => 2,
+                    };
+                    if inputs.len() != expected {
+                        bail!(
+                            "cell {} ({}): {} connected inputs, expected {}",
+                            cell.name,
+                            cell.cell_type,
+                            inputs.len(),
+                            expected
+                        );
+                    }
+                    let mut arr = [0usize; 3];
+                    arr[..inputs.len()].copy_from_slice(&inputs);
+                    comb_unordered.push(CombCell {
+                        op,
+                        inputs: arr,
+                        n_inputs: inputs.len(),
+                        output,
+                    });
+                }
+                None => {
+                    if inputs.len() != 2 {
+                        bail!("DFF {} needs D and C connected", cell.name);
+                    }
+                    // celldef port order for $_DFF_P_ is D, C, Q
+                    dffs.push(Dff {
+                        d: inputs[0],
+                        c: inputs[1],
+                        q: output,
+                        last_c: false,
+                    });
+                }
+            }
+        }
+
+        // topological levelization (Kahn). Sources: primary inputs, DFF Qs,
+        // constants, undriven nets. Edges: comb cell -> comb cells reading
+        // its output net.
+        let n_comb = comb_unordered.len();
+        let mut driver_of_net: Vec<Option<usize>> = vec![None; n_nets];
+        for (ci, cell) in comb_unordered.iter().enumerate() {
+            driver_of_net[cell.output] = Some(ci);
+        }
+        let mut indegree = vec![0usize; n_comb];
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n_comb];
+        for (ci, cell) in comb_unordered.iter().enumerate() {
+            for &inp in &cell.inputs[..cell.n_inputs] {
+                if let Some(driver) = driver_of_net[inp] {
+                    indegree[ci] += 1;
+                    readers[driver].push(ci);
+                }
+            }
+        }
+
+        let mut queue: Vec<usize> = (0..n_comb).filter(|&ci| indegree[ci] == 0).collect();
+        let mut topo_order = Vec::with_capacity(n_comb);
+        let mut head = 0;
+        while head < queue.len() {
+            let ci = queue[head];
+            head += 1;
+            topo_order.push(ci);
+            for &r in &readers[ci] {
+                indegree[r] -= 1;
+                if indegree[r] == 0 {
+                    queue.push(r);
+                }
+            }
+        }
+        if topo_order.len() != n_comb {
+            bail!(
+                "combinational loop detected: {} of {} cells unorderable",
+                n_comb - topo_order.len(),
+                n_comb
+            );
+        }
+
+        let mut comb: Vec<CombCell> = Vec::with_capacity(n_comb);
+        let mut taken: Vec<Option<CombCell>> = comb_unordered.into_iter().map(Some).collect();
+        for ci in topo_order {
+            comb.push(taken[ci].take().unwrap());
+        }
+
+        let mut values = vec![false; n_nets];
+        values[net_index[&CONST1_NET]] = true;
+
+        let mut sim = Self {
+            values,
+            delivered_ok,
+            comb,
+            dffs,
+            net_index,
+            input_ports,
+            output_ports,
+            failed_nets,
+        };
+        sim.eval_comb();
+        for i in 0..sim.dffs.len() {
+            sim.dffs[i].last_c = sim.read_net(sim.dffs[i].c);
+        }
+        Ok(sim)
+    }
+
+    #[inline]
+    fn read_net(&self, dense: usize) -> bool {
+        self.values[dense] && self.delivered_ok[dense]
+    }
+
+    fn eval_comb(&mut self) {
+        for cell in &self.comb {
+            let a = self.values[cell.inputs[0]] && self.delivered_ok[cell.inputs[0]];
+            let v = match cell.op {
+                GateOp::Not => !a,
+                _ => {
+                    let b = self.values[cell.inputs[1]] && self.delivered_ok[cell.inputs[1]];
+                    match cell.op {
+                        GateOp::And => a && b,
+                        GateOp::Nand => !(a && b),
+                        GateOp::Or => a || b,
+                        GateOp::Nor => !(a || b),
+                        GateOp::Xor => a ^ b,
+                        GateOp::Mux => {
+                            let s =
+                                self.values[cell.inputs[2]] && self.delivered_ok[cell.inputs[2]];
+                            if s {
+                                b
+                            } else {
+                                a
+                            }
+                        }
+                        GateOp::Not => unreachable!(),
+                    }
+                }
+            };
+            self.values[cell.output] = v;
+        }
+    }
+
+    /// Evaluate combinational logic, then fire any DFFs whose clock nets
+    /// saw a rising edge; repeat until no more edges fire (handles derived
+    /// clocks; primary-clock designs converge in one iteration).
+    pub fn propagate(&mut self) {
+        self.eval_comb();
+        for _ in 0..8 {
+            let mut captures: Vec<(usize, bool)> = Vec::new();
+            for dff in &mut self.dffs {
+                let c_now = self.values[dff.c] && self.delivered_ok[dff.c];
+                if c_now && !dff.last_c {
+                    captures.push((dff.q, self.values[dff.d] && self.delivered_ok[dff.d]));
+                }
+                dff.last_c = c_now;
+            }
+            if captures.is_empty() {
+                return;
+            }
+            for (q, v) in captures {
+                self.values[q] = v;
+            }
+            self.eval_comb();
+        }
+        log::warn!("propagate: clock edges still firing after 8 iterations");
+    }
+
+    pub fn set_input(&mut self, name: &str, value: bool) -> bool {
+        if let Some(&dense) = self.input_ports.get(name) {
+            self.values[dense] = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// One full clock cycle on the named clock input: low phase, then
+    /// rising edge (DFF capture), leaving the clock high-evaluated and
+    /// then returned low without an edge.
+    pub fn step_clock(&mut self, clock: &str) -> Result<()> {
+        if !self.set_input(clock, false) {
+            bail!("unknown clock input '{}'", clock);
+        }
+        self.propagate();
+        self.set_input(clock, true);
+        self.propagate();
+        self.set_input(clock, false);
+        self.propagate();
+        Ok(())
+    }
+
+    pub fn read_output(&self, name: &str) -> Option<bool> {
+        self.output_ports.get(name).map(|&dense| self.read_net(dense))
+    }
+
+    /// Current boolean value of every net (dense scan) — used by the
+    /// electrical differ to compare gate-level expectation vs in-world
+    /// power.
+    pub fn net_values(&self) -> Vec<(NetId, bool)> {
+        self.net_index
+            .iter()
+            .map(|(&nid, &idx)| (nid, self.values[idx] && self.delivered_ok[idx]))
+            .collect()
+    }
+
+    pub fn routing_failures(&self) -> Vec<NetId> {
+        self.failed_nets.clone()
+    }
+
+    pub fn net_count(&self) -> usize {
+        self.net_index.len()
+    }
+
+    /// Combinational test vector: set inputs, propagate, compare.
+    /// If `clock` is given, a full clock cycle runs after inputs settle.
+    pub fn run_test_vector(
+        &mut self,
+        inputs: &[(&str, bool)],
+        expected: &[(&str, bool)],
+        clock: Option<&str>,
+    ) -> Result<(bool, Vec<(String, bool, bool)>)> {
+        for (name, value) in inputs {
+            self.set_input(name, *value);
+        }
+        match clock {
+            Some(clk) => self.step_clock(clk)?,
+            None => self.propagate(),
+        }
+
+        let mut results = Vec::new();
+        let mut all_pass = true;
+        for (name, exp) in expected {
+            let actual = self.read_output(name).unwrap_or(false);
+            if actual != *exp {
+                all_pass = false;
+            }
+            results.push((name.to_string(), *exp, actual));
+        }
+        Ok((all_pass, results))
+    }
+}

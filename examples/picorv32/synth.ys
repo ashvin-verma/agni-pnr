@@ -1,0 +1,15 @@
+# Synthesize picorv32 (reference core, unmodified) to the agni-pnr cell set.
+# Usage: yosys -s synth.ys   (run from examples/picorv32/)
+
+read_verilog ../../third_party/picorv32/picorv32.v
+synth -top picorv32 -run begin:fine
+memory_map
+techmap
+opt
+# our cell library has exactly one sequential cell: plain posedge DFF
+dfflegalize -cell $_DFF_P_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX
+opt_clean
+stat
+write_json picorv32_synth.json
+write_verilog -noattr picorv32_synth.v

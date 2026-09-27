@@ -1,0 +1,331 @@
+# AgniPnR
+
+Place-and-route compiler targeting Minecraft redstone. Verilog → Yosys → netlist → place → route → .schem → MCHPRS simulation.
+
+## Architecture
+
+```
+full_adder.v → [Yosys] → netlist.json → [agni-pnr] → output.schem
+                                              │
+                              ┌────────────────┼────────────────┐
+                              ▼                ▼                ▼
+                          celllib          placer            router
+                        (gate defs)    (row / anneal)    (A* + rip-up)
+                              │                │                │
+                              └────────────────┼────────────────┘
+                                               ▼
+                                       export (.schem)
+                                               │
+                                               ▼
+                                    sim (redstone tick sim)
+```
+
+**Source layout:**
+- `src/main.rs` — CLI, 5-stage `test` command (pre-synth → synth → post-synth → PNR → post-PNR sim)
+- `src/netlist/` — Yosys JSON parser, netlist IR (Cell, Net, Port)
+- `src/celllib/` — Gate definitions: NOT, AND, OR, XOR, NAND, NOR, DFF, MUX, PROBE. Pos3, Direction types live here.
+- `src/placer/` — Row-based baseline + simulated annealing with overlap penalty. Outputs `Placement`.
+- `src/router/` — A* maze router with signal-strength tracking, auto-repeater insertion, same-net reuse, bend/via penalties, rip-up-and-reroute. Outputs `RoutingResult`.
+- `src/export/` — Sponge Schematic v2 (.schem) NBT exporter.
+- `src/sim/` — Post-PNR redstone tick simulator (`redstone.rs`), RCON client (`rcon.rs`, unused — MCHPRS lacks RCON), test vector parser.
+- `examples/` — Verilog sources, testbenches, Yosys scripts, test vector files.
+
+## Build & test
+
+```sh
+cargo build
+cargo run -- --help
+
+# Full 5-stage test (pre-synth sim → synth → post-synth sim → PNR → post-PNR sim):
+cargo run -- test --verilog examples/full_adder.v \
+  --testbench-v examples/full_adder_tb.v \
+  --testbench examples/full_adder.tv \
+  --anneal
+
+# PNR only:
+cargo run -- --netlist examples/full_adder_yosys.json --output out.schem --anneal
+
+# Post-PNR sim only:
+cargo run -- sim --netlist examples/full_adder_yosys.json --testbench examples/full_adder.tv
+```
+
+Requires: `yosys`, `iverilog`, `vvp` (all installed via brew).
+
+## Current state (post picorv32 bring-up)
+
+Working at scale — picorv32 (11,531 cells, 11,566 nets) goes through the full flow in ~90s:
+synth → post-synth sim green → place (slot anneal, ~7s) → route (0 failed nets, ~75s) → post-PnR CPU sim (`sim-cpu`) runs the testbench_ez program, CHECK PASS.
+
+- **Placer**: slot-based annealing over row permutations (every state legal, no lossy legalization), incremental per-net HPWL deltas, auto-sized area (~30% util), move budget scales with cell count. `examples/picorv32/` has the flow scripts.
+- **Router**: flat-grid A* (epoch-stamped scratch), multi-source tree routing per net (critical for clk's 1601 sinks), weighted heuristic (x1.5), pin-access reservation with I/O escape lanes + unused-claim release, PathFinder-style negotiated congestion (soft routing with eviction, escalating penalties, frozen mega-trees).
+- **Simulator** (`src/sim/redstone.rs`): levelized two-phase eval, edge-triggered `$_DFF_P_`, routing failures floor nets to 0. `src/sim/cpu_harness.rs` is a bus-functional model of picorv32's memory interface. `.tv` files support a `clock:` header for clocked vectors.
+
+## M5 progress: MCHPRS in-process + real gate geometries (DONE)
+
+- **MCHPRS embedded as a library** (git deps rev 8734f72, `mchprs_world` with `testing` feature): `src/sim/mc.rs` has `McSim` — TestWorld + schematic paste + interpreted-engine tick loop + lever inputs + wire-power outputs. The exporter writes a `<name>.ports.json` sidecar (schem-relative port coords) for the harness.
+- **All 8 gates have real, MCHPRS-verified redstone geometries** (`cargo test` runs full truth tables + a 5-step DFF sequence in the real engine): torch NOT/NAND/AND, repeater-merge OR/NOR, XOR with an elevated y=2 wire bridge (only gate needing a signal crossing), composed-NAND MUX with repeater diodes, master/slave repeater-lock DFF (data reps delay=2, lock reps delay=1 so locks win races).
+- **Redstone layout rules learned (encoded in celllib comments + tests)**: a wire only powers blocks it POINTS into — E-W merge rows never power southern solids, so every torch-attach solid is fed by a dedicated N-S tap wire; wire merges are bidirectional, so signal fan-outs need repeater diodes; repeater `facing` = input side; wall-torch `facing` points away from attach block.
+
+## M5 status: physical routing + sim-mc (in progress)
+
+**Working:** `sim-mc` runs any design inside MCHPRS (PnR → .schem + ports
+sidecar → paste → lever inputs → wire-power outputs), with an automated
+physical link checker (`sim::mc::verify_physical`) that pinpoints broken
+staircases/supports/repeater orientations. **xor_gate passes 4/4 in
+MCHPRS** — first full Verilog→redstone proof. Physical routing model:
+staircase-only y-moves with headroom claims, support-block ownership
+(SUPPORT_BLOCKER), cardinal±1y wire isolation, cell-boundary wire
+hazards, flat-only repeaters with input-side facing.
+
+**Intermediate suite** (`examples/run_suite.sh`): xor_gate, counter4,
+adder4, sevenseg (43c), alu4 (50c), shift8 (17c, 8 DFF), mult4 (69c).
+Current table: gate-level green for xor/counter4/adder4/shift8; sevenseg/
+alu4/mult4 fail because **physical routing saturates around 40-70 cells
+under the new isolation rules** (39/49 nets unrouted on sevenseg) — the
+suite's purpose. MCHPRS runs blocked on the same unrouted nets (sim-mc
+refuses partial schematics).
+
+## M5 frontier (2026-07-14): ENTIRE SUITE GREEN IN MCHPRS — 7/7 designs, all vectors
+
+Every suite design passes every vector inside the real engine
+(gate-level | MCHPRS): xor 4/4|4/4, counter4 11/11|11/11, adder4 6/6|6/6,
+sevenseg 5/5|5/5, alu4 6/6|**6/6**, shift8 8/8|**8/8**, mult4 7/7|**7/7**.
+12 unit tests green; zero invariant violations. Suite runs at
+`--settle-ticks 128` (settle() early-stops at quiescence; 40 truncated
+mult4's legitimate propagation depth).
+
+Final round of mechanisms (all src/router/mod.rs unless noted):
+- **Repeater-bypass self-latch guard**: a path's post-repeater wire that
+  lands conduction-adjacent (cardinal ±1y) to its own PRE-repeater cells
+  feeds the diode's output back to its input → latches ON forever
+  (mult4 net 3 read 15 with its lever off). A* nodes carry `rep_dist`;
+  moves adjacent to cells strictly before the last repeater are rejected
+  (post-repeater self-adjacency is same-potential, legal). Checker class
+  `[repeater-bypass]` backs it up at commit.
+- **Reactive soft corridors**: sinks (min_strength≥3) of nets that FAIL
+  the hard pass get a z-2 approach-corridor claim (ClaimKind::SoftCorridor,
+  soft-crossable) before negotiation. Reactive-only — up-front corridors
+  re-timed counter4's clock.
+- **Boost-before-sink + corridor gate**: at the straight-flat cell before
+  a corridor sink, place a repeater if arrival < sink_min; the cell north
+  of a corridor sink may only be entered flat from due north so the boost
+  site is always straight-flat.
+- **Lever first-hop rule** (`lever_cells`): sim-mc swaps top-level input
+  port wires for levers; a lever can't power a staircase diagonal, so the
+  first hop off an input port must be flat.
+- **Per-sink-window rip-up**: every 10th requeue of a still-failing net,
+  rip all non-frozen nets within Chebyshev r≤4 of its endpoints (breaks
+  stable two-net eviction oscillation — alu4's wedge).
+
+**Root cause of sevenseg 0/5 (and counter4's flaky clock): one global
+PIN_STRENGTH constant where real gates differ per pin, both directions.**
+Now computed from gate geometry by BFS in celllib (`CellPort
+{min_strength, drive_strength}`, test `port_strength_model` pins all 17
+values): output drive NOT/AND/NOR/XOR=15, NAND/DFF=14, OR=13, MUX=10;
+input minimums XOR≥3, MUX≥4, DFF D≥2, **DFF C≥5** (why clocks
+half-worked). Router threads these through NetEndpoints/resolve_port;
+A* prunes sink arrivals below the pin minimum; repeater plans decided
+ONCE at commit with tree context (stored on RoutedPath), never on other
+branches' cells; new `[repeater-crossing]` checker class. The
+generalized differ is `diff_electrical(synth_json, tv)` in src/sim/mc.rs
+(+ per-design #[ignore] tests).
+
+**Reverted with in-code comments** (measured worse on the real suite):
+sink-aware regen threshold, boost-before-sink rule — near capacity, any
+global strength-model change reshuffles every route.
+
+**Remaining: routability/capacity under the correct electrical rules**
+(mult4/shift8/alu4; their old "clean" routes were electrically fake —
+mult4 was 3/7 in-world). Every failing net has an XOR sink (min 3).
+Isolation data: sink-min prune costs ~1 net, model reshuffle ~1.
+Exhausted spacings 4–16, 2.4× negotiation budgets. Candidate directions:
+reserved straight approach corridors for high-min pins (claim (pin.x,
+z-2) so a boost repeater site always exists at z-1), per-sink-window
+rip-up. Repro: `cargo run --release -- sim-mc --netlist
+examples/mult4_synth.json --testbench examples/mult4.tv --anneal
+--settle-ticks 40` → "2 nets failed to route".
+
+## Previous frontier (2026-07-08, solved)
+
+**adder4 is 6/6 in MCHPRS — first multi-gate design fully electrically
+correct in-world.** The commit-time invariant checker
+(`check_path_invariants` / `validate_routes`, src/router/mod.rs ~1286,
+wired into every commit site, results in `RoutingResult.violations`,
+default on ≤2000 nets) found the divergence: a net's OWN second branch
+flanking its OWN input pin (same-net adjacency is isolation-exempt, so
+only the owner could ever bend a pin's N-S wire shape). Fixes landed:
+- **Pin air-guards** (`pin_claim_cells`): E/W flanks of every input pin
+  at pin level AND y-1 are claimed air — blocks the owning net's own
+  flanking wires, elevated diagonals (via support rule), and
+  down-diagonal connections.
+- **Torch strong-power rule** (`cell_torch` bitmap): no wire support may
+  sit 2 above a lit torch (torch strong-powers the block above → wire
+  reads 15 permanently).
+- **Repeater-seed exclusion**: branch seeds never start on repeater
+  cells (one-way diodes; a perpendicular exit is dead from hop 0).
+- Short detector: staircase-diagonal pairs only short when no blocking
+  solid above the lower wire.
+
+Suite (gate-level | MCHPRS): xor 4/4|4/4, counter4 11/11|4/11,
+adder4 6/6|**6/6**, sevenseg 5/5|0/5, alu4 6/6|unroutable(1 net),
+shift8 8/8|5/8, mult4 7/7|3/7. Checker reports ZERO violations on
+everything that routes — remaining gaps are not rule divergence.
+
+## picorv32 under physical rules: first full run (2026-07-15)
+
+Placer FIXED (dense-pack legalization — `candidate_x = next_x[row]`, the
+old `.max(target_x)` left gaps that falsely exhausted all rows; 11.5k
+cells place in ~12s, HPWL 5.68M, area 2800x2800, 108 rows). Router made
+~24x faster at scale via exact, size-gated fixes (bounded window
+escalation replacing 47M-node full-grid floods, boundary-touch cutoff,
+flat_run lazy ancestor windows; length-proportional iter caps TRIED AND
+REVERTED — false-failed genuine routes). Constants: picorv32 has NO
+constant-fed cell inputs, only output bits tied to 0 → unconnected pin
+reads 0 = correct, no code needed. Suite stayed 7/7 green throughout.
+
+**Result: 2627/11566 nets FAIL to route (CHECK FAIL). 12.2h wall
+(hard pass 4.9h, negotiation 7h → 3307→2627, stalled at process cap),
+1.35GB RSS.** Failure rate grows with net size (9.6% at 500 smallest →
+28.6% overall). This is a capacity wall: same 8-spacing + ~12 routing
+layers that saturate at 50-70 cells with corridors barely enabled
+worked; 11.5k cells under full isolation/electrical rules need a
+structural lever, not tuning. Iteration speed is the meta-problem:
+12h/experiment is unworkable — build a faster loop first.
+
+## picorv32 capacity: diagnosis round (2026-07-16)
+
+**Fast loop built**: `route-bench` subcommand + env knobs
+(AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
+AGNI_FAIL_DIAG=path per-net failure dumps). Bit-identical to full-run
+hard pass (48@500 … 937@5000); first-2000 profile in 154s.
+
+**Failure anatomy (from dumps, not hypotheses)**: chip only 3.9-5.7%
+occupied — NOT global capacity. All failed sinks at y=0 (pin layer),
+spatially uniform, 93% single-sink nets. Routing jams into y=-1..1;
+**layers y=2..7 are ~0% used, and ~95% of failed sinks have free space
+directly above**. Approach ring is 44% cell-body. Stall split: 57%
+strength-starved (no straight-flat boost site near boxed pin), 43%
+sealed pocket. Consumed-volume multiplier 2.3-3.4x per wire.
+
+**Lever landed**: reactive corridor+boost extended to ALL sink minimums
+(corridor_min=1) for >2000-net designs (env AGNI_CORRIDOR_MIN; suite
+untouched — gated + reactive-only). Residual first-2000: 106→61 (-42%),
+first-3500: 131→113 (-14%). Projection ~1500-2260 full-run failures —
+did NOT clear the <500 gate, so no 12h run launched. Stacking tweaks
+measured: z-spacing 16 (-7%), via_penalty 1 (-10%).
+
+## Vertical approach: DISPROVEN (2026-07-16, ground-truth instrumented)
+
+Do not re-tread: baseline A* already explores y>=2 near 100% of failed
+sinks — aerial guidance (79) and z-3 corridor gating (71) both REGRESS
+vs baseline 61 on first-2000. True bottleneck (measured, 100% of
+failures): A* reaches the corridor landing z-2 but with DEAD signal via
+a bent approach; the `s<=0 && !at_straight_flat` prune kills z-2→z-1
+before the gated z-1 boost fires, and the closed set locks z-2 at the
+first cheap-dead arrival, discarding stronger-but-costlier ones.
+Strength-desync in the search, not congestion (fail_strength=0 once z-1
+reached). Full log: tmp/vertical_notes.md. Tree reverted to pristine
+baseline; suite 7/7, 12 tests.
+
+## Strength-banded pin-funnel A*: GATES CLEARED (2026-07-16)
+
+The strength-desync fix landed: (cell, band) A* states (K=4 bands:
+s<=0/1-4/5-9/10-15) confined to Chebyshev r<=2 around a corridor sink's
+landing z-2, active only for negotiation attempts of failed corridor
+sinks (suite never activates it; hard pass bit-exact). Side-map storage
+(`BandCtx`, mod.rs ~661; activation ~2917) keyed (cell,band) with full
+(parent_cell,parent_band) identity — banded came_from corruption
+structurally impossible; band-0-cell-with-flagged-parent aliasing
+handled via nf_parent_band; all three path walkers band-aware; runtime
+contiguity backstop (never fired). Dominance prune: drop iff band'>=band
+AND cost'<=cost. Env kill-switch AGNI_BAND=0.
+
+**Results (route-bench)**: first-2000 61→**8** (converged, not
+cap-limited; runs FASTER — 507s vs 709s), first-3500 114→**33** @500s,
+**14** @1500s converged. Both gates cleared by wide margin. Suite 7/7
+both columns, 12 tests. Design doc: tmp/strength_astar_notes.md.
+Lever B (placement runway) unnecessary. **Full 12h run launched**
+(simcpu3.log) — prior run: 2627 failed/CHECK FAIL.
+
+## Full run 2 (2026-07-17): fast loop FAILED to predict — 2799 failed, CHECK FAIL
+
+Banded A* + corridor_min=1 full run: hard pass identical (3307 to
+negotiation), but negotiation landed at 2799 — WORSE than run 1's 2627
+(which ran corridor_min=3, no banding). Fast loop said 61→8 @2000; the
+prediction did not transfer. Facts: negotiation processed only ~3288
+attempts in 5.6h (~6s/attempt, mid/large nets dominate) with recovery
+curve worse than run 1; fast loop samples only the SMALLEST nets where
+pin-funnel failures dominate (banding's exact class); corridor claims
+for ALL 3307 failed sinks may add net-exclusive z-2 congestion at scale
+that the 2000-net regime never sees. Also: 28.6h wall for 9.8h CPU —
+machine slept/contended; long runs need `caffeinate -is`.
+
+## Divergence diagnosis (2026-07-24): three root causes found, A/B pending
+
+Truthful benchmark built: AGNI_ROUTE_SAMPLE=K / AGNI_ROUTE_STRATA route
+every K-th net over the WHOLE order (unattempted nets keep pin claims);
+sample=3 hard-pass fidelity within 2 points of full run incl. the rise.
+Old first-N loop sampled 9.4% of failure mass at half the rate: failure
+is monotonic in rank with a cliff (0-2000: 15.6% → 10500-11000: 70.4% →
+11000+: 98.2%; nets >5000 carry 72% of mass).
+
+Findings (divergence_notes.md, F-numbered):
+- **Corridor gate was GLOBALLY scoped** (mod.rs ~3494): the flat-from-
+  due-north-only rule at z-1 applied to EVERY net, so corridor_min=1
+  scattered ~2500 one-way funnel cells + ~5000 z-2 claims chip-wide —
+  the prime suspect for run 2's regression. Owner-scoped gate
+  implemented behind AGNI_CORRIDOR_OWNED=1.
+- **Banding exonerated**: run 2 attempts 15% cheaper, recovery/attempt
+  20% worse — regression is corridor collateral, not banding cost.
+- **Negotiation stops on NO_IMPROVE while cascade backlog dominates**:
+  victims requeue FIFO at 3000-5000 depth (~5h wait at 6s/attempt), so
+  `now` never dips below `best` again; 10x budget would NOT converge.
+  Candidate: AGNI_NEG_VICTIM_FIRST=1. All new knobs default-off;
+  FIRST_N=2000 still bit-exact 48/118/209/312. Suite 7/7, 12 tests.
+- Pre-registered projection rule (F17): recovery fraction f; gate is
+  f(abA run1-config) > f(abB run2-config); predict = 3307×(1−f).
+
+**PENDING: A/B retrodiction runs abA/abB/abE (+deferred abC/abD)** —
+interrupted by battery sleep (caffeinate -s only works on AC; check
+`pmset -g ps` before long runs; poll CPU-time delta not wall time).
+Resume: see repro block at end of divergence_notes.md; then judge L1/L2,
+pick config (likely cm3+band1 or +CORRIDOR_OWNED), predict, and only
+then a full run (with caffeinate, ON AC).
+
+## Next up
+
+- Land the A/B retrodiction → recommended config → full picorv32 run.
+- If CHECK PASS: picorv32 in MCHPRS = M5 complete.
+- **Constant nets**: resolved for picorv32 (none needed). Revisit only
+  if a future design has constant-fed CELL inputs.
+
+## Conventions
+
+- Rust 2021 edition, all deps in Cargo.toml.
+- Cell types use Yosys `$_GATE_` naming: `$_NOT_`, `$_AND_`, `$_NAND_`, `$_OR_`, `$_NOR_`, `$_XOR_`, `$_MUX_`, `$_DFF_P_`, `$_PROBE_`.
+- Test vector format: `inputs: a b\noutputs: y\n0 1 | 1` (pipe-separated, `#` comments).
+- Positions are `Pos3 { x, y, z }` — x=east, y=up, z=south (Minecraft convention).
+
+## Picking the right models for workflows and subagents
+
+Rankings, higher = better. Cost reflects actual pay (OpenAI has generous limits), not list price. Intelligence is how hard a problem you can hand the model unsupervised. Taste covers UI/UX, code quality, API design, and copy.
+
+| model     | cost | intelligence | taste |
+|-----------|------|--------------|-------|
+| gpt-5.5   | 9    | 8            | 5     |
+| sonnet-5  | 5    | 5            | 7     |
+| opus-4.8  | 4    | 7            | 8     |
+| fable-5   | 2    | 9            | 9     |
+
+How to apply:
+- These are defaults, not limits. You have standing permission to override them: if a cheaper model's output doesn't meet the bar, rerun or redo the work with a smarter model without asking. Judge the output, not the price tag. Escalating costs less than shipping mediocre work.
+- Cost is a tie-breaker only; when axes conflict for anything that ships, intelligence > taste > cost.
+- Bulk/mechanical work (clear-spec implementation, data analysis, migrations): gpt-5.5 — it's effectively free.
+- Anything user-facing (UI, copy, API design) needs taste >= 7.
+- Reviews of plans/implementations: fable-5 or opus-4.8, optionally gpt-5.5 as an extra independent perspective.
+- Never use Haiku.
+- Mechanics: gpt-5.5 is only reachable through the Codex CLI — `codex exec` / `codex review` (my ~/.codex/config.toml defaults to gpt-5.5). Use the codex-implementation, codex-review, and codex-computer-use skills; for work they don't cover (investigation, data analysis), run `codex exec -s read-only` directly with a self-contained prompt.
+- Claude models (sonnet-5, opus-4.8, fable-5) run via the Agent/Workflow model parameter.
+
+Using gpt-5.5 inside workflows and subagents (the model parameter only takes Claude models, so use a wrapper):
+- Spawn a thin Claude wrapper agent with `model: 'sonnet', effort: 'low'` whose prompt instructs it to write a self-contained codex prompt, run `codex exec` via Bash, and return the result.

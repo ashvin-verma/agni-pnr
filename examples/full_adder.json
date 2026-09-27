@@ -1,0 +1,55 @@
+{
+  "modules": {
+    "full_adder": {
+      "ports": {
+        "a":    { "direction": "input",  "bits": [2] },
+        "b":    { "direction": "input",  "bits": [3] },
+        "cin":  { "direction": "input",  "bits": [4] },
+        "sum":  { "direction": "output", "bits": [5] },
+        "cout": { "direction": "output", "bits": [6] }
+      },
+      "cells": {
+        "xor0": {
+          "type": "$_XOR_",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": { "A": [2], "B": [3], "Y": [10] },
+          "parameters": {}
+        },
+        "xor1": {
+          "type": "$_XOR_",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": { "A": [10], "B": [4], "Y": [5] },
+          "parameters": {}
+        },
+        "and0": {
+          "type": "$_AND_",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": { "A": [2], "B": [3], "Y": [11] },
+          "parameters": {}
+        },
+        "and1": {
+          "type": "$_AND_",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": { "A": [10], "B": [4], "Y": [12] },
+          "parameters": {}
+        },
+        "or0": {
+          "type": "$_OR_",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": { "A": [11], "B": [12], "Y": [6] },
+          "parameters": {}
+        }
+      },
+      "netnames": {
+        "a":       { "bits": [2] },
+        "b":       { "bits": [3] },
+        "cin":     { "bits": [4] },
+        "sum":     { "bits": [5] },
+        "cout":    { "bits": [6] },
+        "a_xor_b": { "bits": [10] },
+        "a_and_b": { "bits": [11] },
+        "ab_and_cin": { "bits": [12] }
+      }
+    }
+  }
+}
