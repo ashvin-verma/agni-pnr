@@ -48,6 +48,8 @@ enum GateOp {
 struct Dff {
     d: usize,
     c: usize,
+    /// optional synchronous enable (`$_DFFE_PP_`): Q holds when E is low
+    e: Option<usize>,
     q: usize,
     last_c: bool,
 }
@@ -146,7 +148,7 @@ impl PostPnrSim {
                 "$_NOR_" => Some(GateOp::Nor),
                 "$_XOR_" => Some(GateOp::Xor),
                 "$_MUX_" => Some(GateOp::Mux),
-                "$_DFF_P_" => None,
+                "$_DFF_P_" | "$_DFFE_PP_" => None,
                 other => bail!("simulator: unknown cell type '{}' ({})", other, cell.name),
             };
 
@@ -200,13 +202,15 @@ impl PostPnrSim {
                     });
                 }
                 None => {
-                    if inputs.len() != 2 {
-                        bail!("DFF {} needs D and C connected", cell.name);
+                    let has_e = cell.cell_type == "$_DFFE_PP_";
+                    if inputs.len() != 2 + has_e as usize {
+                        bail!("DFF {} needs D, C{} connected", cell.name, if has_e { ", E" } else { "" });
                     }
-                    // celldef port order for $_DFF_P_ is D, C, Q
+                    // celldef port order: D, C, [E], Q
                     dffs.push(Dff {
                         d: inputs[0],
                         c: inputs[1],
+                        e: if has_e { Some(inputs[2]) } else { None },
                         q: output,
                         last_c: false,
                     });
@@ -326,7 +330,10 @@ impl PostPnrSim {
             for dff in &mut self.dffs {
                 let c_now = self.values[dff.c] && self.delivered_ok[dff.c];
                 if c_now && !dff.last_c {
-                    captures.push((dff.q, self.values[dff.d] && self.delivered_ok[dff.d]));
+                    let en = dff.e.map_or(true, |e| self.values[e] && self.delivered_ok[e]);
+                    if en {
+                        captures.push((dff.q, self.values[dff.d] && self.delivered_ok[dff.d]));
+                    }
                 }
                 dff.last_c = c_now;
             }

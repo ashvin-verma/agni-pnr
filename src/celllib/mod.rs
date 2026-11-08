@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+pub mod seq;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
     pub x: i32,
@@ -117,6 +119,7 @@ impl CellLibrary {
         self.cells.insert("$_NAND_".into(), nand_gate());
         self.cells.insert("$_NOR_".into(), nor_gate());
         self.cells.insert("$_PROBE_".into(), probe_cell());
+        seq::register(&mut self.cells);
 
         // Fill in each port's electrical model from the cell's physical
         // wire geometry (see CellPort::min_strength / drive_strength).
@@ -704,5 +707,10 @@ mod strength_tests {
         assert_eq!(port("$_MUX_", "S").min_strength, 4);
         assert_eq!(port("$_DFF_P_", "D").min_strength, 2);
         assert_eq!(port("$_DFF_P_", "C").min_strength, 5);
+        // enable flop (celllib/seq.rs)
+        assert_eq!(port("$_DFFE_PP_", "Q").drive_strength, 14);
+        assert_eq!(port("$_DFFE_PP_", "D").min_strength, 2);
+        assert_eq!(port("$_DFFE_PP_", "E").min_strength, 2);
+        assert_eq!(port("$_DFFE_PP_", "C").min_strength, 4);
     }
 }
