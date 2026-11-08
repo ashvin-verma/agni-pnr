@@ -121,46 +121,57 @@ impl Default for RouterConfig {
     }
 }
 
+/// One packed u32 per cell: low 22 bits = occupancy code (0 = free,
+/// net+1, or the two blocker sentinels), high bits = boolean cell flags.
+/// Net ids must stay below OCC_MAX_NET (asserted on write).
+const OCC_BITS: u32 = 22;
+const OCC_MASK: u32 = (1 << OCC_BITS) - 1;
+const OCC_CELL_BLOCKER: u32 = OCC_MASK;
+const OCC_SUPPORT_BLOCKER: u32 = OCC_MASK - 1;
+const F_PORTS: u32 = 1 << 22;
+const F_PIN_RESERVED: u32 = 1 << 23;
+const F_CLAIMED: u32 = 1 << 24;
+const F_IS_WIRE: u32 = 1 << 25;
+const F_WIRE_HAZARD: u32 = 1 << 26;
+const F_INPUT_PIN: u32 = 1 << 27;
+const F_TORCH: u32 = 1 << 28;
+const F_LEVER: u32 = 1 << 29;
+const F_CORRIDOR: u32 = 1 << 30;
+
 struct OccupancyGrid {
     bounds: GridBounds,
-    occ: Vec<u32>,
-    cell_ports: Vec<bool>,
+    /// packed per-cell word (occupancy code + flags), see OCC_BITS
+    cells: Vec<u32>,
+    /// owner (occ-encoded) of hazard cells; sparse, read only when F_WIRE_HAZARD
+    hazard_owner_map: HashMap<u32, u32>,
+    /// occ-encoded owner of each corridor sink; sparse, read only when F_CORRIDOR
+    corridor_owner_map: HashMap<u32, u32>,
     /// cells reserved for pin access — never soft-crossable by other nets
-    pin_reserved: Vec<bool>,
     /// net-owned cells that are headroom claims, NOT physical wires —
     /// they must stay air (a wire there would cut the diagonal below)
-    claimed: Vec<bool>,
     /// cells holding an actual routed WIRE (set by mark()), as opposed to
     /// a pin-access reservation or headroom claim. The support rule only
     /// rejects real wires below: a net's own y-1 pin reservation is
     /// exactly the support slot its pin wire will use, not an obstacle.
-    is_wire: Vec<bool>,
     /// cell-internal wires/torches: routed wires adjacent to these
     /// connect/interfere; only the owning net may neighbor its own pin
-    cell_wire_hazard: Vec<bool>,
     /// hazard cells electrically belonging to a pin's net (the wire or
     /// torch feeding the pin) — that net may legally sit next to them
-    hazard_owner: Vec<u32>,
     /// cell INPUT pins: these may only be entered from the north (z-1).
     /// The pin wire must form a N-S line to point into (and weakly power)
     /// the gate's torch-attach solid behind it; an east/west arrival
     /// leaves the solid unpowered and the gate stuck.
-    cell_input_pin: Vec<bool>,
     /// cells holding a redstone TORCH (gate internals). A torch STRONGLY
     /// powers the solid block directly above it, and a routed wire resting
     /// on a strongly-powered block reads full power — so a wire two levels
     /// above a torch is shorted permanently high. No wire's support block
     /// may sit directly above one of these.
-    cell_torch: Vec<bool>,
     /// nets too large to evict (clock/reset trees) — hard in soft mode
     frozen: HashSet<NetId>,
     /// flat mirror of `frozen`, indexed by NetId (hot-path lookups)
     frozen_bm: Vec<bool>,
     /// flat mirrors of lever_cells / corridor_sinks / corridor_owner, indexed by cell
-    lever_bm: Vec<bool>,
-    corridor_bm: Vec<bool>,
     /// occ-encoded (net+1) owner of each corridor sink, 0 = none
-    corridor_owner_bm: Vec<u32>,
     /// input-pin sink positions granted a reserved straight approach
     /// corridor. Populated REACTIVELY after the hard pass with the high-min
     /// (XOR/MUX) sinks of nets that failed to route, so a cleanly-routing
@@ -189,20 +200,11 @@ impl OccupancyGrid {
         let len = bounds.len();
         Self {
             bounds,
-            occ: vec![0; len],
-            cell_ports: vec![false; len],
-            pin_reserved: vec![false; len],
-            claimed: vec![false; len],
-            is_wire: vec![false; len],
-            cell_wire_hazard: vec![false; len],
-            hazard_owner: vec![0; len],
-            cell_input_pin: vec![false; len],
-            cell_torch: vec![false; len],
+            cells: vec![0; len],
+            hazard_owner_map: HashMap::new(),
+            corridor_owner_map: HashMap::new(),
             frozen: HashSet::new(),
             frozen_bm: Vec::new(),
-            lever_bm: vec![false; len],
-            corridor_bm: vec![false; len],
-            corridor_owner_bm: vec![0; len],
             corridor_sinks: HashSet::new(),
             corridor_owner: HashMap::new(),
             corridor_owned: std::env::var("AGNI_CORRIDOR_OWNED")
@@ -233,15 +235,15 @@ impl OccupancyGrid {
     ) -> Option<u32> {
         let idx = self.index(*pos)?;
 
-        if (self.occ[idx] == CELL_BLOCKER || self.occ[idx] == SUPPORT_BLOCKER)
-            && !self.cell_ports[idx]
+        if (self.occ(idx) == CELL_BLOCKER || self.occ(idx) == SUPPORT_BLOCKER)
+            && !self.cell_ports(idx)
         {
             return None;
         }
 
         // input pins are tree LEAVES: any extra wire connection bends the
         // pin's N-S shape and it stops powering the gate solid behind it
-        if self.cell_input_pin[idx] && !is_endpoint {
+        if self.cell_input_pin(idx) && !is_endpoint {
             return None;
         }
 
@@ -249,7 +251,7 @@ impl OccupancyGrid {
         if let Some(existing_net) = self.net_at_index(idx) {
             if existing_net == net_id {
                 // own headroom claim must stay air — never a wire
-                if self.claimed[idx] {
+                if self.claimed(idx) {
                     return None;
                 }
                 // own WIRE / pin-claim cell is reusable at no cost, BUT the
@@ -263,7 +265,7 @@ impl OccupancyGrid {
                 // shorting the two nets. Fall through instead of returning.
             } else if !is_endpoint {
                 match soft_penalty {
-                    Some(p) if !self.pin_reserved[idx] && !self.is_frozen(existing_net) => {
+                    Some(p) if !self.pin_reserved(idx) && !self.is_frozen(existing_net) => {
                         extra = p;
                     }
                     _ => return None,
@@ -282,12 +284,12 @@ impl OccupancyGrid {
                     // wire was always going to use — allowed (without this,
                     // every pin whose y-1 access reservation exists would be
                     // self-sealed).
-                    if self.is_wire[bidx] || self.claimed[bidx] {
+                    if self.is_wire(bidx) || self.claimed(bidx) {
                         return None;
                     }
                 } else {
                     match soft_penalty {
-                        Some(p) if !self.pin_reserved[bidx] && !self.is_frozen(other) => {
+                        Some(p) if !self.pin_reserved(bidx) && !self.is_frozen(other) => {
                             extra = extra.max(p);
                         }
                         _ => return None,
@@ -302,7 +304,7 @@ impl OccupancyGrid {
         // full power regardless of its real net. Never rest a wire there.
         let two_below = Pos3::new(pos.x, pos.y - 2, pos.z);
         if let Some(tidx) = self.index(two_below) {
-            if self.cell_torch[tidx] {
+            if self.cell_torch(tidx) {
                 return None;
             }
         }
@@ -313,13 +315,13 @@ impl OccupancyGrid {
         // and is fine; a support/cell blocker above is solid and also fine.
         let above = Pos3::new(pos.x, pos.y + 1, pos.z);
         if let Some(aidx) = self.index(above) {
-            if !self.claimed[aidx] {
+            if !self.claimed(aidx) {
                 if let Some(owner) = self.net_at_index(aidx) {
                     if owner == net_id {
                         return None; // own wire above: cannot support it from here
                     }
                     match soft_penalty {
-                        Some(p) if !self.pin_reserved[aidx] && !self.is_frozen(owner) => {
+                        Some(p) if !self.pin_reserved(aidx) && !self.is_frozen(owner) => {
                             extra = extra.max(p);
                         }
                         _ => return None,
@@ -336,9 +338,9 @@ impl OccupancyGrid {
                 let neighbor = Pos3::new(pos.x + dx, pos.y + dy, pos.z + dz);
                 if let Some(nidx) = self.index(neighbor) {
                     let owner = self.net_at_index(nidx);
-                    if self.cell_wire_hazard[nidx]
+                    if self.cell_wire_hazard(nidx)
                         && owner != Some(net_id)
-                        && self.hazard_owner[nidx] != net_to_occ(net_id)
+                        && self.hazard_owner(nidx) != net_to_occ(net_id)
                     {
                         return None; // cannot evict a cell's internals
                     }
@@ -346,7 +348,7 @@ impl OccupancyGrid {
                         if other_net != net_id {
                             match soft_penalty {
                                 Some(p)
-                                    if !self.pin_reserved[nidx]
+                                    if !self.pin_reserved(nidx)
                                         && !self.is_frozen(other_net) =>
                                 {
                                     extra = extra.max(p);
@@ -377,7 +379,7 @@ impl OccupancyGrid {
     fn add_lever(&mut self, p: Pos3) {
         self.lever_cells.insert(p);
         if let Some(i) = self.index(p) {
-            self.lever_bm[i] = true;
+            self.set_lever_bm(i, true);
         }
     }
 
@@ -385,42 +387,42 @@ impl OccupancyGrid {
         self.corridor_sinks.insert(sink);
         self.corridor_owner.insert(sink, owner);
         if let Some(i) = self.index(sink) {
-            self.corridor_bm[i] = true;
-            self.corridor_owner_bm[i] = net_to_occ(owner);
+            self.set_corridor_bm(i, true);
+            self.set_corridor_owner_bm(i, net_to_occ(owner));
         }
     }
 
     fn mark(&mut self, pos: Pos3, net_id: NetId) {
         if let Some(idx) = self.index(pos) {
-            self.occ[idx] = net_to_occ(net_id);
-            self.claimed[idx] = false;
-            self.is_wire[idx] = true;
+            self.set_occ(idx, net_to_occ(net_id));
+            self.set_claimed(idx, false);
+            self.set_is_wire(idx, true);
         }
         // claim the support cell below as shared solid infrastructure
         let below = Pos3::new(pos.x, pos.y - 1, pos.z);
         if let Some(bidx) = self.index(below) {
-            if self.occ[bidx] == 0 {
-                self.occ[bidx] = SUPPORT_BLOCKER;
+            if self.occ(bidx) == 0 {
+                self.set_occ(bidx, SUPPORT_BLOCKER);
             }
         }
     }
 
     fn mark_cell_port(&mut self, pos: Pos3) {
         if let Some(idx) = self.index(pos) {
-            self.cell_ports[idx] = true;
+            self.set_cell_ports(idx, true);
         }
     }
 
     fn mark_cell_wire_hazard(&mut self, pos: Pos3) {
         if let Some(idx) = self.index(pos) {
-            self.cell_wire_hazard[idx] = true;
+            self.set_cell_wire_hazard(idx, true);
         }
     }
 
     fn mark_cell_interior(&mut self, pos: Pos3) {
         if let Some(idx) = self.index(pos) {
-            if !self.cell_ports[idx] {
-                self.occ[idx] = CELL_BLOCKER;
+            if !self.cell_ports(idx) {
+                self.set_occ(idx, CELL_BLOCKER);
             }
         }
     }
@@ -430,18 +432,18 @@ impl OccupancyGrid {
     fn remark_support_below(&mut self, pos: Pos3) {
         let below = Pos3::new(pos.x, pos.y - 1, pos.z);
         if let Some(bidx) = self.index(below) {
-            if self.occ[bidx] == 0 {
-                self.occ[bidx] = SUPPORT_BLOCKER;
+            if self.occ(bidx) == 0 {
+                self.set_occ(bidx, SUPPORT_BLOCKER);
             }
         }
     }
 
     fn mark_claim(&mut self, pos: Pos3, net_id: NetId) {
         if let Some(idx) = self.index(pos) {
-            if self.occ[idx] == 0 || occ_to_net(self.occ[idx]) == Some(net_id) {
-                if self.occ[idx] == 0 {
-                    self.occ[idx] = net_to_occ(net_id);
-                    self.claimed[idx] = true;
+            if self.occ(idx) == 0 || occ_to_net(self.occ(idx)) == Some(net_id) {
+                if self.occ(idx) == 0 {
+                    self.set_occ(idx, net_to_occ(net_id));
+                    self.set_claimed(idx, true);
                 }
                 // an existing own WIRE stays a wire (claimed = false)
             }
@@ -453,10 +455,10 @@ impl OccupancyGrid {
         for path in paths {
             for &pos in *path {
                 if let Some(idx) = self.index(pos) {
-                    if self.occ[idx] == encoded {
-                        self.occ[idx] = 0;
-                        self.claimed[idx] = false;
-                        self.is_wire[idx] = false;
+                    if self.occ(idx) == encoded {
+                        self.set_occ(idx, 0);
+                        self.set_claimed(idx, false);
+                        self.set_is_wire(idx, false);
                     }
                 }
             }
@@ -471,12 +473,158 @@ impl OccupancyGrid {
         self.bounds.pos_from_index(idx)
     }
 
+
+    #[inline(always)]
+    fn occ(&self, i: usize) -> u32 {
+        let r = self.cells[i] & OCC_MASK;
+        if r >= OCC_SUPPORT_BLOCKER {
+            r | !OCC_MASK
+        } else {
+            r
+        }
+    }
+
+    #[inline]
+    fn set_occ(&mut self, i: usize, v: u32) {
+        let r = if v == CELL_BLOCKER {
+            OCC_CELL_BLOCKER
+        } else if v == SUPPORT_BLOCKER {
+            OCC_SUPPORT_BLOCKER
+        } else {
+            assert!(v < OCC_SUPPORT_BLOCKER, "net id exceeds packed occ range");
+            v
+        };
+        self.cells[i] = (self.cells[i] & !OCC_MASK) | r;
+    }
+
+    #[inline(always)]
+    fn flag(&self, i: usize, f: u32) -> bool {
+        self.cells[i] & f != 0
+    }
+
+    #[inline(always)]
+    fn set_flag(&mut self, i: usize, f: u32, b: bool) {
+        if b {
+            self.cells[i] |= f;
+        } else {
+            self.cells[i] &= !f;
+        }
+    }
+
+    #[inline(always)]
+    fn cell_ports(&self, i: usize) -> bool {
+        self.flag(i, F_PORTS)
+    }
+    #[inline(always)]
+    fn set_cell_ports(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_PORTS, b)
+    }
+
+    #[inline(always)]
+    fn pin_reserved(&self, i: usize) -> bool {
+        self.flag(i, F_PIN_RESERVED)
+    }
+    #[inline(always)]
+    fn set_pin_reserved(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_PIN_RESERVED, b)
+    }
+
+    #[inline(always)]
+    fn claimed(&self, i: usize) -> bool {
+        self.flag(i, F_CLAIMED)
+    }
+    #[inline(always)]
+    fn set_claimed(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_CLAIMED, b)
+    }
+
+    #[inline(always)]
+    fn is_wire(&self, i: usize) -> bool {
+        self.flag(i, F_IS_WIRE)
+    }
+    #[inline(always)]
+    fn set_is_wire(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_IS_WIRE, b)
+    }
+
+    #[inline(always)]
+    fn cell_wire_hazard(&self, i: usize) -> bool {
+        self.flag(i, F_WIRE_HAZARD)
+    }
+    #[inline(always)]
+    fn set_cell_wire_hazard(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_WIRE_HAZARD, b)
+    }
+
+    #[inline(always)]
+    fn cell_input_pin(&self, i: usize) -> bool {
+        self.flag(i, F_INPUT_PIN)
+    }
+    #[inline(always)]
+    fn set_cell_input_pin(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_INPUT_PIN, b)
+    }
+
+    #[inline(always)]
+    fn cell_torch(&self, i: usize) -> bool {
+        self.flag(i, F_TORCH)
+    }
+    #[inline(always)]
+    fn set_cell_torch(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_TORCH, b)
+    }
+
+    #[inline(always)]
+    fn lever_bm(&self, i: usize) -> bool {
+        self.flag(i, F_LEVER)
+    }
+    #[inline(always)]
+    fn set_lever_bm(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_LEVER, b)
+    }
+
+    #[inline(always)]
+    fn corridor_bm(&self, i: usize) -> bool {
+        self.flag(i, F_CORRIDOR)
+    }
+    #[inline(always)]
+    fn set_corridor_bm(&mut self, i: usize, b: bool) {
+        self.set_flag(i, F_CORRIDOR, b)
+    }
+
+    fn hazard_owner(&self, i: usize) -> u32 {
+        self.hazard_owner_map.get(&(i as u32)).copied().unwrap_or(0)
+    }
+    fn set_hazard_owner(&mut self, i: usize, v: u32) {
+        self.hazard_owner_map.insert(i as u32, v);
+    }
+    fn corridor_owner_bm(&self, i: usize) -> u32 {
+        if self.flag(i, F_CORRIDOR) {
+            self.corridor_owner_map.get(&(i as u32)).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+    fn set_corridor_owner_bm(&mut self, i: usize, v: u32) {
+        self.corridor_owner_map.insert(i as u32, v);
+    }
+
+    /// per-array byte breakdown, logged once at creation
+    fn log_layout(&self) {
+        let n = self.cells.len();
+        log::info!(
+            "OccupancyGrid: {} cells ({}x{}x{}); packed word 4 B/cell = {:.1} MB              (was occ 4 + 9 bool + hazard_owner 4 + corridor_owner 4 = 21 B/cell = {:.1} MB);              sparse owner maps replace 2 dense u32 arrays",
+            n, self.bounds.nx, self.bounds.ny, self.bounds.nz,
+            (n * 4) as f64 / 1e6, (n * 21) as f64 / 1e6
+        );
+    }
+
     fn net_at_index(&self, idx: usize) -> Option<NetId> {
-        occ_to_net(self.occ[idx])
+        occ_to_net(self.occ(idx))
     }
 
     fn len(&self) -> usize {
-        self.occ.len()
+        self.cells.len()
     }
 }
 
@@ -622,45 +770,91 @@ impl SearchWindow {
     }
 }
 
-struct AstarScratch {
-    cost: Vec<u32>,
-    stamp: Vec<u32>,
-    came_from: Vec<u32>,
+/// Per-cell A* scratch record (20 B). All-zero == never written.
+#[derive(Clone, Copy, Default)]
+struct ACell {
+    cost: u32,
+    stamp: u32,
+    came_from: u32,
     /// epoch-stamped closed set: a node is closed once popped. The
     /// heuristic is inadmissible (weighted x1.5), so without a closed set a
     /// node's `came_from` could be rewired AFTER it was already used as a
     /// predecessor — desyncing the path-dependent signal-strength model
     /// from the reconstructed path (plan_repeaters would then disagree with
     /// the router and starve). Freezing closed nodes keeps them consistent.
-    closed: Vec<u32>,
+    closed: u32,
     /// per-attempt passability memo: (epoch & 0xFFFFFF) << 8 | value, where
     /// value 255 = blocked (None) and 0..=254 = Some(extra cost)
-    pass: Vec<u32>,
+    pass: u32,
+}
+
+const ACHUNK_SHIFT: usize = 6;
+const ACHUNK: usize = 1 << ACHUNK_SHIFT;
+const ACHUNK_MASK: usize = ACHUNK - 1;
+
+/// Sparse, lazily-allocated A* scratch: the flat cell index space is cut into
+/// 64-cell chunks (runs along x) that are allocated on first WRITE. Reads of
+/// an unallocated chunk behave exactly like a never-written dense cell (all
+/// zeros; epochs start at 1). Chunks persist across searches (epoch-stamped,
+/// never cleared), so memory is bounded by the union of all search windows
+/// instead of the whole grid, and a per-thread scratch stays small.
+struct AstarScratch {
+    table: Vec<Option<Box<[ACell; ACHUNK]>>>,
     epoch: u32,
 }
 
 impl AstarScratch {
     fn new(len: usize) -> Self {
-        Self {
-            cost: vec![0; len],
-            stamp: vec![0; len],
-            came_from: vec![0; len],
-            closed: vec![0; len],
-            pass: vec![0; len],
-            epoch: 0,
+        let n = (len + ACHUNK - 1) >> ACHUNK_SHIFT;
+        let mut table = Vec::new();
+        table.resize_with(n, || None);
+        Self { table, epoch: 0 }
+    }
+
+    /// bytes currently held by allocated chunks + the chunk table
+    fn bytes(&self) -> usize {
+        let n = self.table.iter().filter(|c| c.is_some()).count();
+        n * ACHUNK * std::mem::size_of::<ACell>()
+            + self.table.len() * std::mem::size_of::<Option<Box<[ACell; ACHUNK]>>>()
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&ACell> {
+        match &self.table[idx >> ACHUNK_SHIFT] {
+            Some(c) => Some(&c[idx & ACHUNK_MASK]),
+            None => None,
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> &mut ACell {
+        let slot = &mut self.table[idx >> ACHUNK_SHIFT];
+        if slot.is_none() {
+            *slot = Some(Box::new([ACell::default(); ACHUNK]));
+        }
+        &mut slot.as_mut().unwrap()[idx & ACHUNK_MASK]
+    }
+
+    fn for_each_chunk(&mut self, mut f: impl FnMut(&mut ACell)) {
+        for c in self.table.iter_mut().flatten() {
+            for cell in c.iter_mut() {
+                f(cell);
+            }
         }
     }
 
     fn begin_epoch(&mut self) -> u32 {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.stamp.fill(0);
-            self.closed.fill(0);
+            self.for_each_chunk(|c| {
+                c.stamp = 0;
+                c.closed = 0;
+            });
             self.epoch = 1;
         }
         if self.epoch & 0x00FF_FFFF == 0 {
             // masked stamp 0 is reserved (== never-written); re-key the memo
-            self.pass.fill(0);
+            self.for_each_chunk(|c| c.pass = 0);
             self.epoch = self.epoch.wrapping_add(1);
         }
         self.epoch
@@ -668,7 +862,7 @@ impl AstarScratch {
 
     #[inline]
     fn pass_get(&self, idx: usize, epoch: u32) -> Option<Option<u32>> {
-        let w = self.pass[idx];
+        let w = self.get(idx)?.pass;
         if w >> 8 == epoch & 0x00FF_FFFF {
             let v = w & 0xFF;
             Some(if v == 255 { None } else { Some(v) })
@@ -686,29 +880,38 @@ impl AstarScratch {
                 x.min(254)
             }
         };
-        self.pass[idx] = ((epoch & 0x00FF_FFFF) << 8) | val;
+        self.get_mut(idx).pass = ((epoch & 0x00FF_FFFF) << 8) | val;
     }
 
+    #[inline]
     fn cost_at(&self, idx: usize, epoch: u32) -> u32 {
-        if self.stamp[idx] == epoch {
-            self.cost[idx]
-        } else {
-            u32::MAX
+        match self.get(idx) {
+            Some(c) if c.stamp == epoch => c.cost,
+            _ => u32::MAX,
         }
     }
 
+    #[inline]
+    fn came_from_at(&self, idx: usize) -> u32 {
+        self.get(idx).map_or(0, |c| c.came_from)
+    }
+
+    #[inline]
     fn set(&mut self, idx: usize, epoch: u32, cost: u32, prev: u32) {
-        self.stamp[idx] = epoch;
-        self.cost[idx] = cost;
-        self.came_from[idx] = prev;
+        let c = self.get_mut(idx);
+        c.stamp = epoch;
+        c.cost = cost;
+        c.came_from = prev;
     }
 
+    #[inline]
     fn is_closed(&self, idx: usize, epoch: u32) -> bool {
-        self.closed[idx] == epoch
+        self.get(idx).is_some_and(|c| c.closed == epoch)
     }
 
+    #[inline]
     fn close(&mut self, idx: usize, epoch: u32) {
-        self.closed[idx] = epoch;
+        self.get_mut(idx).closed = epoch;
     }
 }
 
@@ -833,7 +1036,7 @@ impl BandCtx {
     fn parent(&self, astar: &AstarScratch, idx: u32, band: u8) -> (u32, u8) {
         if band == 0 {
             (
-                astar.came_from[idx as usize],
+                astar.came_from_at(idx as usize),
                 self.nf_parent_band.get(&idx).copied().unwrap_or(0),
             )
         } else {
@@ -1020,12 +1223,13 @@ pub fn route(
 
     let bounds = GridBounds::new(min_x, max_x, min_z, max_z, config.routing_layers);
     let mut grid = OccupancyGrid::new(bounds);
+    grid.log_layout();
     for port_pos in cell_port_positions {
         grid.mark_cell_port(port_pos);
     }
     for pin in cell_input_pin_positions {
         if let Some(idx) = grid.index(pin) {
-            grid.cell_input_pin[idx] = true;
+            grid.set_cell_input_pin(idx, true);
         }
     }
 
@@ -1059,7 +1263,7 @@ pub fn route(
                 // wire supports from sitting there (a permanent short)
                 if bp.block.contains("torch") {
                     if let Some(idx) = grid.index(*pos + bp.pos) {
-                        grid.cell_torch[idx] = true;
+                        grid.set_cell_torch(idx, true);
                     }
                 }
             }
@@ -1147,8 +1351,8 @@ pub fn route(
                 for dy in -1..=1 {
                     let n = Pos3::new(pin.x + dx, pin.y + dy, pin.z + dz);
                     if let Some(idx) = grid.index(n) {
-                        if grid.cell_wire_hazard[idx] {
-                            grid.hazard_owner[idx] = net_to_occ(ne.net_id);
+                        if grid.cell_wire_hazard(idx) {
+                            grid.set_hazard_owner(idx, net_to_occ(ne.net_id));
                         }
                     }
                 }
@@ -1226,7 +1430,7 @@ fn pin_claim_cells(
         // would need its support at the guarded (x±1, y), which is now air.)
         let is_input_pin = grid
             .index(sink)
-            .map(|i| grid.cell_input_pin[i])
+            .map(|i| grid.cell_input_pin(i))
             .unwrap_or(false);
         if is_input_pin {
             // Guard the E/W flank at the pin's level AND one level below.
@@ -1298,13 +1502,13 @@ fn claim_pin_access(
             // SoftCorridor stays soft-crossable in negotiation, so it is NOT
             // flagged pin_reserved; the others are hard reservations.
             if kind != ClaimKind::SoftCorridor {
-                grid.pin_reserved[idx] = true;
+                grid.set_pin_reserved(idx, true);
             }
-            if grid.occ[idx] == 0 {
-                grid.occ[idx] = net_to_occ(ne.net_id);
+            if grid.occ(idx) == 0 {
+                grid.set_occ(idx, net_to_occ(ne.net_id));
                 // an air guard additionally blocks the owning net's own wires
                 if kind == ClaimKind::AirGuard {
-                    grid.claimed[idx] = true;
+                    grid.set_claimed(idx, true);
                 }
             }
         }
@@ -1342,10 +1546,10 @@ fn release_unused_claims(
                 // never release air guards (grid.claimed): they keep the
                 // pin's E/W flanks clear for the whole route, not just until
                 // this net finishes
-                if grid.occ[idx] == encoded && !on_path.contains(&idx) && !grid.claimed[idx] {
-                    grid.occ[idx] = 0;
-                    grid.pin_reserved[idx] = false;
-                    grid.is_wire[idx] = false;
+                if grid.occ(idx) == encoded && !on_path.contains(&idx) && !grid.claimed(idx) {
+                    grid.set_occ(idx, 0);
+                    grid.set_pin_reserved(idx, false);
+                    grid.set_is_wire(idx, false);
                     released += 1;
                 }
             }
@@ -1488,7 +1692,7 @@ fn route_net(
                 net_cells.extend(routed.cells.iter().copied().filter(|c| {
                     let not_pin = grid
                         .index(*c)
-                        .map(|i| !grid.cell_input_pin[i])
+                        .map(|i| !grid.cell_input_pin(i))
                         .unwrap_or(true);
                     not_pin && !tree_rep_dirs.contains_key(c)
                 }));
@@ -1828,7 +2032,7 @@ fn route_with_negotiation(
         for &(sink, sink_min) in &ne.sinks {
             if sink_min >= corridor_min {
                 if let Some(sidx) = grid.index(sink) {
-                    if grid.cell_input_pin[sidx] {
+                    if grid.cell_input_pin(sidx) {
                         grid.add_corridor(sink, ne.net_id);
                     }
                 }
@@ -2013,7 +2217,7 @@ fn route_with_negotiation(
                                 for dy in -2i32..=2 {
                                     let n = Pos3::new(p.x + dx, p.y + dy, p.z + dz);
                                     if let Some(nidx) = grid.index(n) {
-                                        if grid.is_wire[nidx] {
+                                        if grid.is_wire(nidx) {
                                             if let Some(o) = grid.net_at_index(nidx) {
                                                 if o != ne.net_id && !grid.is_frozen(o) {
                                                     nearby.insert(o);
@@ -2128,6 +2332,13 @@ fn route_with_negotiation(
         );
     }
     log::info!(
+        "AstarScratch: {:.1} MB allocated (sparse chunks of {} cells x {} B; dense equivalent {:.1} MB)",
+        astar.bytes() as f64 / 1e6,
+        ACHUNK,
+        std::mem::size_of::<ACell>(),
+        (grid.len() * 20) as f64 / 1e6
+    );
+    log::info!(
         "negotiation summary: {} attempts, {:.2}s/attempt, {} hard-pass fails -> {} final ({} recovered, {:.3} recovered/attempt)",
         processed,
         neg_start.elapsed().as_secs_f64() / processed.max(1) as f64,
@@ -2195,20 +2406,20 @@ fn write_fail_dump(
     for y in 0..b.ny {
         let base = y * layer;
         for i in base..base + layer {
-            let v = grid.occ[i];
+            let v = grid.occ(i);
             if v != 0 {
                 occ_by_y[y] += 1;
                 if v == CELL_BLOCKER {
                     cellint_by_y[y] += 1;
                 }
             }
-            if grid.is_wire[i] {
+            if grid.is_wire(i) {
                 wire_by_y[y] += 1;
             }
-            if grid.claimed[i] {
+            if grid.claimed(i) {
                 claim_by_y[y] += 1;
             }
-            if grid.pin_reserved[i] {
+            if grid.pin_reserved(i) {
                 pinres_by_y[y] += 1;
             }
         }
@@ -2402,15 +2613,15 @@ fn write_fail_dump(
     //      is there vertical escape room?) ----
     // Category of a single grid cell for a foreign net trying to route there.
     let categorize = |i: usize| -> &'static str {
-        match grid.occ[i] {
+        match grid.occ(i) {
             0 => {
-                if grid.cell_input_pin[i] {
+                if grid.cell_input_pin(i) {
                     "inpin"
-                } else if grid.pin_reserved[i] {
+                } else if grid.pin_reserved(i) {
                     "pinres"
-                } else if grid.claimed[i] {
+                } else if grid.claimed(i) {
                     "claim"
-                } else if grid.cell_wire_hazard[i] {
+                } else if grid.cell_wire_hazard(i) {
                     "hazard"
                 } else {
                     "free"
@@ -2419,11 +2630,11 @@ fn write_fail_dump(
             CELL_BLOCKER => "cellblk",
             SUPPORT_BLOCKER => "support",
             _ => {
-                if grid.pin_reserved[i] {
+                if grid.pin_reserved(i) {
                     "pinres"
-                } else if grid.is_wire[i] {
+                } else if grid.is_wire(i) {
                     "wire"
-                } else if grid.claimed[i] {
+                } else if grid.claimed(i) {
                     "claim"
                 } else {
                     "occ?"
@@ -2454,13 +2665,13 @@ fn write_fail_dump(
         }
         if b
             .index(Pos3::new(p.x, p.y + 2, p.z))
-            .is_some_and(|i| grid.occ[i] == 0)
+            .is_some_and(|i| grid.occ(i) == 0)
         {
             up_free_sinks += 1;
         }
         if b
             .index(Pos3::new(p.x, p.y + 2, p.z - 1))
-            .is_some_and(|i| grid.occ[i] == 0)
+            .is_some_and(|i| grid.occ(i) == 0)
         {
             up_free_north += 1;
         }
@@ -2514,7 +2725,7 @@ fn write_fail_dump(
                 for z in (nz0 - m).max(b.z0)..=(nz1 + m).min(b.max_z()) {
                     if let Some(i) = b.index(Pos3::new(x, y, z)) {
                         tot += 1;
-                        if grid.occ[i] != 0 {
+                        if grid.occ(i) != 0 {
                             occ += 1;
                         }
                     }
@@ -2568,19 +2779,19 @@ fn diag_sink_blockage(grid: &OccupancyGrid, ne: &NetEndpoints) {
             for dz in -3i32..=3 {
                 let n = Pos3::new(p.x + dx, p.y, p.z + dz);
                 let Some(idx) = grid.index(n) else { continue };
-                match grid.occ[idx] {
+                match grid.occ(idx) {
                     0 => free += 1,
                     CELL_BLOCKER => cellblk += 1,
                     SUPPORT_BLOCKER => support += 1,
                     v => {
-                        if grid.pin_reserved[idx] {
+                        if grid.pin_reserved(idx) {
                             *pinres.entry(v - 1).or_default() += 1;
-                        } else if grid.is_wire[idx] {
+                        } else if grid.is_wire(idx) {
                             *wires.entry(v - 1).or_default() += 1;
                         }
                     }
                 }
-                if grid.cell_wire_hazard[idx] {
+                if grid.cell_wire_hazard(idx) {
                     hazard += 1;
                 }
             }
@@ -2663,7 +2874,7 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
             v.push(format!("net {net_id}: path cell {c:?} is outside the grid"));
             continue;
         };
-        if grid.cell_input_pin[idx] {
+        if grid.cell_input_pin(idx) {
             if i != last {
                 v.push(format!(
                     "net {net_id}: input pin {c:?} is a THROUGH cell (idx {i}/{last}) \
@@ -2700,7 +2911,7 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                 ] {
                     let n = Pos3::new(c.x + dx, c.y + dy, c.z + dz);
                     if let Some(nidx) = grid.index(n) {
-                        if grid.is_wire[nidx] {
+                        if grid.is_wire(nidx) {
                             v.push(format!(
                                 "net {net_id}: input pin {c:?} bent by wire neighbor at {n:?} \
                                  (owner {:?}) — pin must be a straight N-S leaf [pin-leaf]",
@@ -2721,12 +2932,12 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                 "net {net_id}: cell {c:?} has no support (grid bottom) [support]"
             )),
             Some(bidx) => {
-                if grid.claimed[bidx] {
+                if grid.claimed(bidx) {
                     v.push(format!(
                         "net {net_id}: cell {c:?} rests on a headroom claim below {below:?} \
                          (air, cannot support) [support]"
                     ));
-                } else if grid.is_wire[bidx] {
+                } else if grid.is_wire(bidx) {
                     match grid.net_at_index(bidx) {
                         Some(o) if o == net_id => v.push(format!(
                             "net {net_id}: cell {c:?} rests on its OWN wire below {below:?} [support]"
@@ -2744,7 +2955,7 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
         // support directly under this wire and pins it high
         let two_below = Pos3::new(c.x, c.y - 2, c.z);
         if let Some(tidx) = grid.index(two_below) {
-            if grid.cell_torch[tidx] {
+            if grid.cell_torch(tidx) {
                 v.push(format!(
                     "net {net_id}: cell {c:?} rests on a support strong-powered by a torch at \
                      {two_below:?} [support]"
@@ -2763,9 +2974,9 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                 let n = Pos3::new(c.x + dx, c.y + dy, c.z + dz);
                 let Some(nidx) = grid.index(n) else { continue };
                 let owner = grid.net_at_index(nidx);
-                if grid.cell_wire_hazard[nidx]
+                if grid.cell_wire_hazard(nidx)
                     && owner != Some(net_id)
-                    && grid.hazard_owner[nidx] != net_to_occ(net_id)
+                    && grid.hazard_owner(nidx) != net_to_occ(net_id)
                 {
                     v.push(format!(
                         "net {net_id}: cell {c:?} abuts foreign cell-internal hazard at {n:?} \
@@ -2774,7 +2985,7 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                     continue;
                 }
                 if let Some(other) = owner {
-                    if other != net_id && grid.is_wire[nidx] {
+                    if other != net_id && grid.is_wire(nidx) {
                         v.push(format!(
                             "net {net_id}: cell {c:?} shorts to foreign net {other} wire at {n:?} \
                              (dy {dy}) [isolation]"
@@ -2799,12 +3010,12 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                 "net {net_id}: staircase {a:?}->{b:?} headroom {head:?} outside grid [headroom]"
             )),
             Some(hidx) => {
-                if grid.occ[hidx] == CELL_BLOCKER || grid.occ[hidx] == SUPPORT_BLOCKER {
+                if grid.occ(hidx) == CELL_BLOCKER || grid.occ(hidx) == SUPPORT_BLOCKER {
                     v.push(format!(
                         "net {net_id}: staircase {a:?}->{b:?} headroom {head:?} blocked by a solid \
                          [headroom]"
                     ));
-                } else if grid.is_wire[hidx] {
+                } else if grid.is_wire(hidx) {
                     match grid.net_at_index(hidx) {
                         Some(o) if o == net_id => v.push(format!(
                             "net {net_id}: staircase {a:?}->{b:?} headroom {head:?} cut by own wire \
@@ -2823,7 +3034,7 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
     // recorded headroom claims must remain air (never a wire)
     for c in &path.claims {
         if let Some(cidx) = grid.index(*c) {
-            if grid.is_wire[cidx] {
+            if grid.is_wire(cidx) {
                 v.push(format!(
                     "net {net_id}: headroom claim {c:?} is occupied by a wire (owner {:?}) \
                      [headroom]",
@@ -3101,7 +3312,7 @@ fn sink_pocket_sealed(
         }
         if let Some(idx) = grid.index(p) {
             // reached the net's own committed tree: connectable in-ball
-            if grid.is_wire[idx] && grid.net_at_index(idx) == Some(net_id) {
+            if grid.is_wire(idx) && grid.net_at_index(idx) == Some(net_id) {
                 return false;
             }
         }
@@ -3136,11 +3347,11 @@ fn sink_pocket_sealed(
                 let head = Pos3::new(lower.x, lower.y + 1, lower.z);
                 match grid.index(head) {
                     Some(hidx) => {
-                        if grid.occ[hidx] == CELL_BLOCKER
-                            || grid.occ[hidx] == SUPPORT_BLOCKER
+                        if grid.occ(hidx) == CELL_BLOCKER
+                            || grid.occ(hidx) == SUPPORT_BLOCKER
                             || matches!(grid.net_at_index(hidx), Some(o) if o != net_id)
                             || matches!(grid.net_at_index(hidx), Some(o) if o == net_id
-                                && !grid.claimed[hidx])
+                                && !grid.claimed(hidx))
                         {
                             continue;
                         }
@@ -3647,7 +3858,7 @@ fn route_net_astar_attempt_inner(
             // port is a diagonal the lever cannot drive — the whole net
             // reads 0 despite a "clean" route (mult4 V2 net 7: maxp 0 along
             // all 27 cells; first hop was port (20,0,-5) -> (20,1,-4)).
-            if dy != 0 && grid.lever_bm[current_idx] {
+            if dy != 0 && grid.lever_bm(current_idx) {
                 continue;
             }
 
@@ -3660,7 +3871,7 @@ fn route_net_astar_attempt_inner(
             // pin without activating the gate.
             if is_endpoint {
                 if let Some(sidx) = grid.index(sink) {
-                    if grid.cell_input_pin[sidx] && !(dx == 0 && dz == 1) {
+                    if grid.cell_input_pin(sidx) && !(dx == 0 && dz == 1) {
                         continue;
                     }
                 }
@@ -3686,9 +3897,9 @@ fn route_net_astar_attempt_inner(
                 let applies = match grid.index(below) {
                     Some(bi) => {
                         if grid.corridor_owned {
-                            grid.corridor_owner_bm[bi] == net_to_occ(net_id)
+                            grid.corridor_owner_bm(bi) == net_to_occ(net_id)
                         } else {
-                            grid.corridor_bm[bi]
+                            grid.corridor_bm(bi)
                         }
                     }
                     None => false,
@@ -3729,14 +3940,14 @@ fn route_net_astar_attempt_inner(
                 let head = Pos3::new(lower.x, lower.y + 1, lower.z);
                 match grid.index(head) {
                     Some(hidx) => {
-                        let blocked = grid.occ[hidx] == CELL_BLOCKER
-                            || grid.occ[hidx] == SUPPORT_BLOCKER
+                        let blocked = grid.occ(hidx) == CELL_BLOCKER
+                            || grid.occ(hidx) == SUPPORT_BLOCKER
                             // own WIRE in headroom cuts the diagonal; own
                             // claim (already headroom) is fine
                             || matches!(grid.net_at_index(hidx), Some(o) if o == net_id
-                                && !grid.claimed[hidx])
+                                && !grid.claimed(hidx))
                             || matches!(grid.net_at_index(hidx), Some(o) if o != net_id
-                                && (soft_penalty.is_none() || grid.pin_reserved[hidx]
+                                && (soft_penalty.is_none() || grid.pin_reserved(hidx)
                                     || grid.is_frozen(o)));
                         if blocked {
                             continue;
