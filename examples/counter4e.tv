@@ -1,0 +1,14 @@
+# 4-bit counter with enable: q holds when en=0. Starts from power-up q=0.
+inputs: en
+outputs: q[3] q[2] q[1] q[0]
+clock: clk
+0 | 0 0 0 0
+1 | 0 0 0 1
+1 | 0 0 1 0
+0 | 0 0 1 0
+0 | 0 0 1 0
+1 | 0 0 1 1
+1 | 0 1 0 0
+0 | 0 1 0 0
+1 | 0 1 0 1
+1 | 0 1 1 0

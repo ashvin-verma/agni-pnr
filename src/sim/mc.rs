@@ -231,8 +231,8 @@ pub fn verify_physical(
 
 pub struct McSim {
     pub world: TestWorld,
-    inputs: HashMap<String, BlockPos>,
-    outputs: HashMap<String, BlockPos>,
+    pub(crate) inputs: HashMap<String, BlockPos>,
+    pub(crate) outputs: HashMap<String, BlockPos>,
 }
 
 impl McSim {

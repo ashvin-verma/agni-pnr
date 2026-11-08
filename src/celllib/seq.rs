@@ -1,0 +1,103 @@
+//! Sequential cells beyond the plain posedge DFF: enable and synchronous
+//! reset flops. Same master/slave repeater-lock scheme as `$_DFF_P_`
+//! (master data rep locked by C, slave data rep locked while its lock
+//! line is high; data reps delay=2, lock reps delay=1 so locks win races).
+//!
+//! Pin convention as everywhere: inputs on the z=0 edge, outputs on
+//! z=depth-1, all at y=0.
+
+use super::*;
+
+fn data_rep(x: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, 0, z),
+        block: "minecraft:repeater[facing=north,delay=2,locked=false,powered=false]".into(),
+    }
+}
+
+/// Lock repeater whose input is the wire to its EAST; it outputs west into
+/// the side of a north-south data repeater at (x-1, z), locking it.
+fn lock_rep_from_east(x: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, 0, z),
+        block: "minecraft:repeater[facing=east,delay=1,locked=false,powered=false]".into(),
+    }
+}
+
+/// Lock repeater whose input is the wire to its WEST; outputs east.
+fn lock_rep_from_west(x: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, 0, z),
+        block: "minecraft:repeater[facing=west,delay=1,locked=false,powered=false]".into(),
+    }
+}
+
+/// Positive-edge D flip-flop with enable: Q <= E ? D : Q on rising C.
+///
+/// The enable is sampled by its OWN master latch (EN rep locked by C, like
+/// the data master), so E may change freely while C is high (it normally
+/// does — it is produced by flops that just clocked). The slave lock line is
+/// L = NOT C OR NOT E_m = NAND(C, E_m): the slave opens only when C is high
+/// AND the latched enable was 1; otherwise it stays locked and Q holds. No
+/// D mux, no feedback net.
+///
+/// Columns: E x0, C x2, D x4. The C wire is a T at (2,2) feeding two lock
+/// repeaters (one each side). Two torch inverters (NOT C, NOT E_m) drive the
+/// merged lock row z6, which a third lock rep (3,6) carries into the slave.
+fn dffe_pos() -> CellDef {
+    let blocks = vec![
+        // enable lane x0: E -> master rep (z2) -> E_m (z3) -> NOT E_m
+        wire_at(0, 0, 0),
+        wire_at(0, 0, 1),
+        data_rep(0, 2),
+        wire_at(0, 0, 3),
+        solid_at(0, 0, 4),
+        torch_south_at(0, 0, 5),
+        wire_at(0, 0, 6),
+        // clock column x2: T at z2 feeds both master locks, tail -> NOT C
+        wire_at(2, 0, 0),
+        wire_at(2, 0, 1),
+        wire_at(2, 0, 2),
+        lock_rep_from_east(1, 2), // locks E master
+        lock_rep_from_west(3, 2), // locks D master
+        wire_at(2, 0, 3),
+        solid_at(2, 0, 4),
+        torch_south_at(2, 0, 5),
+        // lock row z6: NOT E_m + NOT C merge, slave lock rep at (3,6)
+        wire_at(1, 0, 6),
+        wire_at(2, 0, 6),
+        lock_rep_from_west(3, 6),
+        // data lane x4
+        wire_at(4, 0, 0),
+        wire_at(4, 0, 1),
+        data_rep(4, 2),
+        wire_at(4, 0, 3),
+        wire_at(4, 0, 4),
+        wire_at(4, 0, 5),
+        data_rep(4, 6),
+        wire_at(4, 0, 7),
+        wire_at(4, 0, 8),
+    ];
+    CellDef {
+        name: "$_DFFE_PP_".into(),
+        width: 5,
+        height: 2,
+        depth: 9,
+        delay_ticks: 4,
+        ports: vec![
+            in_port("D", 4, 0),
+            in_port("C", 2, 0),
+            in_port("E", 0, 0),
+            out_port("Q", 4, 8),
+        ],
+        blocks,
+    }
+}
+
+#[cfg(test)]
+#[path = "seq_tests.rs"]
+mod tests;
+
+pub(super) fn register(cells: &mut HashMap<String, CellDef>) {
+    cells.insert("$_DFFE_PP_".into(), dffe_pos());
+}

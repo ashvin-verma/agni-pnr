@@ -1,0 +1,16 @@
+# Synthesize picorv32 with the enable flop ($_DFFE_PP_) in the cell library.
+# Usage: yosys -s synth_seq.ys   (run from examples/picorv32/)
+# Sync-reset flops ($_SDFF*) are legalized by yosys into DFFE/DFF + AND/OR
+# gates (shared inverter for the active-low reset).
+
+read_verilog ../../third_party/picorv32/picorv32.v
+synth -top picorv32 -run begin:fine
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFFE_PP_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX
+opt_clean
+stat
+write_json picorv32_synth_seq.json
+write_verilog -noattr picorv32_synth_seq.v
