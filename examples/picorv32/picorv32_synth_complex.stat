@@ -1,0 +1,38 @@
+
+11. Printing statistics.
+
+=== picorv32 ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     7501 wires
+     9576 wire bits
+      179 public wires
+     2211 public wire bits
+       27 ports
+      409 port bits
+     9056 cells
+      310   $_ANDNOT_
+      300   $_AND_
+      278   $_AOI3_
+      352   $_AOI4_
+     1601   $_DFF_P_
+     2182   $_MUX_
+      622   $_NAND_
+      199   $_NOR_
+      109   $_NOT_
+      731   $_OAI3_
+      235   $_OAI4_
+      610   $_ORNOT_
+      473   $_OR_
+      151   $_XNOR_
+       13   $_XOR_
+      129   AGNI_AND3
+       31   AGNI_AND4
+      411   AGNI_NAND3
+       54   AGNI_NAND4
+       81   AGNI_NOR3
+        9   AGNI_NOR4
+      129   AGNI_OR3
+       46   AGNI_OR4
+

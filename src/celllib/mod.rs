@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+mod complex;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
     pub x: i32,
@@ -117,6 +119,7 @@ impl CellLibrary {
         self.cells.insert("$_NAND_".into(), nand_gate());
         self.cells.insert("$_NOR_".into(), nor_gate());
         self.cells.insert("$_PROBE_".into(), probe_cell());
+        complex::register(&mut self.cells);
 
         // Fill in each port's electrical model from the cell's physical
         // wire geometry (see CellPort::min_strength / drive_strength).
@@ -132,6 +135,7 @@ impl CellLibrary {
                 }
             }
         }
+        complex::finalize_drive(&mut self.cells, &complex::NAMES_ALL);
     }
 }
 
@@ -704,5 +708,17 @@ mod strength_tests {
         assert_eq!(port("$_MUX_", "S").min_strength, 4);
         assert_eq!(port("$_DFF_P_", "D").min_strength, 2);
         assert_eq!(port("$_DFF_P_", "C").min_strength, 5);
+        // complex cells: worst-case single-lane drive; XNOR inherits XOR fan-out
+        for (n, y) in [
+            ("$_NAND3_", 12), ("$_NAND4_", 11), ("$_AND3_", 15), ("$_AND4_", 15),
+            ("$_OR3_", 11), ("$_OR4_", 10), ("$_NOR3_", 15), ("$_NOR4_", 15),
+            ("$_ANDNOT_", 15), ("$_ORNOT_", 12), ("$_AOI3_", 15), ("$_AOI4_", 15),
+            ("$_OAI3_", 13), ("$_OAI4_", 13), ("$_XNOR_", 14),
+        ] {
+            assert_eq!(port(n, "Y").drive_strength, y, "{n} Y drive");
+            assert_eq!(port(n, "A").min_strength, if n == "$_XNOR_" { 3 } else { 1 }, "{n} A min");
+        }
+        assert_eq!(port("$_XNOR_", "B").min_strength, 3);
+        assert_eq!(port("$_OAI4_", "D").min_strength, 1);
     }
 }

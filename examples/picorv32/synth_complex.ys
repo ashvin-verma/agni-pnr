@@ -1,0 +1,17 @@
+# Synthesize picorv32 to the complex-cell library (ANDNOT/ORNOT/AOI/OAI/XNOR
+# + 3/4-input NAND/NOR/AND/OR) via Liberty mapping. Cell areas are footprint
+# plus a 40-block per-cell routing halo (cell count dominates) (examples/gen_complex_lib.py), so fewer
+# cells/nets win over raw footprint. Run from examples/picorv32/.
+
+read_verilog ../../third_party/picorv32/picorv32.v
+synth -top picorv32 -run begin:fine
+memory_map
+techmap
+opt
+dfflibmap -liberty ../agni_complex.lib
+abc -liberty ../agni_complex.lib
+opt_clean
+techmap -map ../agni_complex_map.v
+opt_clean
+tee -o picorv32_synth_complex.stat stat
+write_json picorv32_synth_complex.json
