@@ -5,6 +5,9 @@ use anyhow::{bail, Result};
 use crate::celllib::{CellDef, CellLibrary, Pos3};
 use crate::netlist::{CellId, Netlist};
 
+mod import;
+pub use import::{export_problem, place_from_init};
+
 const MIN_CELL_SPACING: i32 = 2;
 const DETAIL_PASSES: usize = 3;
 /// Spacing between top-level port bits on the I/O row. Wider than cell

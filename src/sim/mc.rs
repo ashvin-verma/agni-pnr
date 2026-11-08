@@ -928,6 +928,8 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
         anneal: true,
         anneal_temp: 1000.0,
         anneal_cooling: 0.995,
+        placement_init: None,
+        refine_temp: 0.5,
     };
     let rc = crate::router::RouterConfig {
         routing_layers: 8,
