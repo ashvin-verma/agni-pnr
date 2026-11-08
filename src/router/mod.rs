@@ -154,6 +154,13 @@ struct OccupancyGrid {
     cell_torch: Vec<bool>,
     /// nets too large to evict (clock/reset trees) — hard in soft mode
     frozen: HashSet<NetId>,
+    /// flat mirror of `frozen`, indexed by NetId (hot-path lookups)
+    frozen_bm: Vec<bool>,
+    /// flat mirrors of lever_cells / corridor_sinks / corridor_owner, indexed by cell
+    lever_bm: Vec<bool>,
+    corridor_bm: Vec<bool>,
+    /// occ-encoded (net+1) owner of each corridor sink, 0 = none
+    corridor_owner_bm: Vec<u32>,
     /// input-pin sink positions granted a reserved straight approach
     /// corridor. Populated REACTIVELY after the hard pass with the high-min
     /// (XOR/MUX) sinks of nets that failed to route, so a cleanly-routing
@@ -192,6 +199,10 @@ impl OccupancyGrid {
             cell_input_pin: vec![false; len],
             cell_torch: vec![false; len],
             frozen: HashSet::new(),
+            frozen_bm: Vec::new(),
+            lever_bm: vec![false; len],
+            corridor_bm: vec![false; len],
+            corridor_owner_bm: vec![0; len],
             corridor_sinks: HashSet::new(),
             corridor_owner: HashMap::new(),
             corridor_owned: std::env::var("AGNI_CORRIDOR_OWNED")
@@ -252,7 +263,7 @@ impl OccupancyGrid {
                 // shorting the two nets. Fall through instead of returning.
             } else if !is_endpoint {
                 match soft_penalty {
-                    Some(p) if !self.pin_reserved[idx] && !self.frozen.contains(&existing_net) => {
+                    Some(p) if !self.pin_reserved[idx] && !self.is_frozen(existing_net) => {
                         extra = p;
                     }
                     _ => return None,
@@ -276,7 +287,7 @@ impl OccupancyGrid {
                     }
                 } else {
                     match soft_penalty {
-                        Some(p) if !self.pin_reserved[bidx] && !self.frozen.contains(&other) => {
+                        Some(p) if !self.pin_reserved[bidx] && !self.is_frozen(other) => {
                             extra = extra.max(p);
                         }
                         _ => return None,
@@ -308,7 +319,7 @@ impl OccupancyGrid {
                         return None; // own wire above: cannot support it from here
                     }
                     match soft_penalty {
-                        Some(p) if !self.pin_reserved[aidx] && !self.frozen.contains(&owner) => {
+                        Some(p) if !self.pin_reserved[aidx] && !self.is_frozen(owner) => {
                             extra = extra.max(p);
                         }
                         _ => return None,
@@ -336,7 +347,7 @@ impl OccupancyGrid {
                             match soft_penalty {
                                 Some(p)
                                     if !self.pin_reserved[nidx]
-                                        && !self.frozen.contains(&other_net) =>
+                                        && !self.is_frozen(other_net) =>
                                 {
                                     extra = extra.max(p);
                                 }
@@ -348,6 +359,35 @@ impl OccupancyGrid {
             }
         }
         Some(extra)
+    }
+
+    #[inline]
+    fn is_frozen(&self, n: NetId) -> bool {
+        self.frozen_bm.get(n as usize).copied().unwrap_or(false)
+    }
+
+    fn freeze(&mut self, n: NetId) {
+        self.frozen.insert(n);
+        if self.frozen_bm.len() <= n as usize {
+            self.frozen_bm.resize(n as usize + 1, false);
+        }
+        self.frozen_bm[n as usize] = true;
+    }
+
+    fn add_lever(&mut self, p: Pos3) {
+        self.lever_cells.insert(p);
+        if let Some(i) = self.index(p) {
+            self.lever_bm[i] = true;
+        }
+    }
+
+    fn add_corridor(&mut self, sink: Pos3, owner: NetId) {
+        self.corridor_sinks.insert(sink);
+        self.corridor_owner.insert(sink, owner);
+        if let Some(i) = self.index(sink) {
+            self.corridor_bm[i] = true;
+            self.corridor_owner_bm[i] = net_to_occ(owner);
+        }
     }
 
     fn mark(&mut self, pos: Pos3, net_id: NetId) {
@@ -593,6 +633,9 @@ struct AstarScratch {
     /// from the reconstructed path (plan_repeaters would then disagree with
     /// the router and starve). Freezing closed nodes keeps them consistent.
     closed: Vec<u32>,
+    /// per-attempt passability memo: (epoch & 0xFFFFFF) << 8 | value, where
+    /// value 255 = blocked (None) and 0..=254 = Some(extra cost)
+    pass: Vec<u32>,
     epoch: u32,
 }
 
@@ -603,6 +646,7 @@ impl AstarScratch {
             stamp: vec![0; len],
             came_from: vec![0; len],
             closed: vec![0; len],
+            pass: vec![0; len],
             epoch: 0,
         }
     }
@@ -614,7 +658,35 @@ impl AstarScratch {
             self.closed.fill(0);
             self.epoch = 1;
         }
+        if self.epoch & 0x00FF_FFFF == 0 {
+            // masked stamp 0 is reserved (== never-written); re-key the memo
+            self.pass.fill(0);
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         self.epoch
+    }
+
+    #[inline]
+    fn pass_get(&self, idx: usize, epoch: u32) -> Option<Option<u32>> {
+        let w = self.pass[idx];
+        if w >> 8 == epoch & 0x00FF_FFFF {
+            let v = w & 0xFF;
+            Some(if v == 255 { None } else { Some(v) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn pass_set(&mut self, idx: usize, epoch: u32, v: Option<u32>) {
+        let val = match v {
+            None => 255,
+            Some(x) => {
+                debug_assert!(x < 255);
+                x.min(254)
+            }
+        };
+        self.pass[idx] = ((epoch & 0x00FF_FFFF) << 8) | val;
     }
 
     fn cost_at(&self, idx: usize, epoch: u32) -> u32 {
@@ -782,6 +854,42 @@ impl BandCtx {
             }
         }
         false
+    }
+}
+
+/// AGNI_PROF=1 cheap profiling counters (nanos / counts), relaxed atomics.
+pub(crate) mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static ATTEMPT_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    pub static POPS: AtomicU64 = AtomicU64::new(0);
+    pub static PUSHES: AtomicU64 = AtomicU64::new(0);
+    pub static POCKET_NS: AtomicU64 = AtomicU64::new(0);
+    pub static ROUTE_NET_NS: AtomicU64 = AtomicU64::new(0);
+    pub static RIPCLAIM_NS: AtomicU64 = AtomicU64::new(0);
+    pub static VICTIM_NS: AtomicU64 = AtomicU64::new(0);
+    pub static WINDOW_NS: AtomicU64 = AtomicU64::new(0);
+    pub static SNAP_NS: AtomicU64 = AtomicU64::new(0);
+    pub static SNAPS: AtomicU64 = AtomicU64::new(0);
+    pub fn on() -> bool {
+        static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *E.get_or_init(|| std::env::var("AGNI_PROF").map(|v| v == "1").unwrap_or(false))
+    }
+    pub fn add(c: &AtomicU64, v: u64) {
+        c.fetch_add(v, Relaxed);
+    }
+    pub fn dump(tag: &str) {
+        if !on() {
+            return;
+        }
+        let g = |c: &AtomicU64| c.load(Relaxed);
+        log::info!(
+            "PROF[{}] attempts={} pops={} pushes={} attempt_s={:.2} pocket_s={:.2} route_net_s={:.2} ripclaim_s={:.2} victim_s={:.2} window_s={:.2} snap_s={:.2} snaps={}",
+            tag, g(&ATTEMPTS), g(&POPS), g(&PUSHES),
+            g(&ATTEMPT_NS) as f64 / 1e9, g(&POCKET_NS) as f64 / 1e9, g(&ROUTE_NET_NS) as f64 / 1e9,
+            g(&RIPCLAIM_NS) as f64 / 1e9, g(&VICTIM_NS) as f64 / 1e9, g(&WINDOW_NS) as f64 / 1e9,
+            g(&SNAP_NS) as f64 / 1e9, g(&SNAPS)
+        );
     }
 }
 
@@ -968,7 +1076,7 @@ pub fn route(
                 if let Some(p) = p {
                     // the MC harness swaps this wire for a lever; the first
                     // hop off it must stay flat (see lever_cells)
-                    grid.lever_cells.insert(*p);
+                    grid.add_lever(*p);
                 }
                 p.map(|p| (*p, PIN_STRENGTH))
             }
@@ -1304,7 +1412,14 @@ fn route_net(
         // instead of exhausting their search windows (~1ms vs ~0.5s).
         if soft_penalty.is_none()
             && bounded_fallback
-            && sink_pocket_sealed(grid, astar, ne.net_id, sink)
+            && {
+                let t = std::time::Instant::now();
+                let r = sink_pocket_sealed(grid, astar, ne.net_id, sink);
+                if prof::on() {
+                    prof::add(&prof::POCKET_NS, t.elapsed().as_nanos() as u64);
+                }
+                r
+            }
         {
             all_ok = false;
             diag_record_fail(ne.net_id, sink, sink_min, "pocket", 0);
@@ -1639,6 +1754,7 @@ fn route_with_negotiation(
                 queue.len(),
                 hard_start.elapsed().as_secs_f64()
             );
+            prof::dump("hard");
         }
     }
     log::info!(
@@ -1676,7 +1792,7 @@ fn route_with_negotiation(
     for (net_id, paths) in &routes {
         let volume: usize = paths.iter().map(|p| p.cells.len()).sum();
         if volume > 2000 {
-            grid.frozen.insert(*net_id);
+            grid.freeze(*net_id);
         }
     }
 
@@ -1713,8 +1829,7 @@ fn route_with_negotiation(
             if sink_min >= corridor_min {
                 if let Some(sidx) = grid.index(sink) {
                     if grid.cell_input_pin[sidx] {
-                        grid.corridor_sinks.insert(sink);
-                        grid.corridor_owner.insert(sink, ne.net_id);
+                        grid.add_corridor(sink, ne.net_id);
                     }
                 }
             }
@@ -1823,12 +1938,21 @@ fn route_with_negotiation(
         processed += 1;
 
         let ne = &net_endpoints[idx];
+        let pt0 = std::time::Instant::now();
         rip_net(grid, &mut routes, ne.net_id);
         claim_pin_access(grid, ne, top_level_ports);
+        if prof::on() {
+            prof::add(&prof::RIPCLAIM_NS, pt0.elapsed().as_nanos() as u64);
+        }
 
         let penalty = BASE_PENALTY + PENALTY_STEP * requeues[idx].min(8);
+        let pt1 = std::time::Instant::now();
         let (ok, victims) =
             route_net(grid, astar, ne, config, &mut routes, Some(penalty), bounded_fallback);
+        if prof::on() {
+            prof::add(&prof::ROUTE_NET_NS, pt1.elapsed().as_nanos() as u64);
+        }
+        let pt2 = std::time::Instant::now();
         fully_routed[idx] = ok;
         requeues[idx] += 1;
 
@@ -1865,6 +1989,9 @@ fn route_with_negotiation(
             }
         }
 
+        if prof::on() {
+            prof::add(&prof::VICTIM_NS, pt2.elapsed().as_nanos() as u64);
+        }
         if !ok {
             if requeues[idx] < MAX_REQUEUES {
                 // Per-sink-window rip-up: a net that keeps failing is usually
@@ -1888,7 +2015,7 @@ fn route_with_negotiation(
                                     if let Some(nidx) = grid.index(n) {
                                         if grid.is_wire[nidx] {
                                             if let Some(o) = grid.net_at_index(nidx) {
-                                                if o != ne.net_id && !grid.frozen.contains(&o) {
+                                                if o != ne.net_id && !grid.is_frozen(o) {
                                                     nearby.insert(o);
                                                 }
                                             }
@@ -1940,16 +2067,24 @@ fn route_with_negotiation(
         let now = unrouted_count(&fully_routed);
         if now < best_unrouted {
             best_unrouted = now;
+            let pt3 = std::time::Instant::now();
             best_routes.clone_from(&routes);
             best_fully.clone_from(&fully_routed);
             if do_check {
                 best_violations = validate_routes(grid, &routes);
             }
             since_improve = 0;
+            if prof::on() {
+                prof::add(&prof::SNAP_NS, pt3.elapsed().as_nanos() as u64);
+                prof::add(&prof::SNAPS, 1);
+            }
         } else {
             since_improve += 1;
         }
 
+        if processed % 200 == 0 {
+            prof::dump("neg");
+        }
         if processed % 1000 == 0 {
             log::info!(
                 "negotiation: {} processed, {} queued, {} unrouted (best {}), \
@@ -1968,6 +2103,7 @@ fn route_with_negotiation(
         }
     }
 
+    prof::dump("neg-final");
     log_stratum_table("final", net_endpoints, &attempt, &best_fully);
     // requeue-count histogram: are the SAME nets cycling, or is the queue
     // spreading attempts thin over an ever-growing evicted population?
@@ -3212,6 +3348,38 @@ fn route_net_astar_attempt(
     soft_penalty: Option<u32>,
     bounded_fallback: bool,
 ) -> Result<(RoutedPath, HashSet<NetId>), FailReason> {
+    if !prof::on() {
+        return route_net_astar_attempt_inner(
+            grid, astar, net_id, seeds, strength_at, tree_rep_dirs, nearest_seed, sink,
+            sink_min, config, window, soft_penalty, bounded_fallback,
+        );
+    }
+    let t = std::time::Instant::now();
+    let r = route_net_astar_attempt_inner(
+        grid, astar, net_id, seeds, strength_at, tree_rep_dirs, nearest_seed, sink,
+        sink_min, config, window, soft_penalty, bounded_fallback,
+    );
+    prof::add(&prof::ATTEMPT_NS, t.elapsed().as_nanos() as u64);
+    prof::add(&prof::ATTEMPTS, 1);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_net_astar_attempt_inner(
+    grid: &mut OccupancyGrid,
+    astar: &mut AstarScratch,
+    net_id: NetId,
+    seeds: &[Pos3],
+    strength_at: &HashMap<Pos3, i32>,
+    tree_rep_dirs: &HashMap<Pos3, (i32, i32)>,
+    nearest_seed: Pos3,
+    sink: Pos3,
+    sink_min: i32,
+    config: &RouterConfig,
+    window: SearchWindow,
+    soft_penalty: Option<u32>,
+    bounded_fallback: bool,
+) -> Result<(RoutedPath, HashSet<NetId>), FailReason> {
     // NOTE: a length-proportional hard-pass budget (200x(L+32)) was tried
     // here to kill failed-net window exhaustions; it cut the hard pass 2.2x
     // but false-capped a huge share of genuine successes (picorv32's
@@ -3277,8 +3445,12 @@ fn route_net_astar_attempt(
     let mut recent_claims: Vec<Pos3> = Vec::with_capacity(RECENT_LOOKBACK + 1);
 
     let mut touched_growable_edge = false;
+    let prof_on = prof::on();
     while let Some(current) = open.pop() {
         iterations += 1;
+        if prof_on {
+            prof::add(&prof::POPS, 1);
+        }
         if iterations as usize > iter_cap {
             return Err(FailReason::IterCap(iterations));
         }
@@ -3458,13 +3630,24 @@ fn route_net_astar_attempt(
                 continue;
             }
 
+            // Exact early-out: every filter below is a pure `continue`, and
+            // the final closed-state check would reject this move anyway.
+            // Non-flagged cells always use band 0 (flat closed set), so a
+            // closed one can be skipped before doing any rule work.
+            let Some(next_idx_early) = grid.index(next) else {
+                continue;
+            };
+            if astar.is_closed(next_idx_early, epoch) && !band.is_flagged(next) {
+                continue;
+            }
+
             // Lever first-hop rule: a top-level input port cell becomes a
             // LEVER in-world (sim::mc swaps the wire), and a lever powers
             // only cardinally-adjacent same-level wires. A staircase off the
             // port is a diagonal the lever cannot drive — the whole net
             // reads 0 despite a "clean" route (mult4 V2 net 7: maxp 0 along
             // all 27 cells; first hop was port (20,0,-5) -> (20,1,-4)).
-            if dy != 0 && grid.lever_cells.contains(&current.pos) {
+            if dy != 0 && grid.lever_bm[current_idx] {
                 continue;
             }
 
@@ -3500,18 +3683,42 @@ fn route_net_astar_attempt(
                 // 2026-07 default) it applies to every net's search, which at
                 // corridor_min=1 scatters ~3300 one-way funnel cells over the
                 // whole chip.
-                let applies = if grid.corridor_owned {
-                    grid.corridor_owner.get(&below) == Some(&net_id)
-                } else {
-                    grid.corridor_sinks.contains(&below)
+                let applies = match grid.index(below) {
+                    Some(bi) => {
+                        if grid.corridor_owned {
+                            grid.corridor_owner_bm[bi] == net_to_occ(net_id)
+                        } else {
+                            grid.corridor_bm[bi]
+                        }
+                    }
+                    None => false,
                 };
                 if applies {
                     continue;
                 }
             }
-            let Some(cross_cost) =
-                grid.passability(&next, net_id, config.isolation_gap, is_endpoint, soft_penalty)
-            else {
+            // passability depends only on (cell, net, endpoint-ness, penalty),
+            // all constant within an attempt (the grid only changes at commit),
+            // so memoize per cell per attempt (epoch-stamped, 1 byte result).
+            let cross_cost = if is_endpoint {
+                grid.passability(&next, net_id, config.isolation_gap, true, soft_penalty)
+            } else {
+                match astar.pass_get(next_idx_early, epoch) {
+                    Some(v) => v,
+                    None => {
+                        let v = grid.passability(
+                            &next,
+                            net_id,
+                            config.isolation_gap,
+                            false,
+                            soft_penalty,
+                        );
+                        astar.pass_set(next_idx_early, epoch, v);
+                        v
+                    }
+                }
+            };
+            let Some(cross_cost) = cross_cost else {
                 continue;
             };
 
@@ -3530,7 +3737,7 @@ fn route_net_astar_attempt(
                                 && !grid.claimed[hidx])
                             || matches!(grid.net_at_index(hidx), Some(o) if o != net_id
                                 && (soft_penalty.is_none() || grid.pin_reserved[hidx]
-                                    || grid.frozen.contains(&o)));
+                                    || grid.is_frozen(o)));
                         if blocked {
                             continue;
                         }
