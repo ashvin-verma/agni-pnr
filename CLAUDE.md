@@ -292,9 +292,19 @@ Resume: see repro block at end of divergence_notes.md; then judge L1/L2,
 pick config (likely cm3+band1 or +CORRIDOR_OWNED), predict, and only
 then a full run (with caffeinate, ON AC).
 
+## One-shot run 3 (launched 2026-09-27, on AC, caffeinate -is)
+
+divergence_notes.md was lost (tmp/ wiped); A/B configs reconstructed from
+this file. Skipped waiting on A/B — full run launched directly with
+`AGNI_CORRIDOR_OWNED=1 AGNI_NEG_VICTIM_FIRST=1` (band on, corridor_min=1
+default) → `tmp/full_oneshot.log`. Cross-check benches in parallel
+(`route-bench`, `AGNI_ROUTE_SAMPLE=3 AGNI_NEG_NO_IMPROVE=400`):
+abA = cm3+band0 (run 1), abB = cm1+band1 (run 2), abE = one-shot config
+→ `tmp/ab{A,B,E}.log`. Baselines: run 1 2627 failed, run 2 2799.
+
 ## Next up
 
-- Land the A/B retrodiction → recommended config → full picorv32 run.
+- Read run 3 + A/B logs; if abE doesn't beat abA, the one-shot config is wrong — rerun full with the winner.
 - If CHECK PASS: picorv32 in MCHPRS = M5 complete.
 - **Constant nets**: resolved for picorv32 (none needed). Revisit only
   if a future design has constant-fed CELL inputs.
