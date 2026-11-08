@@ -1339,3 +1339,7 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
 }
 
 }
+#[cfg(test)]
+mod cmp_tests {
+    include!("mc_cmp_tests.rs");
+}
