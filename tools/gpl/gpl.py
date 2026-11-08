@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""GPU analytic global placement (ePlace/DREAMPlace-style) for agni-pnr.
+
+problem.json (from `agni-pnr place-export`) -> positions.json
+(cell name -> [x, z] footprint origin, plus the area it was computed in),
+consumed by `agni-pnr ... --placement-init positions.json` which legalizes
+(Abacus) and optionally refines with the slot annealer.
+
+Objective:  WA-wirelength(pin positions)
+          + lambda * [ electrostatic density energy (bilinear splat + FFT
+                       Poisson, Neumann BC)
+                     + pin_w * pin-density energy (same machinery applied to
+                       the pin-count OVERFLOW above a per-bin cap) ]
+Optimizer: Adam on cell centers, lambda grows until overflow < target.
+
+2.5D now (x, z); `dims` is kept explicit so a tier axis can be added.
+"""
+import argparse
+import json
+import math
+import time
+
+import numpy as np
+import torch
+
+
+def load(path, dev):
+    P = json.load(open(path))
+    cells, ports, nets = P["cells"], P["ports"], P["nets"]
+    n = len(cells)
+    w = torch.tensor([c["w"] for c in cells], dtype=torch.float32)
+    d = torch.tensor([c["d"] for c in cells], dtype=torch.float32)
+    # flat pin table: owner cell (-1 = fixed port), offset / abs position
+    pin_cell, pin_off, pin_net = [], [], []
+    for ni, net in enumerate(nets):
+        for (ci, pi) in net["eps"]:
+            pin_net.append(ni)
+            if ci < 0:
+                pin_cell.append(-1)
+                pin_off.append((ports[pi]["x"], ports[pi]["z"]))
+            else:
+                pin_cell.append(ci)
+                p = cells[ci]["pins"][pi]
+                pin_off.append((p["x"], p["z"]))
+    t = lambda a, dt: torch.tensor(np.array(a), dtype=dt, device=dev)
+    return dict(
+        P=P, n=n, w=w.to(dev), d=d.to(dev),
+        pin_cell=t(pin_cell, torch.long), pin_off=t(pin_off, torch.float32),
+        pin_net=t(pin_net, torch.long), n_nets=len(nets),
+        names=[c["name"] for c in cells],
+    )
+
+
+class Bins:
+    """Uniform bin grid over [0, W] x [Z0, Z1] with bilinear splat/sample."""
+
+    def __init__(self, W, Z0, Z1, nx, nz, dev):
+        self.W, self.Z0, self.Z1, self.nx, self.nz = W, Z0, Z1, nx, nz
+        self.bw = W / nx
+        self.bh = (Z1 - Z0) / nz
+        self.dev = dev
+        fx = torch.fft.fftfreq(2 * nx, d=self.bw, device=dev) * 2 * math.pi
+        fz = torch.fft.fftfreq(2 * nz, d=self.bh, device=dev) * 2 * math.pi
+        k2 = fz[:, None] ** 2 + fx[None, :] ** 2
+        k2[0, 0] = 1.0
+        self.inv_k2 = 1.0 / k2
+        self.inv_k2[0, 0] = 0.0
+
+    def _idx(self, x, z):
+        u = (x / self.bw - 0.5).clamp(0, self.nx - 1 - 1e-4)
+        v = ((z - self.Z0) / self.bh - 0.5).clamp(0, self.nz - 1 - 1e-4)
+        u0 = u.floor()
+        v0 = v.floor()
+        return u0.long(), v0.long(), u - u0, v - v0
+
+    def splat(self, x, z, m):
+        """No-grad bilinear scatter of masses m -> (nz, nx) map."""
+        u0, v0, fu, fv = self._idx(x, z)
+        out = torch.zeros(self.nz * self.nx, device=self.dev)
+        for du, wu in ((0, 1 - fu), (1, fu)):
+            for dv, wv in ((0, 1 - fv), (1, fv)):
+                idx = (v0 + dv) * self.nx + (u0 + du)
+                out.index_add_(0, idx, m * wu * wv)
+        return out.view(self.nz, self.nx)
+
+    def sample(self, field, x, z):
+        """Differentiable (w.r.t. x, z) bilinear sample of `field`."""
+        u0, v0, fu, fv = self._idx(x, z)
+        f = field.reshape(-1)
+        a = f[v0 * self.nx + u0]
+        b = f[v0 * self.nx + u0 + 1]
+        c = f[(v0 + 1) * self.nx + u0]
+        e = f[(v0 + 1) * self.nx + u0 + 1]
+        return (a * (1 - fu) + b * fu) * (1 - fv) + (c * (1 - fu) + e * fu) * fv
+
+    def poisson(self, rho):
+        """phi with  lap(phi) = -(rho - mean), Neumann BC (even extension)."""
+        r = rho - rho.mean()
+        top = torch.cat([r, r.flip(1)], 1)
+        ext = torch.cat([top, top.flip(0)], 0)
+        ph = torch.fft.ifft2(torch.fft.fft2(ext) * self.inv_k2).real
+        return ph[: self.nz, : self.nx]
+
+
+def wa_wirelength(px, pz, pin_net, n_nets, gamma):
+    """Weighted-average WL summed over nets (x and z)."""
+    total = 0.0
+    for p in (px, pz):
+        out = []
+        for s in (1.0, -1.0):
+            v = s * p / gamma
+            mx = torch.full((n_nets,), -1e30, device=p.device).scatter_reduce(
+                0, pin_net, v.detach(), "amax")
+            e = torch.exp(v - mx[pin_net])
+            den = torch.zeros(n_nets, device=p.device).index_add(0, pin_net, e)
+            num = torch.zeros(n_nets, device=p.device).index_add(0, pin_net, p * e)
+            out.append(num / den)
+        total = total + (out[0] - out[1]).sum()
+    return total
+
+
+def hpwl(px, pz, pin_net, n_nets):
+    t = 0.0
+    for p in (px, pz):
+        mx = torch.full((n_nets,), -1e30, device=p.device).scatter_reduce(0, pin_net, p, "amax")
+        mn = torch.full((n_nets,), 1e30, device=p.device).scatter_reduce(0, pin_net, p, "amin")
+        t = t + (mx - mn).sum()
+    return t
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("problem")
+    ap.add_argument("out")
+    ap.add_argument("--iters", type=int, default=1500)
+    ap.add_argument("--bins", type=int, default=64, help="bins per axis")
+    ap.add_argument("--target-density", type=float, default=0.9,
+                    help="allowed padded-area fill per bin (1 = rows full)")
+    ap.add_argument("--stop-overflow", type=float, default=0.08)
+    ap.add_argument("--pin-w", type=float, default=1.0, help="pin-density weight (0 = off)")
+    ap.add_argument("--pin-cap", type=float, default=1.3,
+                    help="pin cap per bin as a multiple of the mean pin density at target cell density")
+    ap.add_argument("--lr", type=float, default=0.0, help="Adam lr (0 = auto, ~0.3 bin)")
+    ap.add_argument("--lam-growth", type=float, default=1.03)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--noise", type=float, default=0.02, help="init noise, fraction of area side")
+    ap.add_argument("--compile", action="store_true")
+    ap.add_argument("--log-every", type=int, default=50)
+    a = ap.parse_args()
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(a.seed)
+    t0 = time.time()
+    D = load(a.problem, dev)
+    P = D["P"]
+    n = D["n"]
+    W, Z = float(P["area"]["x"]), float(P["area"]["z"])
+    sx, sz = float(P["spacing"]["x"]), float(P["spacing"]["z"])
+    pitch = float(P["row_pitch"])
+    w, d = D["w"], D["d"]
+    pin_cell, pin_off, pin_net, n_nets = D["pin_cell"], D["pin_off"], D["pin_net"], D["n_nets"]
+    fixed = pin_cell < 0
+    cidx = pin_cell.clamp(min=0)
+    movable_pin = (~fixed).float()
+
+    # padded footprint = what the legalizer actually reserves (x: w+spacing,
+    # z: one full row pitch)
+    mass = (w + sx) * pitch
+    # bins must be at least ~2 padded cells wide / 1.5 rows tall, else a single
+    # cell overflows its own bin (tiny designs)
+    nbx = int(max(2, min(a.bins, W / (2.0 * float((w + sx).mean())))))
+    nbz = int(max(2, min(a.bins, Z / (1.5 * pitch))))
+    bins = Bins(W, 0.0, Z, nbx, nbz, dev)
+    bin_area = bins.bw * bins.bh
+    cap_mass = a.target_density * bin_area
+    total_mass = mass.sum()
+    util = float(total_mass / (W * Z))
+    n_mov_pins = int(movable_pin.sum())
+    pin_mass = float(mass.mean()) / max(1.0, n_mov_pins / n)
+    print(f"[gpl] {n} cells, {n_nets} nets, {len(pin_cell)} pins, area {W:.0f}x{Z:.0f}, "
+          f"padded util {util:.3f}, bins {nbx}x{nbz}, dev {dev}", flush=True)
+
+    # init: centered blob + noise (center = origin + (w/2, d/2))
+    cx = torch.full((n,), W / 2, device=dev) + (torch.rand(n, device=dev) - .5) * a.noise * W
+    cz = torch.full((n,), Z / 2, device=dev) + (torch.rand(n, device=dev) - .5) * a.noise * Z
+    pos = torch.stack([cx, cz], 1).requires_grad_(True)
+    half = torch.stack([w / 2, d / 2], 1)
+    lim_lo = half
+    lim_hi = torch.stack([W - w / 2, Z - d / 2], 0).T if False else torch.stack([W - w / 2, Z - d / 2], 1)
+    lr = a.lr if a.lr > 0 else 0.3 * bins.bw
+    opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
+
+    pin_total_cap = None
+
+    def pins_xy(p):
+        base = p[cidx] - half[cidx]  # origin of owning cell
+        xy = torch.where(fixed[:, None], pin_off, base + pin_off)
+        return xy[:, 0], xy[:, 1]
+
+    def terms(p, gamma, lam_d, lam_p):
+        nonlocal pin_total_cap
+        px, pz = pins_xy(p)
+        wl = wa_wirelength(px, pz, pin_net, n_nets, gamma)
+        with torch.no_grad():
+            rho = bins.splat(p[:, 0], p[:, 1], mass)
+            phi = bins.poisson(rho)
+            ovf = torch.clamp(rho - cap_mass, min=0).sum() / total_mass
+            if lam_p > 0:
+                pc = bins.splat(px[~fixed], pz[~fixed], torch.ones(n_mov_pins, device=dev))
+                if pin_total_cap is None:
+                    # pins per bin if cells were spread at exactly the target density
+                    pin_total_cap = a.pin_cap * n_mov_pins / float(total_mass) * cap_mass
+                over = torch.clamp(pc - pin_total_cap, min=0) * pin_mass
+                phi_p = bins.poisson(over)
+                pin_ovf = float(over.sum() / pin_mass / n_mov_pins)
+            else:
+                phi_p, pin_ovf = None, 0.0
+        den = (mass * bins.sample(phi, p[:, 0], p[:, 1])).sum()
+        loss = wl + lam_d * den
+        if phi_p is not None:
+            m = movable_pin * pin_mass
+            loss = loss + lam_p * (m * bins.sample(phi_p, px, pz)).sum()
+        return loss, wl, ovf, pin_ovf, px, pz
+
+    # --- lambda calibration: balance gradient norms at start
+    gamma = 4.0 * bins.bw
+    p0 = pos.detach().clone().requires_grad_(True)
+    _, wl0, _, _, _, _ = terms(p0, gamma, 0.0, 0.0)
+    g_wl = torch.autograd.grad(wl0, p0)[0].abs().sum()
+    p0 = pos.detach().clone().requires_grad_(True)
+    l1, wl1, _, _, _, _ = terms(p0, gamma, 1.0, 0.0)
+    g_d = torch.autograd.grad(l1 - wl1, p0)[0].abs().sum()
+    lam = float(g_wl / max(g_d, 1e-9)) * 0.05
+    lam0 = lam
+    print(f"[gpl] lambda0={lam:.3e}  setup {time.time()-t0:.1f}s", flush=True)
+
+    t_start = time.time()
+    best = None
+    for it in range(a.iters):
+        # gamma schedule: wide while overflowing, sharpen as cells spread
+        opt.zero_grad(set_to_none=True)
+        loss, wl, ovf, pin_ovf, px, pz = terms(pos, gamma, lam, lam * a.pin_w)
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            pos[:, 0] = torch.max(torch.min(pos[:, 0], lim_hi[:, 0]), lim_lo[:, 0])
+            pos[:, 1] = torch.max(torch.min(pos[:, 1], lim_hi[:, 1]), lim_lo[:, 1])
+        o = float(ovf)
+        if it % 5 == 0 or True:
+            # lambda schedule: grow while overflow above target
+            if o > a.stop_overflow * 0.5:
+                lam *= a.lam_growth
+        gamma = max(0.5, 2.0 * bins.bw * min(1.0, 0.1 + 3 * o)) * 1.0
+        if it % a.log_every == 0 or it == a.iters - 1:
+            with torch.no_grad():
+                h = float(hpwl(px, pz, pin_net, n_nets))
+            print(f"[gpl] it {it:5d}  hpwl {h:12.0f}  ovf {o:.3f}  pin_ovf {pin_ovf:.3f}  "
+                  f"lam {lam:.2e}  gamma {gamma:.1f}  t {time.time()-t_start:.1f}s", flush=True)
+        if it > 100 and o < a.stop_overflow and it % 10 == 0:
+            # require a few more iterations of wl refinement at stable overflow
+            stable = getattr(main, "_stable", 0) + 1
+            main._stable = stable
+            if stable >= 5:
+                print(f"[gpl] overflow {o:.3f} < {a.stop_overflow} at it {it}; stop", flush=True)
+                break
+
+    with torch.no_grad():
+        px, pz = pins_xy(pos)
+        h = float(hpwl(px, pz, pin_net, n_nets))
+        orig = (pos - half).cpu().numpy()
+    dt = time.time() - t_start
+    mem = torch.cuda.max_memory_allocated() / 2**20 if dev == "cuda" else 0
+    print(f"[gpl] done: HPWL {h:.0f} overflow {float(ovf):.3f} iters {it+1} "
+          f"time {dt:.1f}s peak GPU mem {mem:.0f} MiB", flush=True)
+    out = {"area": P["area"], "hpwl_continuous": h, "gpu_seconds": dt,
+           "cells": {nm: [float(orig[i, 0]), float(orig[i, 1])] for i, nm in enumerate(D["names"])}}
+    json.dump(out, open(a.out, "w"))
+
+
+if __name__ == "__main__":
+    main()

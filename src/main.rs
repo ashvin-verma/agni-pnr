@@ -49,6 +49,16 @@ struct Cli {
     /// Annealing cooling rate (0-1)
     #[arg(long, default_value = "0.995")]
     anneal_cooling: f64,
+
+    /// Continuous GPU global-placement positions (positions.json from
+    /// tools/gpl/gpl.py): legalized into the row model instead of annealing.
+    #[arg(long, global = true)]
+    placement_init: Option<PathBuf>,
+
+    /// Slot-anneal temperature for refining a --placement-init placement
+    /// (0 = legalize only)
+    #[arg(long, global = true, default_value = "0.5")]
+    refine_temp: f64,
 }
 
 #[derive(Subcommand)]
@@ -128,6 +138,14 @@ enum Commands {
         /// Use simulated annealing placer
         #[arg(long)]
         anneal: bool,
+    },
+    /// Dump the placement problem (cells, footprints, pins, nets, rows) as
+    /// JSON for the GPU global placer (tools/gpl/gpl.py)
+    PlaceExport {
+        #[arg(short, long)]
+        netlist: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
     },
     /// Run full flow: synth check + PNR + post-PNR sim
     Test {
@@ -212,6 +230,25 @@ fn main() -> Result<()> {
             };
             run_route_bench(&netlist, &cli)
         }
+        Some(Commands::PlaceExport { netlist, out }) => {
+            let nl = netlist::parse_yosys_json(&std::fs::read_to_string(&netlist)?)?;
+            let lib = celllib::CellLibrary::new();
+            let mut config = placer::PlacerConfig {
+                max_chunks_x: cli.max_chunks_x,
+                max_chunks_z: cli.max_chunks_z,
+                ..Default::default()
+            };
+            if let Some(z) = std::env::var("AGNI_SPACING_Z_OVERRIDE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                config.cell_spacing_z = z;
+            }
+            let v = placer::export_problem(&nl, &lib, &config)?;
+            std::fs::write(&out, serde_json::to_string(&v)?)?;
+            println!("wrote {} ({} cells)", out.display(), nl.cells.len());
+            Ok(())
+        }
         Some(Commands::Build { ref netlist }) => run_build(netlist, &cli.output, &cli),
         None => {
             let netlist_path = cli
@@ -281,7 +318,16 @@ pub(crate) fn pnr_best_spacing(
             cell_spacing_z: spacing_z_override.unwrap_or(sp),
             ..Default::default()
         };
-        let placement = if anneal {
+        let placement = if let Some(init) = &cli.placement_init {
+            placer::place_from_init(
+                netlist,
+                celllib,
+                &placer_config,
+                init,
+                cli.refine_temp,
+                &placer::AnnealConfig::default(),
+            )?
+        } else if anneal {
             let anneal_config = placer::AnnealConfig {
                 initial_temp: cli.anneal_temp,
                 cooling_rate: cli.anneal_cooling,
