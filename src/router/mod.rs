@@ -197,6 +197,9 @@ struct OccupancyGrid {
     /// diagonal. A route whose first hop off such a cell is vertical is
     /// electrically dead in-world even though it looks fine as wires.
     lever_cells: HashSet<Pos3>,
+    /// Lever strong-power guard (see `passability`): when set, no wire may
+    /// sit directly under a FOREIGN input lever's support (lever.y - 2).
+    lever_guard: bool,
 }
 
 impl OccupancyGrid {
@@ -215,6 +218,7 @@ impl OccupancyGrid {
                 .map(|v| v != "0")
                 .unwrap_or(false),
             lever_cells: HashSet::new(),
+            lever_guard: true,
         }
     }
 
@@ -661,6 +665,24 @@ trait GridView {
         let two_below = Pos3::new(pos.x, pos.y - 2, pos.z);
         if let Some(tidx) = self.index(two_below) {
             if self.cell_torch(tidx) {
+                return None;
+            }
+        }
+        // lever strong-power short: sim::mc swaps every top-level input port
+        // wire for a FLOOR lever, and a lever strongly powers the block it is
+        // attached to — the port's support at (x, y-1, z). A strongly powered
+        // solid drives every dust touching it, so a FOREIGN wire directly
+        // beneath that support (x, y-2, z) reads 15 whenever the lever is on
+        // (mult4 under AGNI_HARD_BAND=1: a[3]'s wire at (16,-2,-5) ran under
+        // b[0]'s lever at (16,0,-5) and read 1 with a[3]=0). The support's
+        // four side faces are already foreign-free via the port's isolation
+        // ring (cardinal dy=-1); the face below is the one gap.
+        let two_above = Pos3::new(pos.x, pos.y + 2, pos.z);
+        if let Some(lidx) = self.index(two_above) {
+            if self.base().lever_guard
+                && self.lever_bm(lidx)
+                && self.net_at_index(lidx) != Some(net_id)
+            {
                 return None;
             }
         }
@@ -1278,11 +1300,78 @@ struct NetEndpoints {
     half_perimeter: i32,
 }
 
+/// Foreign wires lying directly under an input lever's strongly-powered
+/// support (lever.y - 2): (wire net, wire cell, lever net, lever cell).
+fn lever_shorts(
+    netlist: &Netlist,
+    placement: &Placement,
+    wires: &[Wire],
+) -> Vec<(NetId, Pos3, NetId, Pos3)> {
+    let mut levers: HashMap<Pos3, (NetId, Pos3)> = HashMap::new();
+    for net in &netlist.nets {
+        if let Some((cell_id, port_name)) = &net.driver {
+            if *cell_id == u32::MAX {
+                if let Some(p) = placement.port_positions.get(port_name) {
+                    levers.insert(Pos3::new(p.x, p.y - 2, p.z), (net.id, *p));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for w in wires {
+        for c in &w.path {
+            if let Some(&(ln, lp)) = levers.get(c) {
+                if ln != w.net_id {
+                    out.push((w.net_id, *c, ln, lp));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Route a placed design.
+///
+/// The lever strong-power guard is REACTIVE on small designs: route once
+/// without it and keep that result if no foreign wire ended up under an input
+/// lever's support; otherwise re-route with the guard on. Enforcing it up
+/// front is physically identical but reshuffles saturation-adjacent designs
+/// (alu4 with banding off went from routed to 1-3 failed nets at every rung of
+/// the spacing ladder, although its unguarded final layout never touches a
+/// guarded cell) — the same "never perturb a design that already routes"
+/// rule as the reactive corridors. Large designs (>2000 nets) take the guard
+/// up front so a full run is never paid twice.
 pub fn route(
     netlist: &Netlist,
     celllib: &CellLibrary,
     placement: &Placement,
     config: &RouterConfig,
+) -> Result<RoutingResult> {
+    if netlist.nets.len() > 2000 {
+        return route_guarded(netlist, celllib, placement, config, true);
+    }
+    let lenient = route_guarded(netlist, celllib, placement, config, false)?;
+    let shorts = lever_shorts(netlist, placement, &lenient.wires);
+    if shorts.is_empty() {
+        return Ok(lenient);
+    }
+    log::info!(
+        "{} wire cell(s) under an input lever's support (e.g. net {} at {:?} under net {}'s lever {:?}); re-routing with the lever guard",
+        shorts.len(),
+        shorts[0].0,
+        shorts[0].1,
+        shorts[0].2,
+        shorts[0].3
+    );
+    route_guarded(netlist, celllib, placement, config, true)
+}
+
+fn route_guarded(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    placement: &Placement,
+    config: &RouterConfig,
+    lever_guard: bool,
 ) -> Result<RoutingResult> {
     let mut min_x = i32::MAX;
     let mut max_x = i32::MIN;
@@ -1360,6 +1449,7 @@ pub fn route(
     }
     let bounds = GridBounds::new(min_x, max_x, min_z, max_z, config.routing_layers);
     let mut grid = OccupancyGrid::new(bounds);
+    grid.lever_guard = lever_guard;
     grid.log_layout();
     for port_pos in cell_port_positions {
         grid.mark_cell_port(port_pos);
@@ -3239,6 +3329,19 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                 ));
             }
         }
+        // lever strong-power short: an input port becomes a floor lever in
+        // MCHPRS, strongly powering its support (port y-1); a foreign wire
+        // directly under that support reads 15 whenever the lever is on.
+        let two_above = Pos3::new(c.x, c.y + 2, c.z);
+        if let Some(lidx) = grid.index(two_above) {
+            if grid.lever_bm(lidx) && grid.net_at_index(lidx) != Some(net_id) {
+                v.push(format!(
+                    "net {net_id}: cell {c:?} sits under the support of input lever at \
+                     {two_above:?} (owner {:?}) — lever strong-powers it [lever-strong-power]",
+                    grid.net_at_index(lidx)
+                ));
+            }
+        }
     }
 
     // ---- isolation: no foreign wire / cell-internal hazard at cardinal
@@ -4607,4 +4710,37 @@ fn plan_repeaters_with_start(
     }
 
     repeaters
+}
+
+#[cfg(test)]
+mod lever_strong_power_tests {
+    use super::*;
+
+    /// A foreign wire two below an input lever sits under the lever's
+    /// strongly-powered support (mult4 / AGNI_HARD_BAND=1: a[3] under b[0]).
+    /// Passability must refuse it and the commit-time checker must flag it.
+    #[test]
+    fn foreign_wire_under_lever_support() {
+        let mut grid = OccupancyGrid::new(GridBounds::new(0, 20, 0, 20, 8));
+        let lever = Pos3::new(10, 0, 10);
+        grid.add_lever(lever);
+        grid.mark(lever, 1);
+        let under = Pos3::new(10, -2, 10);
+        assert_eq!(grid.passability(&under, 2, 0, false, None), None);
+        assert!(grid.passability(&under, 1, 0, false, None).is_some());
+        // a path that ignores the rule is caught by the checker
+        let cells = vec![Pos3::new(9, -2, 10), under, Pos3::new(11, -2, 10)];
+        for c in &cells {
+            grid.mark(*c, 2);
+        }
+        let path = RoutedPath {
+            cells,
+            claims: Vec::new(),
+            start_strength: 15,
+            sink_min: 1,
+            repeaters: Vec::new(),
+        };
+        let v = check_path_invariants(&grid, 2, &path);
+        assert!(v.iter().any(|m| m.contains("[lever-strong-power]")), "{v:?}");
+    }
 }

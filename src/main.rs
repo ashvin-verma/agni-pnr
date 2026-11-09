@@ -622,6 +622,21 @@ fn run_sim_mc(
         }
         let schem_origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
         println!("exported {} for MCHPRS", schem_path.display());
+        // AGNI_DUMP_ROUTES=<path>: text dump of every routed branch
+        // ("W <net> x,y,z ...") and repeater ("R x,y,z <facing>") for diffing
+        // two layouts of the same design.
+        if let Ok(dump) = std::env::var("AGNI_DUMP_ROUTES") {
+            let mut s = String::new();
+            for w in &routing.wires {
+                let cells: Vec<String> =
+                    w.path.iter().map(|p| format!("{},{},{}", p.x, p.y, p.z)).collect();
+                s += &format!("W {} {}\n", w.net_id, cells.join(" "));
+            }
+            for r in &routing.repeaters {
+                s += &format!("R {},{},{} {:?}\n", r.pos.x, r.pos.y, r.pos.z, r.facing);
+            }
+            std::fs::write(&dump, s)?;
+        }
         let mc = sim::mc::McSim::load(&schem_path)?;
         let violations = sim::mc::verify_physical(&mc, &routing, schem_origin);
         if violations > 0 {
