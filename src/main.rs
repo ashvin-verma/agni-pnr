@@ -60,6 +60,11 @@ struct Cli {
     /// (0 = legalize only)
     #[arg(long, global = true, default_value = "0.5")]
     refine_temp: f64,
+
+    /// Routing fabric: `maze` (free-form A* maze router, default) or
+    /// `lattice` (pitch-2 track lattice + PathFinder, src/lattice/)
+    #[arg(long, global = true, default_value = "maze")]
+    fabric: String,
 }
 
 #[derive(Subcommand)]
@@ -392,6 +397,20 @@ fn do_pnr(
     pnr_best_spacing(netlist, &celllib, cli, cli.anneal, &router_config)
 }
 
+/// Lattice fabric PnR (`--fabric lattice`): annealer row order, lattice
+/// packing, PathFinder, repeater planning. Prints per-iteration PathFinder
+/// stats and a one-line summary.
+fn lattice_pnr(
+    nl: &netlist::Netlist,
+    celllib: &celllib::CellLibrary,
+    cli: &Cli,
+) -> Result<lattice::flow::FlowResult> {
+    let cfg = lattice::flow::FlowConfig { anneal: cli.anneal, ..Default::default() };
+    let r = lattice::flow::run(nl, celllib, &cfg)?;
+    println!("{}", r.summary());
+    Ok(r)
+}
+
 fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
     let t0 = std::time::Instant::now();
     let json_str = std::fs::read_to_string(netlist_path)?;
@@ -403,6 +422,12 @@ fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
         nl.nets.len(),
         t0.elapsed().as_secs_f64()
     );
+    if cli.fabric == "lattice" {
+        let celllib = celllib::CellLibrary::new();
+        let r = lattice_pnr(&nl, &celllib, cli)?;
+        println!("{} ({:.1}s total)", r.summary(), t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     let (placement, routing) = do_pnr(&nl, cli)?;
     println!(
         "route-bench: {} wires, {} repeaters, {} failed nets, {} cells placed ({:.1}s total)",
@@ -430,6 +455,13 @@ fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli
     );
 
     let celllib = celllib::CellLibrary::new();
+    if cli.fabric == "lattice" {
+        let r = lattice_pnr(&nl, &celllib, cli)?;
+        anyhow::ensure!(r.pf.converged, "lattice routing did not converge");
+        r.export(output)?;
+        println!("wrote {}", output.display());
+        return Ok(());
+    }
     let (placement, routing) = do_pnr(&nl, cli)?;
 
     export::export_schem(output, &nl, &celllib, &placement, &routing)?;
@@ -553,26 +585,36 @@ fn run_sim_mc(
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
     let celllib = celllib::CellLibrary::new();
-    let (placement, routing) = do_pnr(&nl, cli)?;
-    if routing.stats.failed_nets > 0 {
-        anyhow::bail!(
-            "{} nets failed to route — refusing to simulate a broken schematic",
-            routing.stats.failed_nets
-        );
-    }
-
     let schem_path = std::env::temp_dir().join(format!(
-        "{}_simmc.schem",
-        nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_")
+        "{}_{}_simmc.schem",
+        nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_"),
+        cli.fabric
     ));
-    let schem_origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
-    println!("exported {} for MCHPRS", schem_path.display());
-
-    let mut mc = sim::mc::McSim::load(&schem_path)?;
-    let violations = sim::mc::verify_physical(&mc, &routing, schem_origin);
-    if violations > 0 {
-        println!("WARNING: {} physical violations in routed paths", violations);
-    }
+    let mut mc = if cli.fabric == "lattice" {
+        let r = lattice_pnr(&nl, &celllib, cli)?;
+        if !r.pf.converged {
+            anyhow::bail!("lattice routing did not converge, refusing to simulate a broken schematic");
+        }
+        r.export(&schem_path)?;
+        println!("exported {} for MCHPRS", schem_path.display());
+        sim::mc::McSim::load(&schem_path)?
+    } else {
+        let (placement, routing) = do_pnr(&nl, cli)?;
+        if routing.stats.failed_nets > 0 {
+            anyhow::bail!(
+                "{} nets failed to route, refusing to simulate a broken schematic",
+                routing.stats.failed_nets
+            );
+        }
+        let schem_origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
+        println!("exported {} for MCHPRS", schem_path.display());
+        let mc = sim::mc::McSim::load(&schem_path)?;
+        let violations = sim::mc::verify_physical(&mc, &routing, schem_origin);
+        if violations > 0 {
+            println!("WARNING: {} physical violations in routed paths", violations);
+        }
+        mc
+    };
     println!(
         "MCHPRS world loaded: {} inputs, {} outputs",
         mc.input_names().len(),
