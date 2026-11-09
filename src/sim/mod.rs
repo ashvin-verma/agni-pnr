@@ -1,5 +1,7 @@
 pub mod cpu_harness;
 pub mod mc;
+#[cfg(test)]
+mod prim_tests;
 pub mod rcon;
 pub mod redstone;
 
