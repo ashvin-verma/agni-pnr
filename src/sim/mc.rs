@@ -233,6 +233,7 @@ pub struct McSim {
     pub world: TestWorld,
     pub(crate) inputs: HashMap<String, BlockPos>,
     pub(crate) outputs: HashMap<String, BlockPos>,
+    pub(crate) clock_pins: Vec<BlockPos>,
 }
 
 impl McSim {
@@ -274,10 +275,12 @@ impl McSim {
         let outputs: HashMap<String, BlockPos> =
             sidecar.outputs.iter().map(|(n, p)| (n.clone(), to_world(p))).collect();
 
+        let clock_pins: Vec<BlockPos> = sidecar.clock_pins.iter().map(|p| to_world(p)).collect();
         let mut sim = Self {
             world,
             inputs,
             outputs,
+            clock_pins,
         };
 
         // sanity: every port position must hold a wire after paste — if
@@ -440,6 +443,59 @@ impl McSim {
         self.outputs.keys().cloned().collect()
     }
 
+    fn pin_high(&self, pos: BlockPos) -> bool {
+        match self.world.get_block(pos) {
+            Block::RedstoneWire(w) => w.power > 0,
+            _ => false,
+        }
+    }
+
+    /// Step the clock one tick at a time and report, per DFF C pin, the tick
+    /// (relative to the lever toggle) of first rise / first fall and the
+    /// resulting pulse width in ticks (AGNI_MC_PULSE=1).
+    fn pulse_probe(&mut self, clk: &str, settle_ticks: u32) -> Result<()> {
+        let n = self.clock_pins.len();
+        let pins = self.clock_pins.clone();
+        self.set_input(clk, true)?;
+        let mut rise: Vec<Option<u32>> = vec![None; n];
+        let mut t_high = 0u32;
+        for t in 0..settle_ticks {
+            for (i, p) in pins.iter().enumerate() {
+                if rise[i].is_none() && self.pin_high(*p) {
+                    rise[i] = Some(t);
+                }
+            }
+            if self.world.to_be_ticked.is_empty() {
+                break;
+            }
+            self.tick();
+            t_high += 1;
+        }
+        self.set_input(clk, false)?;
+        let mut fall: Vec<Option<u32>> = vec![None; n];
+        for t in 0..settle_ticks {
+            for (i, p) in pins.iter().enumerate() {
+                if fall[i].is_none() && rise[i].is_some() && !self.pin_high(*p) {
+                    fall[i] = Some(t);
+                }
+            }
+            if self.world.to_be_ticked.is_empty() {
+                break;
+            }
+            self.tick();
+        }
+        let mut s = String::new();
+        for i in 0..n {
+            if let (Some(r), Some(f)) = (rise[i], fall[i]) {
+                s.push_str(&format!(" r{}:w{}", r, (t_high + f).saturating_sub(r)));
+            } else {
+                s.push_str(" r?");
+            }
+        }
+        println!("  PULSE (rise tick : width) per C pin:{}", s);
+        Ok(())
+    }
+
     /// Run one test vector: set inputs, settle, compare outputs.
     /// With `clock`, a full cycle (rise, settle, fall, settle) runs after
     /// the data inputs are applied.
@@ -456,10 +512,14 @@ impl McSim {
         self.settle(settle_ticks);
 
         if let Some(clk) = clock {
-            self.set_input(clk, true)?;
-            self.settle(settle_ticks);
-            self.set_input(clk, false)?;
-            self.settle(settle_ticks);
+            if std::env::var("AGNI_MC_PULSE").is_ok() && !self.clock_pins.is_empty() {
+                self.pulse_probe(clk, settle_ticks)?;
+            } else {
+                self.set_input(clk, true)?;
+                self.settle(settle_ticks);
+                self.set_input(clk, false)?;
+                self.settle(settle_ticks);
+            }
         }
 
         let mut results = Vec::new();
@@ -544,6 +604,7 @@ mod tests {
                 world,
                 inputs: in_map,
                 outputs: out_map,
+                clock_pins: Vec::new(),
             };
             sim.settle(64);
 
@@ -589,6 +650,7 @@ mod tests {
             world,
             inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
             outputs: HashMap::from([("y".to_string(), BlockPos::new(0, 1, 3))]),
+            clock_pins: Vec::new(),
         };
         sim.settle(32);
         sim.set_input("a", true).unwrap();
@@ -783,6 +845,7 @@ mod tests {
             world,
             inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
             outputs: HashMap::from([("y".to_string(), BlockPos::new(4, 1, 0))]),
+            clock_pins: Vec::new(),
         };
         sim.settle(16);
         assert_eq!(sim.read_output("y").unwrap(), 0);
@@ -825,6 +888,7 @@ fn probe_double_inverter() {
         world,
         inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
         outputs: HashMap::from([("y".to_string(), BlockPos::new(0, 1, 7))]),
+        clock_pins: Vec::new(),
     };
     sim.settle(64);
     for z in 0..8 { println!("OFF z={}: {:?}", z, sim.world.get_block(BlockPos::new(0,1,z))); }
@@ -864,7 +928,7 @@ fn gate_dff() {
         let p = BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y, origin.z + bp.pos.z);
         mchprs_redstone::update(world.get_block(p), &mut world, p);
     }
-    let mut sim = McSim { world, inputs: in_map, outputs: out_map };
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new() };
     sim.settle(64);
 
     let q = |s: &McSim| s.read_output("Q").unwrap() > 0;

@@ -42,7 +42,7 @@ fn cell_sim(cell_type: &str) -> McSim {
         let p = BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y, origin.z + bp.pos.z);
         mchprs_redstone::update(world.get_block(p), &mut world, p);
     }
-    let mut sim = McSim { world, inputs: in_map, outputs: out_map };
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new() };
     sim.settle(64);
     sim
 }
