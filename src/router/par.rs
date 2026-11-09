@@ -143,9 +143,11 @@ fn speculate_net(
     }
 }
 
-/// Worker count. AGNI_THREADS overrides; default is capped at 4 because every
-/// worker owns a lazily-chunked `AstarScratch` (a few hundred MB once its
-/// searches have touched the chip).
+/// Worker count. AGNI_THREADS overrides. Default: min(cpus/2, 8). Each
+/// worker's `AstarScratch` is pooled per search (a few MB, proportional to one
+/// search's footprint, not the chip), so memory no longer limits the count;
+/// half the logical CPUs leaves headroom for the main thread / other work and
+/// speculation hit-rate falls off past ~8 workers (more conflict re-runs).
 pub(super) fn par_threads() -> usize {
     if let Some(n) = std::env::var("AGNI_THREADS")
         .ok()
@@ -153,10 +155,8 @@ pub(super) fn par_threads() -> usize {
     {
         return n.max(1);
     }
-    // Opt-in: each worker's AstarScratch grows to ~1 GB on GPU-spread
-    // picorv32 placements (workers' windows land all over the chip), so a
-    // multi-threaded default would silently add GBs to every run.
-    1
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cpus / 2).clamp(1, 8)
 }
 
 /// Heuristic only (never affects results): nets whose search windows are
@@ -334,6 +334,12 @@ pub(super) fn route_hard_pass(
         }
     }
     let scratch_mb: f64 = scratches.iter().map(|s| s.bytes() as f64).sum::<f64>() / 1e6;
+    let hw_t = scratches.iter().map(|s| s.high_water().0).max().unwrap_or(0);
+    let hw_p = scratches.iter().map(|s| s.high_water().1).max().unwrap_or(0);
+    log::info!(
+        "worker scratch high-water (max over workers): {} chunks touched by one search, {} pooled chunks",
+        hw_t, hw_p
+    );
     log::info!(
         "parallel hard pass: {} threads, {} nets in {} batches ({} with <=1 speculable net): \
          {} speculation hits, {} conflict re-runs, {} unspeculated (large); \
