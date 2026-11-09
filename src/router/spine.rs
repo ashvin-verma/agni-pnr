@@ -33,9 +33,13 @@ pub(super) fn min_sinks() -> usize {
         .unwrap_or(200)
 }
 
-/// AGNI_SPINE_COUNT_ONLY=1: balance with repeater COUNT (all delay-1) instead of delay settings.
+/// Balancing mode. DEFAULT (AGNI_SPINE_BALANCE=1): count-only, i.e. equalize arrival
+/// with repeater COUNT, every repeater delay 1 (pulse shape preserved).
+/// AGNI_SPINE_PAD_DELAYS=1 selects the delay-padded mode (repeater delay settings
+/// 2..4). UNSAFE: measured to break shift8e in MCHPRS at 0 skew (6/8) while the
+/// count-only mode passes 8/8; mechanism not understood. Experiments only.
 pub(super) fn count_only() -> bool {
-    std::env::var("AGNI_SPINE_COUNT_ONLY").map(|v| v == "1").unwrap_or(false)
+    std::env::var("AGNI_SPINE_PAD_DELAYS").map(|v| v != "1").unwrap_or(true)
 }
 
 pub(super) fn balance_on() -> bool {
