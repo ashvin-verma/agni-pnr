@@ -34,6 +34,33 @@ impl CpuHarnessReport {
     }
 }
 
+/// One cycle's view of the CPU's memory-interface outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct BusSample {
+    pub valid: bool,
+    pub addr: u32,
+    pub wdata: u32,
+    pub wstrb: u32,
+    pub trap: bool,
+}
+
+/// Backend the bus model drives. Call order per cycle is always
+/// `drive` -> `sample` -> `clock_edge`. The gate-level backend evaluates
+/// instantly; the McSim backend maps these onto real redstone-tick time.
+pub trait CpuPort {
+    /// Hold `resetn` at this level from the next `drive` on.
+    fn set_resetn(&mut self, level: bool) -> Result<()>;
+    /// Present mem_ready / mem_rdata to the CPU for this cycle.
+    fn drive(&mut self, ready: bool, rdata: u32) -> Result<()>;
+    /// Read the CPU's pre-edge outputs.
+    fn sample(&mut self) -> Result<BusSample>;
+    /// Complete the clock cycle (rising edge, capture).
+    fn clock_edge(&mut self) -> Result<()>;
+}
+
+/// Zero-delay gate-level backend (PostPnrSim).
+pub struct GatePort<'a>(pub &'a mut PostPnrSim);
+
 fn read_bus(sim: &PostPnrSim, name: &str, width: usize) -> u32 {
     let mut v = 0u32;
     for bit in 0..width {
@@ -63,9 +90,44 @@ fn set_bus(sim: &mut PostPnrSim, name: &str, width: usize, value: u32) -> Result
     Ok(())
 }
 
+impl CpuPort for GatePort<'_> {
+    fn set_resetn(&mut self, level: bool) -> Result<()> {
+        self.0.set_input("resetn", level);
+        Ok(())
+    }
+    fn drive(&mut self, ready: bool, rdata: u32) -> Result<()> {
+        self.0.set_input("mem_ready", ready);
+        set_bus(self.0, "mem_rdata", 32, rdata)?;
+        self.0.propagate();
+        Ok(())
+    }
+    fn sample(&mut self) -> Result<BusSample> {
+        Ok(BusSample {
+            valid: read_bus(self.0, "mem_valid", 1) != 0,
+            addr: read_bus(self.0, "mem_addr", 32),
+            wdata: read_bus(self.0, "mem_wdata", 32),
+            wstrb: read_bus(self.0, "mem_wstrb", 4),
+            trap: read_bus(self.0, "trap", 1) != 0,
+        })
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        self.0.step_clock("clk")
+    }
+}
+
 /// Run the CPU with the testbench_ez memory model.
 /// `reset_cycles` low-reset cycles, then `run_cycles` of execution.
 pub fn run(sim: &mut PostPnrSim, reset_cycles: u32, run_cycles: u32) -> Result<CpuHarnessReport> {
+    Ok(run_port(&mut GatePort(sim), reset_cycles, run_cycles)?.0)
+}
+
+/// Backend-generic bus model; also returns the per-cycle (ready, sample)
+/// trace so two backends can be compared cycle by cycle.
+pub fn run_port<P: CpuPort>(
+    port: &mut P,
+    reset_cycles: u32,
+    run_cycles: u32,
+) -> Result<(CpuHarnessReport, Vec<(bool, BusSample)>)> {
     let mut memory = [0u32; 256];
     memory[..PROGRAM.len()].copy_from_slice(&PROGRAM);
 
@@ -73,35 +135,35 @@ pub fn run(sim: &mut PostPnrSim, reset_cycles: u32, run_cycles: u32) -> Result<C
     let mut mem_rdata = 0u32;
     let mut writes_to_3fc = Vec::new();
     let mut trap_seen = false;
+    let mut trace = Vec::new();
 
     // reset: resetn low, run the clock
-    sim.set_input("resetn", false);
-    set_bus(sim, "mem_rdata", 32, 0)?;
-    sim.set_input("mem_ready", false);
+    port.set_resetn(false)?;
     for _ in 0..reset_cycles {
-        sim.step_clock("clk")?;
+        port.drive(false, 0)?;
+        port.clock_edge()?;
     }
-    sim.set_input("resetn", true);
+    port.set_resetn(true)?;
 
     for cycle in 0..run_cycles {
         // present current memory-model outputs to the CPU
-        sim.set_input("mem_ready", mem_ready);
-        set_bus(sim, "mem_rdata", 32, mem_rdata)?;
-        sim.propagate();
+        port.drive(mem_ready, mem_rdata)?;
 
         // sample the CPU's pre-edge outputs (what the memory model sees)
-        let mem_valid = read_bus(sim, "mem_valid", 1) != 0;
-        let mem_addr = read_bus(sim, "mem_addr", 32);
-        let mem_wdata = read_bus(sim, "mem_wdata", 32);
-        let mem_wstrb = read_bus(sim, "mem_wstrb", 4);
-        if read_bus(sim, "trap", 1) != 0 {
+        let s = port.sample()?;
+        trace.push((mem_ready, s));
+        let (mem_valid, mem_addr, mem_wdata, mem_wstrb) = (s.valid, s.addr, s.wdata, s.wstrb);
+        if s.trap {
             trap_seen = true;
             log::warn!("harness: trap asserted at cycle {}", cycle);
-            return Ok(CpuHarnessReport {
-                cycles_run: cycle,
-                writes_to_3fc,
-                trap: true,
-            });
+            return Ok((
+                CpuHarnessReport {
+                    cycles_run: cycle,
+                    writes_to_3fc,
+                    trap: true,
+                },
+                trace,
+            ));
         }
 
         // transaction completes this cycle (valid && ready)
@@ -135,15 +197,18 @@ pub fn run(sim: &mut PostPnrSim, reset_cycles: u32, run_cycles: u32) -> Result<C
         }
 
         // clock edge: CPU captures with the inputs presented above
-        sim.step_clock("clk")?;
+        port.clock_edge()?;
 
         mem_ready = next_ready;
         mem_rdata = next_rdata;
     }
 
-    Ok(CpuHarnessReport {
-        cycles_run: run_cycles,
-        writes_to_3fc,
-        trap: trap_seen,
-    })
+    Ok((
+        CpuHarnessReport {
+            cycles_run: run_cycles,
+            writes_to_3fc,
+            trap: trap_seen,
+        },
+        trace,
+    ))
 }

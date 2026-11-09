@@ -1,0 +1,898 @@
+//! Clocked MCHPRS harness: a real clock lever toggled with a configurable
+//! period/duty in redstone-tick (rt) time, inputs applied a setup margin
+//! before the rising edge, outputs sampled just before inputs change, and
+//! cycle-by-cycle comparison against the zero-delay gate-level simulator.
+//! Because nothing is "settled to quiescence" between events, a period
+//! shorter than the real critical path produces genuinely wrong captures.
+//!
+//! Also provides:
+//!  * `Engine`: McSim plus an optional in-process redpiler (compiled
+//!    "direct" backend) for much faster ticking;
+//!  * a repeater-aware static timing estimate (`sta`);
+//!  * `McCpuPort`: picorv32 bus-functional model on top of the engine.
+
+use super::cpu_harness::{BusSample, CpuPort};
+use super::mc::{McSim, PASTE_ORIGIN};
+use super::redstone::PostPnrSim;
+use super::Testbench;
+use crate::celllib::{CellLibrary, PortDirection, Pos3};
+use crate::netlist::{NetId, Netlist, CONST0_NET, CONST1_NET};
+use crate::placer::Placement;
+use crate::router::RoutingResult;
+use anyhow::{bail, Context, Result};
+use mchprs_blocks::blocks::Block;
+use mchprs_blocks::BlockPos;
+use mchprs_redpiler::{Compiler, CompilerOptions, TaskMonitor};
+use mchprs_world::World;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+// ---------------------------------------------------------------- engine
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    /// MCHPRS interpreted engine (`mchprs_redstone::tick` over the world)
+    Interp,
+    /// MCHPRS redpiler "direct" backend (compiled graph), un-optimized so
+    /// wires stay nodes (exact signal strengths, readable port wires)
+    Redpiler,
+}
+
+pub struct Engine {
+    pub mc: McSim,
+    rp: Option<Compiler>,
+    levers: HashMap<String, bool>,
+    dirty: bool,
+    /// redstone ticks executed since construction
+    pub now: u64,
+    clk: Option<ClockDrv>,
+}
+
+struct ClockDrv {
+    name: String,
+    period: u64,
+    high: u64,
+    first_rise: u64,
+    next_t: u64,
+    next_level: bool,
+}
+
+impl Engine {
+    pub fn new(mc: McSim, backend: Backend) -> Result<Self> {
+        let mut e = Self {
+            mc,
+            rp: None,
+            levers: HashMap::new(),
+            dirty: false,
+            now: 0,
+            clk: None,
+        };
+        for n in e.mc.input_names() {
+            e.levers.insert(n, false);
+        }
+        if backend == Backend::Redpiler {
+            let w = &e.mc.world;
+            let bounds = (
+                BlockPos::new(0, 0, 0),
+                BlockPos::new(w.x_size * 16 - 1, w.y_size * 16 - 1, w.z_size * 16 - 1),
+            );
+            let mut c = Compiler::default();
+            c.compile(
+                &e.mc.world,
+                bounds,
+                CompilerOptions::default(),
+                e.mc.world.to_be_ticked.clone(),
+                Arc::new(TaskMonitor::default()),
+            );
+            e.rp = Some(c);
+        }
+        Ok(e)
+    }
+
+    pub fn backend(&self) -> Backend {
+        if self.rp.is_some() {
+            Backend::Redpiler
+        } else {
+            Backend::Interp
+        }
+    }
+
+    /// Install a free-running clock on lever `name`: rises at
+    /// `first_rise`, high for `high` rt, period `period` rt.
+    pub fn set_clock(&mut self, name: &str, period: u32, high: u32, first_rise: u64) {
+        self.clk = Some(ClockDrv {
+            name: name.to_string(),
+            period: period as u64,
+            high: high as u64,
+            first_rise,
+            next_t: first_rise,
+            next_level: true,
+        });
+    }
+
+    fn tick(&mut self) {
+        match &mut self.rp {
+            Some(c) => {
+                c.tick();
+                self.dirty = true;
+            }
+            None => self.mc.tick(),
+        }
+    }
+
+    pub fn set_input(&mut self, name: &str, value: bool) -> Result<()> {
+        let cur = *self
+            .levers
+            .get(name)
+            .with_context(|| format!("unknown input '{}'", name))?;
+        if cur == value {
+            return Ok(());
+        }
+        self.levers.insert(name.to_string(), value);
+        match &mut self.rp {
+            Some(c) => {
+                let pos = self.mc.input_pos(name).unwrap();
+                c.on_use_block(pos);
+                self.dirty = true;
+            }
+            None => self.mc.set_input(name, value)?,
+        }
+        Ok(())
+    }
+
+    /// Push compiled-backend state back into the world so ports/nets can
+    /// be read from it.
+    pub fn sync(&mut self) {
+        if self.dirty {
+            if let Some(c) = &mut self.rp {
+                c.flush(&mut self.mc.world);
+            }
+            self.dirty = false;
+        }
+    }
+
+    pub fn read_output(&mut self, name: &str) -> Result<bool> {
+        self.sync();
+        Ok(self.mc.read_output(name)? > 0)
+    }
+
+    /// Electrical level of the block at `pos` (wire/repeater/torch/lever).
+    pub fn level_at(&mut self, pos: BlockPos) -> bool {
+        self.sync();
+        match self.mc.world.get_block(pos) {
+            Block::RedstoneWire(w) => w.power > 0,
+            Block::Repeater(r) => r.powered,
+            Block::Lever { powered, .. } => powered,
+            Block::RedstoneTorch { lit } => lit,
+            Block::RedstoneWallTorch { lit, .. } => lit,
+            _ => false,
+        }
+    }
+
+    fn clock_events(&mut self) -> Result<()> {
+        let now = self.now;
+        loop {
+            let (name, level) = match &mut self.clk {
+                Some(c) if c.next_t <= now => {
+                    let lvl = c.next_level;
+                    if lvl {
+                        // currently going high; schedule the fall
+                        c.next_t += c.high;
+                    } else {
+                        c.next_t += c.period - c.high;
+                    }
+                    c.next_level = !lvl;
+                    (c.name.clone(), lvl)
+                }
+                _ => return Ok(()),
+            };
+            self.set_input(&name, level)?;
+        }
+    }
+
+    /// Run (applying clock edges at their exact tick) until `now == t`.
+    pub fn advance_to(&mut self, t: u64) -> Result<()> {
+        loop {
+            self.clock_events()?;
+            if self.now >= t {
+                return Ok(());
+            }
+            self.tick();
+            self.now += 1;
+        }
+    }
+
+    pub fn pending(&mut self) -> bool {
+        match &mut self.rp {
+            Some(c) => c.has_pending_ticks(),
+            None => !self.mc.world.to_be_ticked.is_empty(),
+        }
+    }
+
+    /// Run until no pending ticks (or `max`), no clock; returns ticks used.
+    pub fn settle(&mut self, max: u32) -> u32 {
+        for t in 0..max {
+            if !self.pending() {
+                return t;
+            }
+            self.tick();
+            self.now += 1;
+        }
+        max
+    }
+}
+
+// ---------------------------------------------------------- configuration
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClockCfg {
+    pub period: u32,
+    pub high: u32,
+    /// rt before the rising edge at which new inputs are applied (and at
+    /// which the previous cycle's outputs are sampled, just before)
+    pub in_lead: u32,
+}
+
+impl ClockCfg {
+    pub fn validate(&self, clocked: bool) -> Result<()> {
+        if self.period == 0 {
+            bail!("period must be > 0");
+        }
+        if clocked {
+            if self.high == 0 || self.high >= self.period {
+                bail!("high-rt must be in 1..period");
+            }
+            if self.in_lead >= self.period {
+                bail!("input lead ({}) must be < period ({})", self.in_lead, self.period);
+            }
+        }
+        Ok(())
+    }
+}
+
+// ----------------------------------------------------- gate-level compare
+
+pub struct NetProbe {
+    pub label: String,
+    pub net: NetId,
+    pub pos: BlockPos,
+    /// driver cell name when the net is a flop Q
+    pub flop: Option<String>,
+}
+
+pub struct GateRef {
+    pub sim: PostPnrSim,
+    pub probes: Vec<NetProbe>,
+    /// output-port name -> routed cells (world coords) from driver to port,
+    /// for localizing where a diverging output's signal stops
+    pub port_paths: HashMap<String, Vec<BlockPos>>,
+}
+
+/// Routed driver->port cell lists (world coords) per top-level port.
+pub fn build_port_paths(
+    pl: &Placement,
+    routing: &RoutingResult,
+    origin: Pos3,
+) -> HashMap<String, Vec<BlockPos>> {
+    let by_pos: HashMap<Pos3, &String> = pl.port_positions.iter().map(|(n, p)| (*p, n)).collect();
+    let mut out = HashMap::new();
+    for w in &routing.wires {
+        if let Some(name) = w.path.last().and_then(|p| by_pos.get(p)) {
+            out.insert(
+                (*name).clone(),
+                w.path
+                    .iter()
+                    .map(|p| {
+                        BlockPos::new(
+                            p.x - origin.x + PASTE_ORIGIN.0,
+                            p.y - origin.y + PASTE_ORIGIN.1,
+                            p.z - origin.z + PASTE_ORIGIN.2,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+    }
+    out
+}
+
+/// One probe per routed net, at the first cell of its first routed wire
+/// (the driver pin). Flop-driven nets are tagged with the flop's name.
+pub fn build_probes(
+    nl: &Netlist,
+    routing: &RoutingResult,
+    origin: Pos3,
+    clock: Option<&str>,
+) -> Vec<NetProbe> {
+    let by_id: HashMap<NetId, &crate::netlist::Net> = nl.nets.iter().map(|n| (n.id, n)).collect();
+    let cell_by_id: HashMap<u32, &crate::netlist::Cell> = nl.cells.iter().map(|c| (c.id, c)).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for w in &routing.wires {
+        if w.net_id == CONST0_NET || w.net_id == CONST1_NET || !seen.insert(w.net_id) {
+            continue;
+        }
+        let Some(p) = w.path.first() else { continue };
+        let pos = BlockPos::new(
+            p.x - origin.x + PASTE_ORIGIN.0,
+            p.y - origin.y + PASTE_ORIGIN.1,
+            p.z - origin.z + PASTE_ORIGIN.2,
+        );
+        let net = by_id.get(&w.net_id);
+        // the clock net is driven by the harness itself and is high/low at
+        // sample time depending on duty; it is not state under test
+        if let (Some(n), Some(ck)) = (net, clock) {
+            if matches!(&n.driver, Some((cid, port)) if *cid == u32::MAX && port == ck) {
+                continue;
+            }
+        }
+        let (label, flop) = match net {
+            Some(n) => {
+                let drv = n.driver.as_ref().and_then(|(cid, port)| {
+                    cell_by_id.get(cid).map(|c| (c.name.clone(), c.cell_type.clone(), port.clone()))
+                });
+                let flop = drv
+                    .as_ref()
+                    .filter(|(_, t, _)| t.contains("DFF"))
+                    .map(|(name, _, _)| name.clone());
+                let label = match (&n.name, &drv) {
+                    (Some(nm), _) => nm.clone(),
+                    (None, Some((cn, _, pn))) => format!("{}.{}", cn, pn),
+                    _ => format!("net{}", w.net_id),
+                };
+                (label, flop)
+            }
+            None => (format!("net{}", w.net_id), None),
+        };
+        out.push(NetProbe {
+            label,
+            net: w.net_id,
+            pos,
+            flop,
+        });
+    }
+    out
+}
+
+// ------------------------------------------------------ clocked vectors
+
+#[derive(Default)]
+pub struct Divergence {
+    pub cycle: usize,
+    pub out_diffs: Vec<(String, bool, bool)>, // (port, gate, mc)
+    pub net_diffs: Vec<(String, bool, bool)>,
+    pub flop_diffs: Vec<(String, bool, bool)>,
+    /// per diverging output: index of the last powered cell along its
+    /// routed path ("signal stops here")
+    pub trace: Vec<String>,
+}
+
+pub struct ClockedReport {
+    pub passed: usize,
+    pub total: usize,
+    pub first_div: Option<Divergence>,
+    pub div_cycles: usize,
+    pub ticks: u64,
+    pub secs: f64,
+}
+
+/// Run .tv vectors in real time. With a `clock`, vector k is: apply
+/// inputs at `E_k - in_lead`, rise at `E_k = (k+1)*period`, fall at
+/// `E_k + high`; vector k's outputs are sampled at `E_{k+1} - in_lead`
+/// (immediately before vector k+1's inputs change). Without a clock the
+/// vector is applied at `k*period` and sampled at `(k+1)*period`.
+pub fn run_clocked_vectors(
+    eng: &mut Engine,
+    tb: &Testbench,
+    cfg: ClockCfg,
+    mut gate: Option<&mut GateRef>,
+    max_report: usize,
+    verbose: bool,
+) -> Result<ClockedReport> {
+    let clocked = tb.clock.is_some();
+    cfg.validate(clocked)?;
+    let p = cfg.period as u64;
+    let lead = if clocked { cfg.in_lead as u64 } else { 0 };
+    let n = tb.vectors.len();
+    let t0 = Instant::now();
+    let tick0 = eng.now;
+    if let Some(clk) = &tb.clock {
+        eng.set_clock(clk, cfg.period, cfg.high, eng.now + p);
+    }
+    // edge/apply time of vector k, relative to start
+    let start = eng.now;
+    let apply_t = |k: usize| -> u64 {
+        if clocked {
+            start + p * (k as u64 + 1) - lead
+        } else {
+            start + p * k as u64
+        }
+    };
+
+    let mut passed = 0usize;
+    let mut first_div: Option<Divergence> = None;
+    let mut div_cycles = 0usize;
+    // gate-level snapshot for the vector awaiting sampling
+    let mut gate_outs: HashMap<String, bool> = HashMap::new();
+    let mut gate_nets: HashMap<NetId, bool> = HashMap::new();
+
+    let mut sample = |eng: &mut Engine,
+                      k: usize,
+                      gate: &mut Option<&mut GateRef>,
+                      gate_outs: &HashMap<String, bool>,
+                      gate_nets: &HashMap<NetId, bool>|
+     -> Result<()> {
+        let tv = &tb.vectors[k];
+        let mut ok = true;
+        let mut desc = Vec::new();
+        for (name, exp) in &tv.expected {
+            let act = eng.read_output(name)?;
+            if act != *exp {
+                ok = false;
+                desc.push(format!("{}={} (expected {})", name, act as u8, *exp as u8));
+            } else {
+                desc.push(format!("{}={}", name, act as u8));
+            }
+        }
+        if ok {
+            passed += 1;
+        }
+        if verbose || (!ok && max_report > 0) {
+            let ins: Vec<String> = tv.inputs.iter().map(|(n, v)| format!("{}={}", n, *v as u8)).collect();
+            println!(
+                "  [{}] #{}: {} -> {}",
+                if ok { "PASS" } else { "FAIL" },
+                k,
+                ins.join(" "),
+                desc.join(" ")
+            );
+        }
+        if let Some(g) = gate.as_deref_mut() {
+            let mut d = Divergence {
+                cycle: k,
+                ..Default::default()
+            };
+            for (name, gv) in gate_outs {
+                let mv = eng.read_output(name)?;
+                if mv != *gv {
+                    d.out_diffs.push((name.clone(), *gv, mv));
+                    if let Some(path) = g.port_paths.get(name) {
+                        let mut lv = Vec::new();
+                        for &c in path {
+                            lv.push(eng.level_at(c));
+                        }
+                        let last_on = lv.iter().rposition(|&b| b);
+                        d.trace.push(format!(
+                            "{}: path {} cells, powered {}/{}, last powered idx {:?} (gate={}, port reads {})",
+                            name, path.len(), lv.iter().filter(|&&b| b).count(), path.len(),
+                            last_on, *gv as u8, mv as u8
+                        ));
+                    }
+                }
+            }
+            for pr in &g.probes {
+                let Some(&gv) = gate_nets.get(&pr.net) else { continue };
+                let mv = eng.level_at(pr.pos);
+                if mv != gv {
+                    d.net_diffs.push((pr.label.clone(), gv, mv));
+                    if let Some(f) = &pr.flop {
+                        d.flop_diffs.push((f.clone(), gv, mv));
+                    }
+                }
+            }
+            d.out_diffs.sort();
+            d.net_diffs.sort();
+            d.flop_diffs.sort();
+            if !d.out_diffs.is_empty() || !d.net_diffs.is_empty() {
+                div_cycles += 1;
+                if first_div.is_none() {
+                    first_div = Some(d);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for k in 0..n {
+        // sample previous vector right before this one's inputs change
+        eng.advance_to(apply_t(k))?;
+        if k > 0 {
+            sample(eng, k - 1, &mut gate, &gate_outs, &gate_nets)?;
+        }
+        let tv = &tb.vectors[k];
+        for (name, v) in &tv.inputs {
+            eng.set_input(name, *v)?;
+        }
+        if let Some(g) = gate.as_deref_mut() {
+            for (name, v) in &tv.inputs {
+                g.sim.set_input(name, *v);
+            }
+            match &tb.clock {
+                Some(c) => g.sim.step_clock(c)?,
+                None => g.sim.propagate(),
+            }
+            gate_outs.clear();
+            for (name, _) in &tv.expected {
+                gate_outs.insert(name.clone(), g.sim.read_output(name).unwrap_or(false));
+            }
+            gate_nets = g.sim.net_values().into_iter().collect();
+        }
+    }
+    if n > 0 {
+        let end = if clocked {
+            start + p * (n as u64 + 1) - lead
+        } else {
+            start + p * n as u64
+        };
+        eng.advance_to(end)?;
+        sample(eng, n - 1, &mut gate, &gate_outs, &gate_nets)?;
+    }
+
+    Ok(ClockedReport {
+        passed,
+        total: n,
+        first_div,
+        div_cycles,
+        ticks: eng.now - tick0,
+        secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+pub fn print_divergence(d: &Divergence, max: usize) {
+    println!("FIRST DIVERGENCE vs gate-level at vector/cycle #{}", d.cycle);
+    for (n, g, m) in d.out_diffs.iter().take(max) {
+        println!("  output {}: gate={} mchprs={}", n, *g as u8, *m as u8);
+    }
+    if !d.flop_diffs.is_empty() {
+        println!("  differing flops ({}):", d.flop_diffs.len());
+        for (n, g, m) in d.flop_diffs.iter().take(max) {
+            println!("    {}: gate={} mchprs={}", n, *g as u8, *m as u8);
+        }
+    }
+    for t in d.trace.iter().take(max) {
+        println!("  trace {}", t);
+    }
+    println!("  differing nets ({}):", d.net_diffs.len());
+    for (n, g, m) in d.net_diffs.iter().take(max) {
+        println!("    {}: gate={} mchprs={}", n, *g as u8, *m as u8);
+    }
+}
+
+// ------------------------------------------------------------------ STA
+
+const SETUP: i32 = 2;
+const NEG: i32 = i32::MIN / 4;
+
+#[derive(Debug, Clone, Default)]
+pub struct StaReport {
+    pub reg2reg: i32,
+    /// input-port -> flop D/E requirement, setup included (rt before edge)
+    pub in2reg: i32,
+    pub clk2out: i32,
+    pub in2out: i32,
+    pub clk_arr_min: i32,
+    pub clk_arr_max: i32,
+    pub flops: usize,
+}
+
+impl StaReport {
+    /// Input lead for the generic clocked harness (>= setup, +1 margin).
+    pub fn suggested_in_lead(&self) -> u32 {
+        (self.in2reg.max(SETUP) + 1).max(3) as u32
+    }
+    /// Raw (no margin) minimum period for `run_clocked_vectors`.
+    pub fn suggested_period(&self) -> u32 {
+        let lead = self.suggested_in_lead() as i32;
+        self.reg2reg
+            .max(self.clk2out + lead)
+            .max(self.in2out)
+            .max(6)
+            .max(lead + 1) as u32
+    }
+    /// Raw minimum period for the CPU bus model (inputs applied `delay`
+    /// rt after the previous rising edge, outputs sampled 1 rt before).
+    pub fn suggested_cpu_period(&self, apply_delay: u32) -> u32 {
+        self.reg2reg
+            .max(self.clk2out + 1)
+            .max(self.in2reg + apply_delay as i32)
+            .max(6)
+            .max(apply_delay as i32 + 1) as u32
+    }
+}
+
+/// Repeater-aware static timing: cell delays from the cell library
+/// (`delay_ticks`, DFF = clk->Q), wires 0 delay except each routed
+/// repeater adds its delay. Clock arrival at each flop is taken from the
+/// routed clock net (skew included).
+pub fn sta(
+    nl: &Netlist,
+    lib: &CellLibrary,
+    pl: &Placement,
+    rt: &RoutingResult,
+    clock: Option<&str>,
+) -> StaReport {
+    let rep: HashMap<Pos3, i32> = rt.repeaters.iter().map(|r| (r.pos, r.delay as i32)).collect();
+    // per-net: arrival-at-cell map (relative to the net's driver pin)
+    let mut by_net: HashMap<NetId, Vec<&crate::router::Wire>> = HashMap::new();
+    for w in &rt.wires {
+        by_net.entry(w.net_id).or_default().push(w);
+    }
+    let mut cell_arr: HashMap<NetId, HashMap<Pos3, i32>> = HashMap::new();
+    for (net, wires) in &by_net {
+        let mut m: HashMap<Pos3, i32> = HashMap::new();
+        for _ in 0..4 {
+            for w in wires {
+                let mut t = w.path.first().and_then(|p| m.get(p)).copied().unwrap_or(0);
+                for (i, c) in w.path.iter().enumerate() {
+                    if i > 0 {
+                        t += rep.get(c).copied().unwrap_or(0);
+                    }
+                    let e = m.entry(*c).or_insert(t);
+                    if *e < t {
+                        *e = t;
+                    }
+                }
+            }
+        }
+        cell_arr.insert(*net, m);
+    }
+    let cells: HashMap<u32, &crate::netlist::Cell> = nl.cells.iter().map(|c| (c.id, c)).collect();
+    let nets: HashMap<NetId, &crate::netlist::Net> = nl.nets.iter().map(|n| (n.id, n)).collect();
+    let pin = |cid: u32, port: &str| -> Option<Pos3> {
+        let c = cells.get(&cid)?;
+        let d = lib.get(&c.cell_type)?;
+        let p = d.ports.iter().find(|p| p.name == port)?;
+        Some(*pl.cell_positions.get(&cid)? + p.position)
+    };
+    let sink_pos = |cid: u32, port: &str| -> Option<Pos3> {
+        if cid == u32::MAX {
+            pl.port_positions.get(port).copied()
+        } else {
+            pin(cid, port)
+        }
+    };
+    let wire_delay = |net: NetId, at: Option<Pos3>| -> i32 {
+        at.and_then(|p| cell_arr.get(&net).and_then(|m| m.get(&p)).copied()).unwrap_or(0)
+    };
+    let is_dff = |c: &crate::netlist::Cell| c.cell_type.contains("DFF");
+
+    // clock arrival at each flop's C pin
+    let mut clk_arr: HashMap<u32, i32> = HashMap::new();
+    for c in &nl.cells {
+        if !is_dff(c) {
+            continue;
+        }
+        let Some(cn) = c.connections.get("C").and_then(|v| v.first()) else { continue };
+        clk_arr.insert(c.id, wire_delay(*cn, pin(c.id, "C")));
+    }
+
+    struct Ctx<'a> {
+        nl: &'a Netlist,
+        lib: &'a CellLibrary,
+        nets: &'a HashMap<NetId, &'a crate::netlist::Net>,
+        cells: &'a HashMap<u32, &'a crate::netlist::Cell>,
+        clk_arr: &'a HashMap<u32, i32>,
+        clock: Option<&'a str>,
+        memo: HashMap<NetId, (i32, i32)>,
+        visiting: HashSet<NetId>,
+    }
+    // (a_reg, a_in) arrival at a net's driver pin
+    fn drv(
+        cx: &mut Ctx,
+        net: NetId,
+        wd: &dyn Fn(NetId, Option<Pos3>) -> i32,
+        pin: &dyn Fn(u32, &str) -> Option<Pos3>,
+    ) -> (i32, i32) {
+        if let Some(v) = cx.memo.get(&net) {
+            return *v;
+        }
+        if !cx.visiting.insert(net) {
+            return (NEG, NEG); // combinational loop
+        }
+        let mut res = (NEG, NEG);
+        if let Some(n) = cx.nets.get(&net) {
+            if let Some((cid, port)) = &n.driver {
+                if *cid == u32::MAX {
+                    if cx.clock != Some(port.as_str()) {
+                        res = (NEG, 0);
+                    }
+                } else if let Some(c) = cx.cells.get(cid) {
+                    let delay = cx.lib.get(&c.cell_type).map(|d| d.delay_ticks as i32).unwrap_or(1);
+                    if c.cell_type.contains("DFF") {
+                        res = (cx.clk_arr.get(cid).copied().unwrap_or(0) + delay, NEG);
+                    } else if let Some(def) = cx.lib.get(&c.cell_type) {
+                        let mut a = (NEG, NEG);
+                        for p in def.ports.iter().filter(|p| p.direction == PortDirection::Input) {
+                            let Some(inet) = c.connections.get(&p.name).and_then(|v| v.first()) else {
+                                continue;
+                            };
+                            let d = drv(cx, *inet, wd, pin);
+                            let w = wd(*inet, pin(*cid, &p.name));
+                            a.0 = a.0.max(d.0 + w);
+                            a.1 = a.1.max(d.1 + w);
+                        }
+                        res = (a.0 + delay, a.1 + delay);
+                        if a.0 <= NEG / 2 {
+                            res.0 = NEG;
+                        }
+                        if a.1 <= NEG / 2 {
+                            res.1 = NEG;
+                        }
+                    }
+                }
+            }
+        }
+        cx.visiting.remove(&net);
+        cx.memo.insert(net, res);
+        res
+    }
+
+    let mut cx = Ctx {
+        nl,
+        lib,
+        nets: &nets,
+        cells: &cells,
+        clk_arr: &clk_arr,
+        clock,
+        memo: HashMap::new(),
+        visiting: HashSet::new(),
+    };
+    let _ = cx.nl;
+    let mut r = StaReport {
+        reg2reg: 0,
+        in2reg: 0,
+        clk2out: 0,
+        in2out: 0,
+        clk_arr_min: clk_arr.values().copied().min().unwrap_or(0),
+        clk_arr_max: clk_arr.values().copied().max().unwrap_or(0),
+        flops: clk_arr.len(),
+    };
+    let wd = &wire_delay;
+    let pn = &pin;
+    for c in &nl.cells {
+        if !is_dff(c) {
+            continue;
+        }
+        let ca = clk_arr.get(&c.id).copied().unwrap_or(0);
+        for port in ["D", "E"] {
+            let Some(inet) = c.connections.get(port).and_then(|v| v.first()) else { continue };
+            let d = drv(&mut cx, *inet, wd, pn);
+            let w = wire_delay(*inet, pin(c.id, port));
+            if d.0 > NEG / 2 {
+                r.reg2reg = r.reg2reg.max(d.0 + w + SETUP - ca);
+            }
+            if d.1 > NEG / 2 {
+                r.in2reg = r.in2reg.max(d.1 + w + SETUP - ca);
+            }
+        }
+    }
+    for n in &nl.nets {
+        for (cid, port) in &n.sinks {
+            if *cid != u32::MAX || clock == Some(port.as_str()) {
+                continue;
+            }
+            // top-level output port
+            let d = drv(&mut cx, n.id, wd, pn);
+            let w = wire_delay(n.id, sink_pos(*cid, port));
+            if d.0 > NEG / 2 {
+                r.clk2out = r.clk2out.max(d.0 + w);
+            }
+            if d.1 > NEG / 2 {
+                r.in2out = r.in2out.max(d.1 + w);
+            }
+        }
+    }
+    r
+}
+
+// ------------------------------------------------------------ CPU port
+
+/// picorv32 memory-interface backend on McSim time. Cycle k has its
+/// rising edge at `E_k = (k+1)*period`; mem_ready/mem_rdata/resetn change
+/// `apply_delay` rt after the previous edge (`k*period + apply_delay`)
+/// and the CPU outputs are sampled `sample_lead` rt before `E_k`.
+pub struct McCpuPort<'a> {
+    pub eng: &'a mut Engine,
+    pub period: u64,
+    pub apply_delay: u64,
+    pub sample_lead: u64,
+    cycle: u64,
+    resetn: bool,
+    /// constant-tied output bits (no routed net, so the port wire is not
+    /// electrically driven): read from the netlist instead of the world
+    pub const_outputs: HashMap<String, bool>,
+}
+
+impl<'a> McCpuPort<'a> {
+    pub fn new(eng: &'a mut Engine, cfg: ClockCfg, apply_delay: u32, sample_lead: u32) -> Result<Self> {
+        if apply_delay as u64 + sample_lead as u64 >= cfg.period as u64 {
+            bail!("apply-delay + sample-lead must be < period");
+        }
+        cfg.validate(true)?;
+        let start = eng.now;
+        eng.set_clock("clk", cfg.period, cfg.high, start + cfg.period as u64);
+        Ok(Self {
+            period: cfg.period as u64,
+            apply_delay: apply_delay as u64,
+            sample_lead: sample_lead as u64,
+            cycle: 0,
+            resetn: false,
+            const_outputs: HashMap::new(),
+            eng,
+        })
+    }
+    fn edge(&self, k: u64) -> u64 {
+        self.period * (k + 1)
+    }
+    fn set_bus(&mut self, name: &str, width: usize, v: u32) -> Result<()> {
+        for b in 0..width {
+            let nm = if width > 1 { format!("{}[{}]", name, b) } else { name.to_string() };
+            self.eng.set_input(&nm, (v >> b) & 1 == 1)?;
+        }
+        Ok(())
+    }
+    fn get_bus(&mut self, name: &str, width: usize) -> Result<u32> {
+        let mut v = 0;
+        for b in 0..width {
+            let nm = if width > 1 { format!("{}[{}]", name, b) } else { name.to_string() };
+            let bit = match self.const_outputs.get(&nm) {
+                Some(&c) => c,
+                None => self.eng.read_output(&nm)?,
+            };
+            if bit {
+                v |= 1 << b;
+            }
+        }
+        Ok(v)
+    }
+}
+
+impl CpuPort for McCpuPort<'_> {
+    fn set_resetn(&mut self, level: bool) -> Result<()> {
+        self.resetn = level;
+        Ok(())
+    }
+    fn drive(&mut self, ready: bool, rdata: u32) -> Result<()> {
+        let t = self.edge(self.cycle) - self.period + self.apply_delay;
+        self.eng.advance_to(t)?;
+        self.eng.set_input("resetn", self.resetn)?;
+        self.eng.set_input("mem_ready", ready)?;
+        self.set_bus("mem_rdata", 32, rdata)
+    }
+    fn sample(&mut self) -> Result<BusSample> {
+        let t = self.edge(self.cycle) - self.sample_lead;
+        self.eng.advance_to(t)?;
+        Ok(BusSample {
+            valid: self.get_bus("mem_valid", 1)? != 0,
+            addr: self.get_bus("mem_addr", 32)?,
+            wdata: self.get_bus("mem_wdata", 32)?,
+            wstrb: self.get_bus("mem_wstrb", 4)?,
+            trap: self.get_bus("trap", 1)? != 0,
+        })
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        let t = self.edge(self.cycle) + 1;
+        self.eng.advance_to(t)?;
+        self.cycle += 1;
+        Ok(())
+    }
+}
+
+/// Output-port bits tied to a constant in the netlist (never routed).
+pub fn const_output_bits(nl: &Netlist) -> HashMap<String, bool> {
+    let mut m = HashMap::new();
+    for p in &nl.ports {
+        if p.direction != crate::netlist::PortDir::Output {
+            continue;
+        }
+        let multi = p.net_ids.len() > 1;
+        for (i, &n) in p.net_ids.iter().enumerate() {
+            if n == CONST0_NET || n == CONST1_NET {
+                let name = if multi { format!("{}[{}]", p.name, i) } else { p.name.clone() };
+                m.insert(name, n == CONST1_NET);
+            }
+        }
+    }
+    m
+}
