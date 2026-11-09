@@ -879,37 +879,46 @@ impl SearchWindow {
     }
 }
 
-/// Per-cell A* scratch record (20 B). All-zero == never written.
+/// Per-cell A* scratch record (12 B). All-zero == untouched this search.
+/// Chunks are returned to a pool and zeroed at every `begin_epoch`, so any
+/// non-zero state belongs to the CURRENT search and no per-record epoch
+/// stamps are needed (the epoch args of the accessors are kept for API
+/// compatibility and checked in debug builds).
 #[derive(Clone, Copy, Default)]
 struct ACell {
     cost: u32,
-    stamp: u32,
     came_from: u32,
-    /// epoch-stamped closed set: a node is closed once popped. The
-    /// heuristic is inadmissible (weighted x1.5), so without a closed set a
-    /// node's `came_from` could be rewired AFTER it was already used as a
-    /// predecessor — desyncing the path-dependent signal-strength model
-    /// from the reconstructed path (plan_repeaters would then disagree with
-    /// the router and starve). Freezing closed nodes keeps them consistent.
-    closed: u32,
-    /// per-attempt passability memo: (epoch & 0xFFFFFF) << 8 | value, where
-    /// value 255 = blocked (None) and 0..=254 = Some(extra cost)
-    pass: u32,
+    /// bit0: cost/came_from valid; bit1: closed (popped; the heuristic is
+    /// inadmissible so closed nodes must be frozen to keep the path-dependent
+    /// signal model consistent); bit2: pass memo valid, bits 8..16: memo value
+    /// (255 = blocked/None, 0..=254 = Some(extra cost)).
+    flags: u32,
 }
+
+const F_SET: u32 = 1;
+const F_CLOSED: u32 = 2;
+const F_PASS: u32 = 4;
 
 const ACHUNK_SHIFT: usize = 6;
 const ACHUNK: usize = 1 << ACHUNK_SHIFT;
 const ACHUNK_MASK: usize = ACHUNK - 1;
+/// max chunks kept in the per-scratch pool between searches (~200 MB)
+const APOOL_CAP: usize = 262_144;
 
-/// Sparse, lazily-allocated A* scratch: the flat cell index space is cut into
-/// 64-cell chunks (runs along x) that are allocated on first WRITE. Reads of
-/// an unallocated chunk behave exactly like a never-written dense cell (all
-/// zeros; epochs start at 1). Chunks persist across searches (epoch-stamped,
-/// never cleared), so memory is bounded by the union of all search windows
-/// instead of the whole grid, and a per-thread scratch stays small.
+type AChunk = Box<[ACell; ACHUNK]>;
+
+/// Sparse A* scratch: the flat cell index space is cut into 64-cell chunks
+/// allocated on first WRITE (from a pool). Reads of an unallocated chunk behave
+/// like a zero cell. At every `begin_epoch` the chunks touched by the previous
+/// search are zeroed and returned to the pool, so memory is proportional to ONE
+/// search's footprint rather than the union of all searches.
 struct AstarScratch {
-    table: Vec<Option<Box<[ACell; ACHUNK]>>>,
+    table: Vec<Option<AChunk>>,
+    touched: Vec<u32>,
+    pool: Vec<AChunk>,
     epoch: u32,
+    hw_touched: usize,
+    hw_pool: usize,
 }
 
 impl AstarScratch {
@@ -917,14 +926,18 @@ impl AstarScratch {
         let n = (len + ACHUNK - 1) >> ACHUNK_SHIFT;
         let mut table = Vec::new();
         table.resize_with(n, || None);
-        Self { table, epoch: 0 }
+        Self { table, touched: Vec::new(), pool: Vec::new(), epoch: 0, hw_touched: 0, hw_pool: 0 }
     }
 
-    /// bytes currently held by allocated chunks + the chunk table
+    /// bytes currently held by live + pooled chunks + the chunk table
     fn bytes(&self) -> usize {
-        let n = self.table.iter().filter(|c| c.is_some()).count();
-        n * ACHUNK * std::mem::size_of::<ACell>()
-            + self.table.len() * std::mem::size_of::<Option<Box<[ACell; ACHUNK]>>>()
+        (self.touched.len() + self.pool.len()) * ACHUNK * std::mem::size_of::<ACell>()
+            + self.table.len() * std::mem::size_of::<Option<AChunk>>()
+    }
+
+    /// (high-water chunks touched by one search, high-water pool chunks)
+    fn high_water(&self) -> (usize, usize) {
+        (self.hw_touched, self.hw_pool)
     }
 
     #[inline]
@@ -937,43 +950,42 @@ impl AstarScratch {
 
     #[inline]
     fn get_mut(&mut self, idx: usize) -> &mut ACell {
-        let slot = &mut self.table[idx >> ACHUNK_SHIFT];
-        if slot.is_none() {
-            *slot = Some(Box::new([ACell::default(); ACHUNK]));
+        let ci = idx >> ACHUNK_SHIFT;
+        if self.table[ci].is_none() {
+            let ch = self
+                .pool
+                .pop()
+                .unwrap_or_else(|| Box::new([ACell::default(); ACHUNK]));
+            self.table[ci] = Some(ch);
+            self.touched.push(ci as u32);
         }
-        &mut slot.as_mut().unwrap()[idx & ACHUNK_MASK]
-    }
-
-    fn for_each_chunk(&mut self, mut f: impl FnMut(&mut ACell)) {
-        for c in self.table.iter_mut().flatten() {
-            for cell in c.iter_mut() {
-                f(cell);
-            }
-        }
+        &mut self.table[ci].as_mut().unwrap()[idx & ACHUNK_MASK]
     }
 
     fn begin_epoch(&mut self) -> u32 {
+        self.hw_touched = self.hw_touched.max(self.touched.len());
+        for ci in self.touched.drain(..) {
+            if let Some(mut ch) = self.table[ci as usize].take() {
+                if self.pool.len() < APOOL_CAP {
+                    ch.fill(ACell::default());
+                    self.pool.push(ch);
+                }
+            }
+        }
+        self.hw_pool = self.hw_pool.max(self.pool.len());
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.for_each_chunk(|c| {
-                c.stamp = 0;
-                c.closed = 0;
-            });
             self.epoch = 1;
-        }
-        if self.epoch & 0x00FF_FFFF == 0 {
-            // masked stamp 0 is reserved (== never-written); re-key the memo
-            self.for_each_chunk(|c| c.pass = 0);
-            self.epoch = self.epoch.wrapping_add(1);
         }
         self.epoch
     }
 
     #[inline]
     fn pass_get(&self, idx: usize, epoch: u32) -> Option<Option<u32>> {
-        let w = self.get(idx)?.pass;
-        if w >> 8 == epoch & 0x00FF_FFFF {
-            let v = w & 0xFF;
+        debug_assert_eq!(epoch, self.epoch);
+        let w = self.get(idx)?.flags;
+        if w & F_PASS != 0 {
+            let v = (w >> 8) & 0xFF;
             Some(if v == 255 { None } else { Some(v) })
         } else {
             None
@@ -982,6 +994,7 @@ impl AstarScratch {
 
     #[inline]
     fn pass_set(&mut self, idx: usize, epoch: u32, v: Option<u32>) {
+        debug_assert_eq!(epoch, self.epoch);
         let val = match v {
             None => 255,
             Some(x) => {
@@ -989,13 +1002,15 @@ impl AstarScratch {
                 x.min(254)
             }
         };
-        self.get_mut(idx).pass = ((epoch & 0x00FF_FFFF) << 8) | val;
+        let c = self.get_mut(idx);
+        c.flags = (c.flags & (F_SET | F_CLOSED)) | F_PASS | (val << 8);
     }
 
     #[inline]
     fn cost_at(&self, idx: usize, epoch: u32) -> u32 {
+        debug_assert_eq!(epoch, self.epoch);
         match self.get(idx) {
-            Some(c) if c.stamp == epoch => c.cost,
+            Some(c) if c.flags & F_SET != 0 => c.cost,
             _ => u32::MAX,
         }
     }
@@ -1007,20 +1022,23 @@ impl AstarScratch {
 
     #[inline]
     fn set(&mut self, idx: usize, epoch: u32, cost: u32, prev: u32) {
+        debug_assert_eq!(epoch, self.epoch);
         let c = self.get_mut(idx);
-        c.stamp = epoch;
+        c.flags |= F_SET;
         c.cost = cost;
         c.came_from = prev;
     }
 
     #[inline]
     fn is_closed(&self, idx: usize, epoch: u32) -> bool {
-        self.get(idx).is_some_and(|c| c.closed == epoch)
+        debug_assert_eq!(epoch, self.epoch);
+        self.get(idx).is_some_and(|c| c.flags & F_CLOSED != 0)
     }
 
     #[inline]
     fn close(&mut self, idx: usize, epoch: u32) {
-        self.get_mut(idx).closed = epoch;
+        debug_assert_eq!(epoch, self.epoch);
+        self.get_mut(idx).flags |= F_CLOSED;
     }
 }
 
@@ -2585,11 +2603,12 @@ fn route_with_negotiation(
         );
     }
     log::info!(
-        "AstarScratch: {:.1} MB allocated (sparse chunks of {} cells x {} B; dense equivalent {:.1} MB)",
+        "AstarScratch: {:.1} MB allocated (sparse chunks of {} cells x {} B; dense equivalent {:.1} MB); high-water {:?} (touched/pool chunks)",
         astar.bytes() as f64 / 1e6,
         ACHUNK,
         std::mem::size_of::<ACell>(),
-        (grid.len() * 20) as f64 / 1e6
+        (grid.len() * 12) as f64 / 1e6,
+        astar.high_water()
     );
     log::info!(
         "negotiation summary: {} attempts, {:.2}s/attempt, {} hard-pass fails -> {} final ({} recovered, {:.3} recovered/attempt)",
