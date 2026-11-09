@@ -1,3 +1,4 @@
+pub mod clocked;
 pub mod cpu_harness;
 pub mod mc;
 pub mod rcon;

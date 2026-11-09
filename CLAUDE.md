@@ -339,3 +339,24 @@ How to apply:
 
 Using gpt-5.5 inside workflows and subagents (the model parameter only takes Claude models, so use a wrapper):
 - Spawn a thin Claude wrapper agent with `model: 'sonnet', effort: 'low'` whose prompt instructs it to write a self-contained codex prompt, run `codex exec` via Bash, and return the result.
+
+## Clocked MCHPRS harness (sim-mc-clocked / sim-cpu-mc)
+
+`src/sim/clocked.rs` + `src/clocked_cmds.rs`. Unlike `sim-mc` (settles to quiescence after every
+event) this drives a real clock lever in redstone-tick (rt) time and samples in flight, so a period
+below the true critical path produces genuinely wrong captures.
+
+- `sim-mc-clocked -n X_synth.json -t X.tv [--anneal] (--period-rt N | --sta) [--high-rt H] [--in-lead-rt L] [--compare-gate-level] [--sweep-rt a,b,c] [--bench-secs S] [--backend redpiler|interp]`
+  Vector k: inputs change at `E_k - in_lead`, clk rises at `E_k=(k+1)*period`, falls `high` later; outputs
+  of vector k are sampled right before vector k+1's inputs change. `--sta` = repeater-aware STA of the
+  routed design (cell `delay_ticks`, +repeater delays, clock-tree skew) x `--sta-margin` (1.25).
+  `--compare-gate-level` diffs every cycle against `PostPnrSim`: first divergent cycle, differing
+  outputs / flops / nets, last-powered cell along a dead output's route.
+- `sim-cpu-mc -n X.json [--sta|--period-rt N] [--apply-delay-rt D]`: `cpu_harness::run_port` (generic
+  `CpuPort` trait; gate-level and McSim backends) drives mem_ready/mem_rdata/resetn D rt after each
+  edge and samples mem_* 1 rt before the next. Same CHECK as `sim-cpu`, plus cycle-trace compare.
+- Engine: default `redpiler` = MCHPRS `mchprs_redpiler` direct backend compiled in-process
+  (un-optimized so wires remain nodes; ports read after `flush`), ~300x the interpreted loop.
+- `examples/run_clocked_suite.sh` = validation (STA period passes, too-short fails). `examples/tinycpu.v`
+  is a picorv32-interface toy for sim-cpu / sim-cpu-mc. Known flow limits seen: `--anneal` failed to
+  route shift8e and tinycpu (1 net) - the row placer routes them.

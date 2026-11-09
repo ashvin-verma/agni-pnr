@@ -14,7 +14,7 @@ use std::path::Path;
 
 /// Where the schematic gets pasted inside the TestWorld. Leaves room in
 /// -x/-z (chunk-local) and below for support blocks.
-const PASTE_ORIGIN: (i32, i32, i32) = (8, 16, 8);
+pub(crate) const PASTE_ORIGIN: (i32, i32, i32) = (8, 16, 8);
 
 /// Parse a celllib block string like
 /// "minecraft:repeater[facing=north,delay=1]" into an MCHPRS Block.
