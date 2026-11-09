@@ -20,3 +20,9 @@ mchprs_world = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72", f
 mchprs_blocks = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72" }
 mchprs_redstone = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72" }
 mchprs_schematic = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"

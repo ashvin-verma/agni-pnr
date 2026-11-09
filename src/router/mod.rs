@@ -3319,13 +3319,13 @@ struct AstarNode {
     cost: u32,
     heuristic: u32,
     pos: Pos3,
-    signal_strength: i32,
+    signal_strength: i8,
     prev_dir: Option<u8>,
     /// vertical component of the move that reached this node (-1/0/+1).
     /// Needed to detect reversing vertical zigzags (intra-path staircase
     /// headroom conflicts) and to know whether a repeater can legally
     /// reset the signal here (only on flat straight-through cells).
-    prev_dy: i32,
+    prev_dy: i8,
     /// Some(k) once the in-flight path has placed (assumed) a repeater
     /// upstream: k = how many came-from steps back the LAST repeater cell
     /// sits (1 = parent). Post-repeater cells must never come
@@ -3788,7 +3788,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     pos: seed,
                     // true strength at this tree cell, not an assumed
                     // fresh 15 — branch points may carry far less
-                    signal_strength: s,
+                    signal_strength: s as i8,
                     prev_dir: None,
                     prev_dy: 0,
                     rep_dist: None,
@@ -4232,7 +4232,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
             // straight through only, so it fits ONLY on a flat straight cell
             // (incoming and outgoing moves collinear and horizontal).
             // `current` is such a cell for this move iff:
-            let s = current.signal_strength;
+            let s = current.signal_strength as i32;
             let at_straight_flat =
                 dy == 0 && current.prev_dy == 0 && current.prev_dir == Some(dir_id);
 
@@ -4336,9 +4336,9 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     cost: new_cost,
                     heuristic: weighted_h(&next, &sink),
                     pos: next,
-                    signal_strength: new_strength,
+                    signal_strength: new_strength as i8,
                     prev_dir: Some(dir_id),
-                    prev_dy: dy,
+                    prev_dy: dy as i8,
                     // repeater (if placed) sits at `current` = 1 step back
                     // from `next`; otherwise the previous distance grows by 1
                     rep_dist: if place_repeater {
