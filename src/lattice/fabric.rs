@@ -109,10 +109,10 @@ impl Fabric {
                 }
             }
         }
-        let mut reps: HashMap<P3, crate::celllib::Direction> = HashMap::new();
+        let mut reps: HashMap<P3, (crate::celllib::Direction, u8)> = HashMap::new();
         for t in &self.trees {
-            for &(u, v) in &t.reps {
-                reps.insert(edge_block(u, v), rep_facing(u, v));
+            for &(u, v, d) in &t.reps {
+                reps.insert(edge_block(u, v), (rep_facing(u, v), d));
             }
         }
         for i in 0..self.grid.len() {
@@ -126,7 +126,7 @@ impl Fabric {
             }
             let s = if rs.iter().any(|r| matches!(r, Req::Wire(_))) {
                 match reps.get(&p) {
-                    Some(f) => format!("minecraft:repeater[delay=1,facing={}]", dir_name(*f)),
+                    Some((f, d)) => format!("minecraft:repeater[delay={},facing={}]", d, dir_name(*f)),
                     None => WIRE.into(),
                 }
             } else if rs.contains(&Req::Stone) {

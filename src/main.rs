@@ -414,7 +414,7 @@ pub(crate) fn do_pnr(
 /// Lattice fabric PnR (`--fabric lattice`): annealer row order, lattice
 /// packing, PathFinder, repeater planning. Prints per-iteration PathFinder
 /// stats and a one-line summary.
-fn lattice_pnr(
+pub(crate) fn lattice_pnr(
     nl: &netlist::Netlist,
     celllib: &celllib::CellLibrary,
     cli: &Cli,

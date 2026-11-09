@@ -146,7 +146,7 @@ pub struct Tree {
     pub nodes: Vec<N>,
     pub claims: Vec<(P3, Req)>,
     /// flat edges (u -> v) that carry a repeater
-    pub reps: Vec<(N, N)>,
+    pub reps: Vec<(N, N, u8)>,
     pub routed: bool,
 }
 
@@ -161,7 +161,7 @@ pub struct PfConfig {
 
 impl Default for PfConfig {
     fn default() -> Self {
-        PfConfig { max_iters: 60, via_cost: 2.0, pres_fac0: 0.6, pres_mult: 1.6, hist_inc: 0.6, verbose: true }
+        PfConfig { max_iters: 100, via_cost: 2.0, pres_fac0: 0.6, pres_mult: 1.6, hist_inc: 0.6, verbose: true }
     }
 }
 
@@ -231,7 +231,7 @@ impl<'a> Router<'a> {
         Router {
             g,
             trees: vec![Tree::default(); n],
-            via_mult: vec![1.0; n],
+            via_mult: nets.iter().map(|n| if n.clock { 3.0 } else { 1.0 }).collect(),
             nets,
             cfg,
             pres_fac,
@@ -321,16 +321,33 @@ impl<'a> Router<'a> {
             let mut banned: HashSet<(N, N)> = HashSet::new();
             let mut ok = false;
             for _attempt in 0..12 {
-                let Some(path) = self.astar(ni, &in_tree, &sink_set, s, via_cost, &banned) else { break };
+                let Some(path) = self.astar(ni, &in_tree, &sink_set, s, via_cost, &banned) else {
+                    if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+                        eprintln!("DIAG2 net {} no A* path to {:?} (banned {})", id, s, banned.len());
+                    }
+                    break;
+                };
                 // commit move by move; an intra-path self-conflict bans that
                 // move and retries
                 let mut committed: Vec<(P3, Req)> = vec![];
                 let mut bad = None;
-                for &(u, v, k) in &path {
+                for (mi, &(u, v, k)) in path.iter().enumerate() {
                     tpl.clear();
                     move_tpl(u, v, k, id, &mut tpl);
                     if self.tpl_cost(id, &tpl).is_none() {
-                        bad = Some((u, v));
+                        // blame the earlier move of this path whose template
+                        // clashes (A* cannot see its own path's claims); fall
+                        // back to this move if the clash is with the tree
+                        let mut blame = (u, v);
+                        let mut t2 = vec![];
+                        for &(a, b, kk) in &path[..mi] {
+                            t2.clear();
+                            move_tpl(a, b, kk, id, &mut t2);
+                            if t2.iter().any(|&(p, r)| tpl.iter().any(|&(q, s2)| p == q && !pair_ok(r, s2))) {
+                                blame = (a, b);
+                            }
+                        }
+                        bad = Some(blame);
                         break;
                     }
                     self.commit(ni, &tpl);
@@ -345,6 +362,9 @@ impl<'a> Router<'a> {
                     }
                     let n = self.trees[ni].claims.len() - committed.len();
                     self.trees[ni].claims.truncate(n);
+                    if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+                        eprintln!("DIAG2 net {} self-conflict on move {:?} (path len {})", id, b, path.len());
+                    }
                     banned.insert(b);
                     continue;
                 }
@@ -357,6 +377,23 @@ impl<'a> Router<'a> {
                 break;
             }
             if !ok {
+                if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+                    let mut esc = vec![];
+                    for (di, dj) in DIRS {
+                        for (dk, k) in [(0, Mv::Flat), (1, Mv::Up)] {
+                            let v = (s.0 + di, s.1 + dj, s.2 + dk);
+                            let mut t = vec![];
+                            move_tpl(v, s, if k == Mv::Up { Mv::Down } else { Mv::Flat }, id, &mut t);
+                            let bad: Vec<String> = t
+                                .iter()
+                                .filter(|(p, r)| self.g.idx(*p).map_or(true, |i| !compatible(&self.g.stat[i], *r)))
+                                .map(|(p, r)| format!("{:?}{:?}vs{:?}", p, r, self.g.idx(*p).map(|i| self.g.stat[i].clone())))
+                                .collect();
+                            esc.push(format!("from{:?}:{}", v, if bad.is_empty() { "ok".into() } else { bad.join(",") }));
+                        }
+                    }
+                    eprintln!("DIAG net {} ({}) src {:?} cannot reach sink {:?}: {}", id, net.name, net.src, s, esc.join(" | "));
+                }
                 self.rip(ni);
                 return false;
             }
@@ -381,7 +418,9 @@ impl<'a> Router<'a> {
         let ep = self.epoch;
         let h = |n: N| ((n.0 - target.0).abs() + (n.1 - target.1).abs()) as f32 + (n.2 - target.2).abs() as f32;
         let mut heap = BinaryHeap::new();
-        for &t in in_tree {
+        let seeds: Vec<N> = self.trees[ni].nodes.clone(); // deterministic order
+        debug_assert_eq!(seeds.len(), in_tree.len());
+        for &t in &seeds {
             // clock trees branch only off non-sink nodes (sinks stay leaves,
             // so every sink's repeater count can be padded independently)
             if clock && sinks.contains(&t) {
@@ -418,6 +457,11 @@ impl<'a> Router<'a> {
             for (di, dj) in DIRS {
                 for (dk, k) in [(0, Mv::Flat), (1, Mv::Up), (-1, Mv::Down)] {
                     if k != Mv::Flat && lever && u == src {
+                        continue;
+                    }
+                    // clock sinks are entered flat, so every leaf chain has a
+                    // flat edge where equal-count padding can go
+                    if k != Mv::Flat && clock && (u.0 + di, u.1 + dj, u.2 + dk) == target {
                         continue;
                     }
                     let v = (u.0 + di, u.1 + dj, u.2 + dk);
@@ -547,7 +591,9 @@ impl<'a> Router<'a> {
                 stuck = 0;
             }
             for &i in &sfail {
-                self.via_mult[i] *= 2.0;
+                // clock trees fail when a branch has too few flat edges to
+                // pad; push them hard toward flat routing
+                self.via_mult[i] *= if self.nets[i].clock { 4.0 } else { 2.0 };
                 // make the net's current nodes slightly expensive so it moves
                 for &(p, r) in &self.trees[i].claims {
                     if matches!(r, Req::Wire(_)) {
@@ -561,7 +607,7 @@ impl<'a> Router<'a> {
             let mut next: Vec<usize> = cnets.iter().filter_map(|id| id2idx.get(id).copied()).collect();
             next.extend(sfail);
             next.extend(unrouted);
-            next.sort_by_key(|&i| std::cmp::Reverse(self.nets[i].sinks.len()));
+            next.sort_by_key(|&i| (std::cmp::Reverse(self.nets[i].sinks.len()), i));
             next.dedup();
             todo = next;
         }

@@ -38,6 +38,8 @@ pub struct PinNode {
     /// output: strength at the pin node when the cell drives high
     pub drive_strength: i32,
     pub stub_len: i32,
+    /// original cell pin block, then the stub blocks, ending at `at`
+    pub chain: Vec<P3>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +54,8 @@ pub struct Wrapped {
     pub min: (i32, i32),
     pub max: (i32, i32),
     pub delay_ticks: u32,
+    /// where the original cell's origin sits in wrapper coordinates
+    pub shift: (i32, i32),
 }
 
 fn is_dust(s: &str) -> bool {
@@ -155,6 +159,7 @@ fn try_wrap(def: &CellDef, sx: i32, sz: i32) -> Option<Wrapped> {
             min_strength: port.min_strength + n,
             drive_strength: port.drive_strength - n,
             stub_len: n,
+            chain: std::iter::once(p0).chain(stub.iter().copied()).collect(),
         });
     }
     // A pin node must not be cardinal-adjacent to a foreign cell block other
@@ -227,6 +232,7 @@ fn try_wrap(def: &CellDef, sx: i32, sz: i32) -> Option<Wrapped> {
         min,
         max,
         delay_ticks: def.delay_ticks,
+        shift: (sx, sz),
     })
 }
 
