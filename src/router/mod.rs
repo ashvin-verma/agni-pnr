@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 mod par;
+mod spine;
 
 const MAX_SIGNAL_STRENGTH: i32 = 15;
 /// Strength modeled at a top-level input port (a lever drives the wire
@@ -1471,12 +1472,37 @@ pub fn route(
         }
     }
 
+    // Structured spine pre-routing candidates (AGNI_CLOCK_SPINE=1): clock
+    // nets (sink on a DFF "C" port) with >= AGNI_SPINE_MIN_SINKS sinks, and
+    // any net with more than 200 sinks.
+    let mut spine_nets: HashSet<NetId> = HashSet::new();
+    if spine::enabled() {
+        let ctype: HashMap<u32, &str> = netlist
+            .cells
+            .iter()
+            .map(|c| (c.id, c.cell_type.as_str()))
+            .collect();
+        let min = spine::min_sinks();
+        for net in &netlist.nets {
+            let n = net.sinks.len();
+            if n < min {
+                continue;
+            }
+            let is_clock = net.sinks.iter().any(|(cid, port)| {
+                port == "C" && ctype.get(cid).map(|t| t.contains("DFF")).unwrap_or(false)
+            });
+            if is_clock || n > 200 {
+                spine_nets.insert(net.id);
+            }
+        }
+    }
     let mut astar = AstarScratch::new(grid.len());
     let (wires, repeaters, stats, violations) = route_with_negotiation(
         &mut grid,
         &mut astar,
         &net_endpoints,
         &top_level_ports,
+        &spine_nets,
         config,
     );
 
@@ -1750,59 +1776,15 @@ fn route_net<G: GridView>(
             bounded_fallback,
         ) {
             Some((mut routed, path_victims)) => {
-                routed.start_strength = strength_at
-                    .get(&routed.cells[0])
-                    .copied()
-                    .unwrap_or(ne.source_strength);
-                routed.sink_min = sink_min;
-                // plan this branch's repeaters with tree context: cells the
-                // net already uses (shared with earlier branches) never get
-                // one, or the diode would cut the earlier branch. The plan
-                // is stored on the path; finalize/validate reuse it.
-                let tree_cells: HashSet<Pos3> = strength_at.keys().copied().collect();
-                let reps = plan_repeaters_with_start(
-                    &routed.cells,
-                    routed.start_strength,
+                commit_branch(
+                    grid,
+                    &mut routed,
                     sink_min,
-                    &tree_cells,
+                    ne.source_strength,
+                    &mut strength_at,
+                    &mut net_cells,
+                    &mut tree_rep_dirs,
                 );
-                for r in &reps {
-                    // facing = input side, so conduction is the opposite way
-                    let cd = match r.facing {
-                        crate::celllib::Direction::West => (1, 0),
-                        crate::celllib::Direction::East => (-1, 0),
-                        crate::celllib::Direction::North => (0, 1),
-                        crate::celllib::Direction::South => (0, -1),
-                        _ => (0, 1),
-                    };
-                    tree_rep_dirs.insert(r.pos, cd);
-                }
-                routed.repeaters = reps;
-                let mut s = routed.start_strength;
-                for (i, c) in routed.cells.iter().enumerate() {
-                    if i > 0 {
-                        s -= 1;
-                    }
-                    if tree_rep_dirs.contains_key(c) {
-                        // repeater output is full strength — own plan or a
-                        // pass-through of an earlier branch's repeater
-                        s = MAX_SIGNAL_STRENGTH;
-                    }
-                    strength_at.entry(*c).or_insert(s.max(0));
-                }
-                // Seeds for later branches exclude:
-                //  - input pins (leaves — a branch off one bends its N-S shape
-                //    and unpowers the gate solid); and
-                //  - repeater cells (a diode conducts one way only, so a branch
-                //    that seeds there and exits in any other direction is dead
-                //    from the first hop — the classic tree/repeater short).
-                net_cells.extend(routed.cells.iter().copied().filter(|c| {
-                    let not_pin = grid
-                        .index(*c)
-                        .map(|i| !grid.cell_input_pin(i))
-                        .unwrap_or(true);
-                    not_pin && !tree_rep_dirs.contains_key(c)
-                }));
                 victims.extend(path_victims);
                 routes.entry(ne.net_id).or_default().push(routed);
             }
@@ -1820,6 +1802,81 @@ fn route_net<G: GridView>(
         }
     }
     (all_ok, victims)
+}
+
+/// Post-process one freshly found branch path against the net's tree state:
+/// start strength, repeater plan (with tree context), per-cell strengths and
+/// the seed list for later branches. Shared by `route_net` and the spine
+/// pre-router so both commit branches identically.
+fn commit_branch<G: GridView>(
+    grid: &G,
+    routed: &mut RoutedPath,
+    sink_min: i32,
+    source_strength: i32,
+    strength_at: &mut HashMap<Pos3, i32>,
+    net_cells: &mut Vec<Pos3>,
+    tree_rep_dirs: &mut HashMap<Pos3, (i32, i32)>,
+) {
+    routed.start_strength = strength_at
+        .get(&routed.cells[0])
+        .copied()
+        .unwrap_or(source_strength);
+    routed.sink_min = sink_min;
+    // plan this branch's repeaters with tree context: cells the
+    // net already uses (shared with earlier branches) never get
+    // one, or the diode would cut the earlier branch. The plan
+    // is stored on the path; finalize/validate reuse it.
+    // (only the path's own cells can ever be forbidden, so restrict the set
+    // to those — identical result, O(path) instead of O(tree) per branch)
+    let tree_cells: HashSet<Pos3> = routed
+        .cells
+        .iter()
+        .copied()
+        .filter(|c| strength_at.contains_key(c))
+        .collect();
+    let reps = plan_repeaters_with_start(
+        &routed.cells,
+        routed.start_strength,
+        sink_min,
+        &tree_cells,
+    );
+    for r in &reps {
+        // facing = input side, so conduction is the opposite way
+        let cd = match r.facing {
+            crate::celllib::Direction::West => (1, 0),
+            crate::celllib::Direction::East => (-1, 0),
+            crate::celllib::Direction::North => (0, 1),
+            crate::celllib::Direction::South => (0, -1),
+            _ => (0, 1),
+        };
+        tree_rep_dirs.insert(r.pos, cd);
+    }
+    routed.repeaters = reps;
+    let mut s = routed.start_strength;
+    for (i, c) in routed.cells.iter().enumerate() {
+        if i > 0 {
+            s -= 1;
+        }
+        if tree_rep_dirs.contains_key(c) {
+            // repeater output is full strength — own plan or a
+            // pass-through of an earlier branch's repeater
+            s = MAX_SIGNAL_STRENGTH;
+        }
+        strength_at.entry(*c).or_insert(s.max(0));
+    }
+    // Seeds for later branches exclude:
+    //  - input pins (leaves — a branch off one bends its N-S shape
+    //    and unpowers the gate solid); and
+    //  - repeater cells (a diode conducts one way only, so a branch
+    //    that seeds there and exits in any other direction is dead
+    //    from the first hop — the classic tree/repeater short).
+    net_cells.extend(routed.cells.iter().copied().filter(|c| {
+        let not_pin = grid
+            .index(*c)
+            .map(|i| !grid.cell_input_pin(i))
+            .unwrap_or(true);
+        not_pin && !tree_rep_dirs.contains_key(c)
+    }));
 }
 
 /// Push a SinkFail into the fast-loop failure buffer if capture is enabled
@@ -1977,6 +2034,7 @@ fn route_with_negotiation(
     astar: &mut AstarScratch,
     net_endpoints: &[NetEndpoints],
     top_level_ports: &HashSet<Pos3>,
+    spine_nets: &HashSet<NetId>,
     config: &RouterConfig,
 ) -> (Vec<Wire>, Vec<RepeaterPlacement>, RoutingStats, Vec<String>) {
     use std::collections::VecDeque;
@@ -2039,8 +2097,21 @@ fn route_with_negotiation(
     let bounded_fallback = net_endpoints.len() > 2000;
     let mut done = 0usize;
     let mut next_mark = 500usize;
+    // Spine pre-routing: clock-like mega-nets are wired FIRST on a dedicated
+    // plane (see spine.rs), frozen, and removed from the hard pass.
+    let mut spine_done: HashSet<usize> = HashSet::new();
+    let mut spine_violations: Vec<String> = Vec::new();
+    for (i, ne) in net_endpoints.iter().enumerate() {
+        if spine_nets.contains(&ne.net_id) {
+            if let Some(rep) = spine::prewire(grid, astar, ne, config, &mut routes, bounded_fallback) {
+                spine_violations.extend(rep.violations);
+                fully_routed[i] = true;
+                spine_done.insert(i);
+            }
+        }
+    }
     let hard_order: Vec<usize> = (0..net_endpoints.len().min(route_first_n))
-        .filter(|&i| attempt[i])
+        .filter(|&i| attempt[i] && !spine_done.contains(&i))
         .collect();
     let par_threads = par::par_threads();
     let par_min_nets = env_usize("AGNI_PAR_MIN_NETS").unwrap_or(500);
