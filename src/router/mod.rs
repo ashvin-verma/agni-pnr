@@ -1252,7 +1252,7 @@ fn band_enabled() -> bool {
 
 fn hard_band_forced() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_HARD_BAND").map(|v| v != "0").unwrap_or(false))
+    *E.get_or_init(|| std::env::var("AGNI_HARD_BAND").map(|v| v != "0").unwrap_or(true))
 }
 
 fn include_grid_pos(
@@ -4005,7 +4005,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
     // a failed net on a >2000-cell design) and AGNI_BAND != 0. The corridor
     // landing (z-2, the northernmost reserved-clear approach cell) anchors the
     // Chebyshev r<=2 banding ball.
-    // AGNI_HARD_BAND=1 also bands every hard-pass sink: forensics showed 98.6%
+    // Every hard-pass sink is banded (default; AGNI_HARD_BAND=0 disables): forensics showed 98.6%
     // of hard-pass failures have a legal, strength-feasible path that the
     // one-state-per-cell search prunes in the pin funnel (replica: 889 -> 48).
     let mut band = BandCtx::new(
