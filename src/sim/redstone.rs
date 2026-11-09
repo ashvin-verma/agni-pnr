@@ -29,7 +29,7 @@ pub struct PostPnrSim {
 
 struct CombCell {
     op: GateOp,
-    inputs: [usize; 3],
+    inputs: [usize; 4],
     n_inputs: usize,
     output: usize,
 }
@@ -43,6 +43,16 @@ enum GateOp {
     Nor,
     Xor,
     Mux,
+    Xnor,
+    AndNot,
+    OrNot,
+    Aoi3,
+    Oai3,
+    Aoi4,
+    Oai4,
+    /// wide AND/OR over `n_inputs`, optionally inverted
+    AndN { inv: bool },
+    OrN { inv: bool },
 }
 
 struct Dff {
@@ -148,6 +158,17 @@ impl PostPnrSim {
                 "$_NOR_" => Some(GateOp::Nor),
                 "$_XOR_" => Some(GateOp::Xor),
                 "$_MUX_" => Some(GateOp::Mux),
+                "$_XNOR_" => Some(GateOp::Xnor),
+                "$_ANDNOT_" => Some(GateOp::AndNot),
+                "$_ORNOT_" => Some(GateOp::OrNot),
+                "$_AOI3_" => Some(GateOp::Aoi3),
+                "$_OAI3_" => Some(GateOp::Oai3),
+                "$_AOI4_" => Some(GateOp::Aoi4),
+                "$_OAI4_" => Some(GateOp::Oai4),
+                "$_AND3_" | "$_AND4_" => Some(GateOp::AndN { inv: false }),
+                "$_NAND3_" | "$_NAND4_" => Some(GateOp::AndN { inv: true }),
+                "$_OR3_" | "$_OR4_" => Some(GateOp::OrN { inv: false }),
+                "$_NOR3_" | "$_NOR4_" => Some(GateOp::OrN { inv: true }),
                 "$_DFF_P_" | "$_DFFE_PP_" => None,
                 other => bail!("simulator: unknown cell type '{}' ({})", other, cell.name),
             };
@@ -180,7 +201,15 @@ impl PostPnrSim {
                 Some(op) => {
                     let expected = match op {
                         GateOp::Not => 1,
-                        GateOp::Mux => 3,
+                        GateOp::Mux | GateOp::Aoi3 | GateOp::Oai3 => 3,
+                        GateOp::Aoi4 | GateOp::Oai4 => 4,
+                        GateOp::AndN { .. } | GateOp::OrN { .. } => {
+                            if cell.cell_type.ends_with("4_") {
+                                4
+                            } else {
+                                3
+                            }
+                        }
                         _ => 2,
                     };
                     if inputs.len() != expected {
@@ -192,7 +221,7 @@ impl PostPnrSim {
                             expected
                         );
                     }
-                    let mut arr = [0usize; 3];
+                    let mut arr = [0usize; 4];
                     arr[..inputs.len()].copy_from_slice(&inputs);
                     comb_unordered.push(CombCell {
                         op,
@@ -292,28 +321,34 @@ impl PostPnrSim {
 
     fn eval_comb(&mut self) {
         for cell in &self.comb {
-            let a = self.values[cell.inputs[0]] && self.delivered_ok[cell.inputs[0]];
+            let rd = |i: usize| self.values[cell.inputs[i]] && self.delivered_ok[cell.inputs[i]];
+            let a = rd(0);
             let v = match cell.op {
                 GateOp::Not => !a,
-                _ => {
-                    let b = self.values[cell.inputs[1]] && self.delivered_ok[cell.inputs[1]];
-                    match cell.op {
-                        GateOp::And => a && b,
-                        GateOp::Nand => !(a && b),
-                        GateOp::Or => a || b,
-                        GateOp::Nor => !(a || b),
-                        GateOp::Xor => a ^ b,
-                        GateOp::Mux => {
-                            let s =
-                                self.values[cell.inputs[2]] && self.delivered_ok[cell.inputs[2]];
-                            if s {
-                                b
-                            } else {
-                                a
-                            }
-                        }
-                        GateOp::Not => unreachable!(),
+                GateOp::And => a && rd(1),
+                GateOp::Nand => !(a && rd(1)),
+                GateOp::Or => a || rd(1),
+                GateOp::Nor => !(a || rd(1)),
+                GateOp::Xor => a ^ rd(1),
+                GateOp::Xnor => !(a ^ rd(1)),
+                GateOp::AndNot => a && !rd(1),
+                GateOp::OrNot => a || !rd(1),
+                GateOp::Mux => {
+                    if rd(2) {
+                        rd(1)
+                    } else {
+                        a
                     }
+                }
+                GateOp::Aoi3 => !((a && rd(1)) || rd(2)),
+                GateOp::Oai3 => !((a || rd(1)) && rd(2)),
+                GateOp::Aoi4 => !((a && rd(1)) || (rd(2) && rd(3))),
+                GateOp::Oai4 => !((a || rd(1)) && (rd(2) || rd(3))),
+                GateOp::AndN { inv } => {
+                    (0..cell.n_inputs).all(|i| rd(i)) ^ inv
+                }
+                GateOp::OrN { inv } => {
+                    (0..cell.n_inputs).any(|i| rd(i)) ^ inv
                 }
             };
             self.values[cell.output] = v;

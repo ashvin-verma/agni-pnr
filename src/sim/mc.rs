@@ -674,6 +674,80 @@ mod tests {
         );
     }
 
+    /// Exhaustive truth table of a complex cell from a boolean function of
+    /// the input vector (bit i = input i, names A,B,C,D).
+    fn assert_complex(cell: &str, n: usize, f: impl Fn(&[bool]) -> bool) {
+        let names = ["A", "B", "C", "D"];
+        let table: Vec<(u8, bool)> = (0..(1u8 << n))
+            .map(|m| {
+                let v: Vec<bool> = (0..n).map(|i| m & (1 << i) != 0).collect();
+                (m, f(&v))
+            })
+            .collect();
+        assert_gate_truth(cell, &names[..n], "Y", &table);
+    }
+
+    #[test]
+    fn gate_nand3() {
+        assert_complex("$_NAND3_", 3, |v| !(v[0] && v[1] && v[2]));
+    }
+    #[test]
+    fn gate_nand4() {
+        assert_complex("$_NAND4_", 4, |v| !(v[0] && v[1] && v[2] && v[3]));
+    }
+    #[test]
+    fn gate_and3() {
+        assert_complex("$_AND3_", 3, |v| v[0] && v[1] && v[2]);
+    }
+    #[test]
+    fn gate_and4() {
+        assert_complex("$_AND4_", 4, |v| v[0] && v[1] && v[2] && v[3]);
+    }
+    #[test]
+    fn gate_or3() {
+        assert_complex("$_OR3_", 3, |v| v[0] || v[1] || v[2]);
+    }
+    #[test]
+    fn gate_or4() {
+        assert_complex("$_OR4_", 4, |v| v[0] || v[1] || v[2] || v[3]);
+    }
+    #[test]
+    fn gate_nor3() {
+        assert_complex("$_NOR3_", 3, |v| !(v[0] || v[1] || v[2]));
+    }
+    #[test]
+    fn gate_nor4() {
+        assert_complex("$_NOR4_", 4, |v| !(v[0] || v[1] || v[2] || v[3]));
+    }
+    #[test]
+    fn gate_andnot() {
+        assert_complex("$_ANDNOT_", 2, |v| v[0] && !v[1]);
+    }
+    #[test]
+    fn gate_ornot() {
+        assert_complex("$_ORNOT_", 2, |v| v[0] || !v[1]);
+    }
+    #[test]
+    fn gate_aoi3() {
+        assert_complex("$_AOI3_", 3, |v| !((v[0] && v[1]) || v[2]));
+    }
+    #[test]
+    fn gate_oai3() {
+        assert_complex("$_OAI3_", 3, |v| !((v[0] || v[1]) && v[2]));
+    }
+    #[test]
+    fn gate_aoi4() {
+        assert_complex("$_AOI4_", 4, |v| !((v[0] && v[1]) || (v[2] && v[3])));
+    }
+    #[test]
+    fn gate_oai4() {
+        assert_complex("$_OAI4_", 4, |v| !((v[0] || v[1]) && (v[2] || v[3])));
+    }
+    #[test]
+    fn gate_xnor() {
+        assert_complex("$_XNOR_", 2, |v| v[0] == v[1]);
+    }
+
     fn wire_cross() -> Block {
         Block::RedstoneWire(RedstoneWire {
             north: mchprs_blocks::blocks::RedstoneWireSide::Side,
@@ -1340,4 +1414,8 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
     println!("diff done");
 }
 
+}
+#[cfg(test)]
+mod cmp_tests {
+    include!("mc_cmp_tests.rs");
 }
