@@ -1,0 +1,13 @@
+# Best variant (8906 cells vs 11366 baseline): abc -g with the complex gate set.
+# Usage: yosys -s synth_complex_g.ys   (run from examples/picorv32/)
+
+read_verilog ../../third_party/picorv32/picorv32.v
+synth -top picorv32 -run begin:fine
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX,XNOR,ANDNOT,ORNOT,AOI3,OAI3,AOI4,OAI4
+opt_clean
+stat
+write_json picorv32_synth_all.json

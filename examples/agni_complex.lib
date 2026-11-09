@@ -1,0 +1,235 @@
+library(agni_cells) {
+  delay_model : table_lookup;
+  lu_table_template(scalar) { variable_1 : input_net_transition; index_1("0.1"); }
+  time_unit : "1ns";
+  capacitive_load_unit(1,pf);
+  voltage_unit : "1V";
+  current_unit : "1mA";
+  pulling_resistance_unit : "1kohm";
+  leakage_power_unit : "1nW";
+  default_cell_leakage_power : 0;
+  cell(AGNI_NOT) { area : 1804;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!A";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_BUF) { area : 8100;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "A";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_NAND) { area : 1892;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!(A&B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_OR) { area : 1892;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A|B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_AND) { area : 2021;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A&B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_NOR) { area : 2021;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!(A|B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_XOR) { area : 2726;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A^B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_MUX) { area : 2646;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(S) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "((A&!S)|(B&S))";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "S"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_XNOR) { area : 2585;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!(A^B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_ANDNOT) { area : 2064;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A&!B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_ORNOT) { area : 1935;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A|!B)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_AOI3) { area : 2300;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!((A&B)|C)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_OAI3) { area : 2205;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!((A|B)&C)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_AOI4) { area : 2350;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(D) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!((A&B)|(C&D))";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "D"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_OAI4) { area : 2303;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(D) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!((A|B)&(C|D))";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "D"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_NAND3) { area : 2025;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!(A&B&C)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_NAND4) { area : 2115;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(D) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!(A&B&C&D)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "D"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_AND3) { area : 2160;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A&B&C)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_AND4) { area : 2256;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(D) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A&B&C&D)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "D"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_OR3) { area : 2025;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A|B|C)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_OR4) { area : 2115;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(D) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "(A|B|C|D)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "D"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_NOR3) { area : 2160;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!(A|B|C)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_NOR4) { area : 2256;
+    pin(A) { direction : input; capacitance : 1; }
+    pin(B) { direction : input; capacitance : 1; }
+    pin(C) { direction : input; capacitance : 1; }
+    pin(D) { direction : input; capacitance : 1; }
+    pin(Y) { direction : output; function : "!(A|B|C|D)";
+      timing() { related_pin : "A"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "B"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "C"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+      timing() { related_pin : "D"; cell_rise(scalar) { values("1.0"); } cell_fall(scalar) { values("1.0"); } rise_transition(scalar) { values("0.1"); } fall_transition(scalar) { values("0.1"); } }
+    }
+  }
+  cell(AGNI_DFF) { area : 2162;
+    ff(IQ,IQN) { clocked_on : "C"; next_state : "D"; }
+    pin(C) { direction : input; clock : true; capacitance : 1; }
+    pin(D) { direction : input; capacitance : 1; }
+    pin(Q) { direction : output; function : "IQ"; }
+  }
+}
