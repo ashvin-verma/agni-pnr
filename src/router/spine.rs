@@ -33,6 +33,11 @@ pub(super) fn min_sinks() -> usize {
         .unwrap_or(200)
 }
 
+/// AGNI_SPINE_COUNT_ONLY=1: balance with repeater COUNT (all delay-1) instead of delay settings.
+pub(super) fn count_only() -> bool {
+    std::env::var("AGNI_SPINE_COUNT_ONLY").map(|v| v == "1").unwrap_or(false)
+}
+
 pub(super) fn balance_on() -> bool {
     std::env::var("AGNI_SPINE_BALANCE").map(|v| v == "1").unwrap_or(false)
 }
@@ -197,7 +202,7 @@ pub(super) fn prewire(
                 }
             }
             let cap = env_i32("AGNI_SPINE_STUB_MAX", 16);
-            m = (((sk as i32 + 3) + 2) / 3 + 1).min(cap);
+            m = if count_only() { (sk as i32 + 2).min(cap) } else { (((sk as i32 + 3) + 2) / 3 + 1).min(cap) };
             log::info!("spine: net {} balance: tap spread {} ticks -> stub length {}", ne.net_id, sk, m);
         }
     }
@@ -273,7 +278,7 @@ fn prewire_inner(
         (src.z + 1 + ys).min(b.max_z() - 1)
     };
     // keep the feeder row clear of every branch row (>= 4 cells apart)
-    if clusters.iter().any(|c| (c.0 - z_f).abs() < 4) {
+    if clusters.iter().any(|c| z_f >= c.0 - 4 && z_f <= c.0 + stub_m + 5) {
         let zmin_b = clusters.iter().map(|c| c.0).min().unwrap();
         let zmax_b = clusters.iter().map(|c| c.0).max().unwrap();
         z_f = if from_port { zmin_b - 4 } else { zmax_b + 4 };
@@ -427,24 +432,41 @@ fn prewire_inner(
     }
     let mut stub_end: HashMap<Pos3, Pos3> = HashMap::new();
     if stub_m > 0 {
-        let nofrc: HashSet<Pos3> = HashSet::new();
+        // tap latencies of the finished skeleton (used by count-only mode)
+        let tap_lat: HashMap<Pos3, u32> = if count_only() {
+            let taps: HashSet<Pos3> = ne
+                .sinks
+                .iter()
+                .map(|(p, _)| Pos3::new(p.x, ys, clusters[z_cluster[&p.z]].0.max(b.z0 + 1)))
+                .collect();
+            tap_latencies(&routes[&net], src, &taps)
+        } else {
+            HashMap::new()
+        };
+        let tmax = tap_lat.values().copied().max().unwrap_or(0);
         for (p, _) in &ne.sinks {
             let zb = clusters[z_cluster[&p.z]].0.max(b.z0 + 1);
             let tap = Pos3::new(p.x, ys, zb);
             let e = Pos3::new(p.x, ys, zb + stub_m + 1);
             let l = line(tap, e);
-            let mut frc: HashSet<Pos3> = l[1..l.len() - 1].iter().copied().collect();
-            frc.extend(nofrc.iter().copied());
             let st = match t.strength_at.get(&tap) {
                 Some(v) => *v,
                 None => return fail(grid, routes, "tap not on branch"),
             };
-            if !commit_line(grid, net, l, st, &HashSet::new(), &frc, 12, &mut t, routes) {
+            let (frc, spc): (HashSet<Pos3>, i32) = if count_only() {
+                // k repeaters (delay 1 each) at the END of the stub, plain wire before
+                let k = (1 + tmax.saturating_sub(tap_lat.get(&tap).copied().unwrap_or(tmax))) as usize;
+                let k = k.min(stub_m as usize);
+                let interior = &l[1..l.len() - 1];
+                (interior[interior.len() - k..].iter().copied().collect(), 14)
+            } else {
+                (l[1..l.len() - 1].iter().copied().collect(), 12)
+            };
+            if !commit_line(grid, net, l, st, &HashSet::new(), &frc, spc, &mut t, routes) {
                 return fail(grid, routes, "stub");
             }
             stub_end.insert(*p, e);
         }
-        t.seeds.retain(|c| !(stub_end.values().any(|e| e == c)) || true);
     }
 
     // ---- drops ----
@@ -732,7 +754,7 @@ fn balance(
             let m = sub[c];
             if m != u32::MAX {
                 let eff = m.saturating_sub(cp);
-                let pd = if std::env::var("AGNI_SPINE_NOPAD").is_ok() { 0 } else { eff.min(3) };
+                let pd = if std::env::var("AGNI_SPINE_NOPAD").is_ok() || count_only() { 0 } else { eff.min(3) };
                 if pd > 0 {
                     pad.insert(*c, pd);
                     cc += pd;
@@ -753,4 +775,24 @@ fn balance(
     }
     let (mn1, mx1) = minmax(&lat_of(&delay));
     (mn0, mx0, mn1, mx1)
+}
+
+/// Latency (in repeater delays) at the requested cells of the current tree.
+fn tap_latencies(paths: &[RoutedPath], src: Pos3, taps: &HashSet<Pos3>) -> HashMap<Pos3, u32> {
+    let mut lat: HashMap<Pos3, u32> = HashMap::new();
+    lat.insert(src, 0);
+    let rep: HashMap<Pos3, u32> = paths
+        .iter()
+        .flat_map(|p| p.repeaters.iter().map(|r| (r.pos, r.delay as u32)))
+        .collect();
+    for p in paths {
+        for w in p.cells.windows(2) {
+            if !lat.contains_key(&w[1]) {
+                let l = lat[&w[0]] + rep.get(&w[1]).copied().unwrap_or(0);
+                lat.insert(w[1], l);
+            }
+        }
+    }
+    lat.retain(|c, _| taps.contains(c));
+    lat
 }

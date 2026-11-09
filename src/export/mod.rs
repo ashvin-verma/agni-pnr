@@ -14,6 +14,9 @@ use crate::router::RoutingResult;
 pub struct PortsSidecar {
     pub inputs: HashMap<String, [i32; 3]>,
     pub outputs: HashMap<String, [i32; 3]>,
+    /// schem-relative positions of every DFF `C` pin (clock-pulse probing)
+    #[serde(default)]
+    pub clock_pins: Vec<[i32; 3]>,
 }
 
 /// Emit `<schem>.ports.json` mapping every port-bit endpoint name to its
@@ -23,12 +26,24 @@ fn write_ports_sidecar(
     schem_path: &std::path::Path,
     netlist: &Netlist,
     placement: &Placement,
+    celllib: &CellLibrary,
     min: Pos3,
 ) -> Result<()> {
     let mut sidecar = PortsSidecar {
         inputs: HashMap::new(),
         outputs: HashMap::new(),
+        clock_pins: Vec::new(),
     };
+    for cell in &netlist.cells {
+        if let (Some(cp), Some(def)) = (placement.cell_positions.get(&cell.id), celllib.get(&cell.cell_type)) {
+            if cell.cell_type.contains("DFF") {
+                for port in def.ports.iter().filter(|p| p.name == "C") {
+                    let q = *cp + port.position;
+                    sidecar.clock_pins.push([q.x - min.x, q.y - min.y, q.z - min.z]);
+                }
+            }
+        }
+    }
 
     for port in &netlist.ports {
         let multi_bit = port.net_ids.len() > 1;
@@ -170,7 +185,7 @@ pub fn export_schem(
 
     // Ports sidecar: schem-relative coordinates of every port bit, so the
     // MCHPRS harness can find pins without knowing our world offsets.
-    write_ports_sidecar(path, netlist, placement, Pos3::new(min_x, min_y, min_z))?;
+    write_ports_sidecar(path, netlist, placement, celllib, Pos3::new(min_x, min_y, min_z))?;
 
     let width = (max_x - min_x + 1) as i16;
     let height = (max_y - min_y + 1) as i16;
