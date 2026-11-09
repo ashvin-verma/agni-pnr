@@ -2063,6 +2063,7 @@ fn route_with_negotiation(
         .ok()
         .and_then(|s| s.parse().ok());
     let neg_start = std::time::Instant::now();
+    let mut last_progress_log = std::time::Instant::now();
     // Evicting isolation-adjacent nets cascades: one commit can rip ~10
     // neighbours, each re-routing and ripping ~10 more, so the work queue
     // explodes while the unrouted count barely moves. Two dampers:
@@ -2289,7 +2290,10 @@ fn route_with_negotiation(
         if processed % 200 == 0 {
             prof::dump("neg");
         }
-        if processed % 1000 == 0 {
+        // progress every 1000 attempts, and at least once a minute so slow
+        // large-net phases (seconds per attempt) are still observable
+        if processed % 1000 == 0 || last_progress_log.elapsed().as_secs() >= 60 {
+            last_progress_log = std::time::Instant::now();
             log::info!(
                 "negotiation: {} processed, {} queued, {} unrouted (best {}), \
                  {} distinct nets touched, {} evictions ({} collateral), {} window rip-ups ({} evicted), {:.0}s",
