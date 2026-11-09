@@ -170,22 +170,54 @@ pub fn export_schem(
             .or_insert_with(|| "minecraft:stone".into());
     }
 
-    // compute bounding box
     if block_map.is_empty() {
         log::warn!("no blocks to export");
         return Ok(Pos3::new(0, 0, 0));
     }
+    let min = Pos3::new(
+        block_map.keys().map(|p| p.x).min().unwrap(),
+        block_map.keys().map(|p| p.y).min().unwrap(),
+        block_map.keys().map(|p| p.z).min().unwrap(),
+    );
+    // Ports sidecar: schem-relative coordinates of every port bit, so the
+    // MCHPRS harness can find pins without knowing our world offsets.
+    write_ports_sidecar(path, netlist, placement, celllib, min)?;
+    write_schem_blocks(path, &block_map)
+}
 
+/// Export an arbitrary block map (lattice fabric) plus its ports sidecar.
+/// Port and clock-pin positions are in the same coordinates as the map.
+pub fn export_block_map(
+    path: &std::path::Path,
+    block_map: &HashMap<Pos3, String>,
+    inputs: &[(String, Pos3)],
+    outputs: &[(String, Pos3)],
+    clock_pins: &[Pos3],
+) -> Result<Pos3> {
+    anyhow::ensure!(!block_map.is_empty(), "no blocks to export");
+    let min = Pos3::new(
+        block_map.keys().map(|p| p.x).min().unwrap(),
+        block_map.keys().map(|p| p.y).min().unwrap(),
+        block_map.keys().map(|p| p.z).min().unwrap(),
+    );
+    let rel = |p: &Pos3| [p.x - min.x, p.y - min.y, p.z - min.z];
+    let sidecar = PortsSidecar {
+        inputs: inputs.iter().map(|(n, p)| (n.clone(), rel(p))).collect(),
+        outputs: outputs.iter().map(|(n, p)| (n.clone(), rel(p))).collect(),
+        clock_pins: clock_pins.iter().map(rel).collect(),
+    };
+    std::fs::write(path.with_extension("ports.json"), serde_json::to_string_pretty(&sidecar)?)?;
+    write_schem_blocks(path, block_map)
+}
+
+/// Encode a block map as a Sponge v2 .schem; returns the map minimum.
+fn write_schem_blocks(path: &std::path::Path, block_map: &HashMap<Pos3, String>) -> Result<Pos3> {
     let min_x = block_map.keys().map(|p| p.x).min().unwrap();
     let min_y = block_map.keys().map(|p| p.y).min().unwrap();
     let min_z = block_map.keys().map(|p| p.z).min().unwrap();
     let max_x = block_map.keys().map(|p| p.x).max().unwrap();
     let max_y = block_map.keys().map(|p| p.y).max().unwrap();
     let max_z = block_map.keys().map(|p| p.z).max().unwrap();
-
-    // Ports sidecar: schem-relative coordinates of every port bit, so the
-    // MCHPRS harness can find pins without knowing our world offsets.
-    write_ports_sidecar(path, netlist, placement, celllib, Pos3::new(min_x, min_y, min_z))?;
 
     let width = (max_x - min_x + 1) as i16;
     let height = (max_y - min_y + 1) as i16;
@@ -207,7 +239,7 @@ pub fn export_schem(
     let volume = (width as usize) * (height as usize) * (length as usize);
     let mut block_data = vec![0u8; volume];
 
-    for (pos, block) in &block_map {
+    for (pos, block) in block_map {
         let rx = (pos.x - min_x) as usize;
         let ry = (pos.y - min_y) as usize;
         let rz = (pos.z - min_z) as usize;

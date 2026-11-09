@@ -1066,6 +1066,7 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
         anneal: true,
         anneal_temp: 1000.0,
         anneal_cooling: 0.995,
+        fabric: "maze".into(),
         placement_init: None,
         refine_temp: 0.5,
     };

@@ -166,7 +166,7 @@ impl CellLibrary {
 /// powered (>= 1). Wires connect orthogonally at the same level and up/down
 /// a staircase (dy = +-1 with a horizontal step); torches/repeaters/solids
 /// break wire connectivity, so the walk stays within one input's node.
-fn input_min_strength(blocks: &[BlockPlacement], pin: Pos3) -> i32 {
+pub(crate) fn input_min_strength(blocks: &[BlockPlacement], pin: Pos3) -> i32 {
     use std::collections::{HashMap, VecDeque};
     let wires: std::collections::HashSet<Pos3> = blocks
         .iter()
@@ -203,7 +203,7 @@ fn input_min_strength(blocks: &[BlockPlacement], pin: Pos3) -> i32 {
 /// wire hop; the value at the pin is what a routed net's path[0] really
 /// starts with. Falls back to a conservative 14 if the pin is not a wire
 /// or no injector reaches it.
-fn output_drive_strength(blocks: &[BlockPlacement], pin: Pos3) -> i32 {
+pub(crate) fn output_drive_strength(blocks: &[BlockPlacement], pin: Pos3) -> i32 {
     use std::collections::{HashMap, VecDeque};
     let wires: std::collections::HashSet<Pos3> = blocks
         .iter()

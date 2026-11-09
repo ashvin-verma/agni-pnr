@@ -94,14 +94,23 @@ fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
     let celllib = celllib::CellLibrary::new();
+    let schem_path = std::env::temp_dir().join(format!(
+        "{}_{}_clocked.schem",
+        nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_"),
+        cli.fabric
+    ));
+    if cli.fabric == "lattice" {
+        let r = crate::lattice_pnr(&nl, &celllib, cli)?;
+        anyhow::ensure!(r.pf.converged, "lattice routing did not converge");
+        let origin = r.export(&schem_path)?;
+        let (placement, routing) = r.to_routing();
+        let mc = sim::mc::McSim::load(&schem_path)?;
+        return Ok(McPrep { nl, celllib, placement, routing, origin, mc, schem: schem_path });
+    }
     let (placement, routing) = do_pnr(&nl, cli)?;
     if routing.stats.failed_nets > 0 {
         anyhow::bail!("{} nets failed to route", routing.stats.failed_nets);
     }
-    let schem_path = std::env::temp_dir().join(format!(
-        "{}_clocked.schem",
-        nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_")
-    ));
     let origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
     let mc = sim::mc::McSim::load(&schem_path)?;
     let v = sim::mc::verify_physical(&mc, &routing, origin);
