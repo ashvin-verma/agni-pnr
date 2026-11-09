@@ -1,0 +1,443 @@
+//! CLI drivers for the clocked MCHPRS harness (`sim-mc-clocked`,
+//! `sim-cpu-mc`). Thin glue over `sim::clocked`.
+
+use crate::sim::clocked::{self, Backend, ClockCfg, Engine, GateRef};
+use crate::sim::{self, cpu_harness};
+use crate::{celllib, do_pnr, export, netlist, placer, router, Cli};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+#[derive(clap::Args, Clone)]
+pub struct ClockArgs {
+    /// Clock period in redstone ticks (1 rt = one MCHPRS tick). Omit with
+    /// --sta to derive it from static timing.
+    #[arg(long)]
+    pub period_rt: Option<u32>,
+    /// Clock high time in rt (default period/2)
+    #[arg(long)]
+    pub high_rt: Option<u32>,
+    /// rt before the rising edge at which inputs change (default: from
+    /// STA, min 3 = setup 2 + 1)
+    #[arg(long)]
+    pub in_lead_rt: Option<u32>,
+    /// Derive the period from repeater-aware STA of the routed design
+    #[arg(long)]
+    pub sta: bool,
+    /// Multiplier applied to the STA period
+    #[arg(long, default_value = "1.25")]
+    pub sta_margin: f64,
+    /// Engine: "redpiler" (compiled direct backend) or "interp"
+    #[arg(long, default_value = "redpiler")]
+    pub backend: String,
+}
+
+#[derive(clap::Args, Clone)]
+pub struct ClockedArgs {
+    #[arg(short, long)]
+    pub netlist: PathBuf,
+    #[arg(short, long)]
+    pub testbench: PathBuf,
+    #[command(flatten)]
+    pub clk: ClockArgs,
+    /// Compare every cycle against the zero-delay gate-level model and
+    /// report the first divergent cycle and differing nets/flops
+    #[arg(long)]
+    pub compare_gate_level: bool,
+    /// Print every vector, not just failures
+    #[arg(long)]
+    pub verbose: bool,
+    /// Extra periods (comma separated rt) to run first on freshly loaded
+    /// worlds; prints a one-line verdict each (period-vs-pass sweep)
+    #[arg(long, value_delimiter = ',')]
+    pub sweep_rt: Vec<u32>,
+    /// After the run, benchmark both engines (random inputs, clock free-
+    /// running at the chosen period) for this many seconds each and print
+    /// rt/s plus world size
+    #[arg(long)]
+    pub bench_secs: Option<f64>,
+    #[arg(long)]
+    pub anneal: bool,
+}
+
+#[derive(clap::Args, Clone)]
+pub struct CpuMcArgs {
+    #[arg(short, long)]
+    pub netlist: PathBuf,
+    #[command(flatten)]
+    pub clk: ClockArgs,
+    #[arg(long, default_value = "8")]
+    pub reset_cycles: u32,
+    #[arg(long, default_value = "1100")]
+    pub cycles: u32,
+    /// Gate-level trace comparison (first divergent cycle)
+    #[arg(long)]
+    pub compare_gate_level: bool,
+    /// rt after a rising edge at which mem_ready/mem_rdata change
+    /// (default: STA clock-tree max arrival + 2)
+    #[arg(long)]
+    pub apply_delay_rt: Option<u32>,
+    #[arg(long)]
+    pub anneal: bool,
+}
+
+struct McPrep {
+    nl: netlist::Netlist,
+    celllib: celllib::CellLibrary,
+    placement: placer::Placement,
+    routing: router::RoutingResult,
+    origin: celllib::Pos3,
+    mc: sim::mc::McSim,
+    schem: PathBuf,
+}
+
+fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
+    let json_str = std::fs::read_to_string(netlist_path)?;
+    let nl = netlist::parse_yosys_json(&json_str)?;
+    let celllib = celllib::CellLibrary::new();
+    let (placement, routing) = do_pnr(&nl, cli)?;
+    if routing.stats.failed_nets > 0 {
+        anyhow::bail!("{} nets failed to route", routing.stats.failed_nets);
+    }
+    let schem_path = std::env::temp_dir().join(format!(
+        "{}_clocked.schem",
+        nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_")
+    ));
+    let origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
+    let mc = sim::mc::McSim::load(&schem_path)?;
+    let v = sim::mc::verify_physical(&mc, &routing, origin);
+    if v > 0 {
+        println!("WARNING: {} physical violations in routed paths", v);
+    }
+    Ok(McPrep {
+        nl,
+        celllib,
+        placement,
+        routing,
+        origin,
+        mc,
+        schem: schem_path,
+    })
+}
+
+fn parse_backend(s: &str) -> Result<Backend> {
+    match s {
+        "redpiler" => Ok(Backend::Redpiler),
+        "interp" => Ok(Backend::Interp),
+        o => anyhow::bail!("unknown backend '{}' (redpiler|interp)", o),
+    }
+}
+
+pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
+    let prep = prepare_mc(&a.netlist, cli)?;
+    let tb = sim::parse_test_vectors(&a.testbench)?;
+    let st = clocked::sta(
+        &prep.nl,
+        &prep.celllib,
+        &prep.placement,
+        &prep.routing,
+        tb.clock.as_deref(),
+    );
+    println!(
+        "STA: reg2reg={} in2reg={} clk2out={} in2out={} clk_arrival={}..{} ({} flops) -> raw period {} rt",
+        st.reg2reg,
+        st.in2reg,
+        st.clk2out,
+        st.in2out,
+        st.clk_arr_min,
+        st.clk_arr_max,
+        st.flops,
+        st.suggested_period()
+    );
+    let period = match (a.clk.period_rt, a.clk.sta) {
+        (Some(p), _) => p,
+        (None, true) => (st.suggested_period() as f64 * a.clk.sta_margin).ceil() as u32,
+        (None, false) => anyhow::bail!("give --period-rt N or --sta"),
+    };
+    let in_lead = a.clk.in_lead_rt.unwrap_or(st.suggested_in_lead());
+    let high = a.clk.high_rt.unwrap_or((period / 2).max(1));
+    let cfg = ClockCfg {
+        period,
+        high,
+        in_lead,
+    };
+    println!(
+        "clock: period={} rt high={} rt in_lead={} rt",
+        period, high, in_lead
+    );
+
+    let backend = parse_backend(&a.clk.backend)?;
+    if let Some(secs) = a.bench_secs {
+        bench_engines(&prep, &tb, cfg, secs)?;
+    }
+    for &sp in &a.sweep_rt {
+        let scfg = ClockCfg {
+            period: sp,
+            high: (sp / 2).max(1),
+            in_lead: a.clk.in_lead_rt.unwrap_or(st.suggested_in_lead()).min(sp.saturating_sub(1)),
+        };
+        let mut sgate = GateRef {
+            sim: sim::redstone::PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?,
+            probes: clocked::build_probes(&prep.nl, &prep.routing, prep.origin, tb.clock.as_deref()),
+            port_paths: clocked::build_port_paths(&prep.placement, &prep.routing, prep.origin),
+        };
+        let mut e = Engine::new(sim::mc::McSim::load(&prep.schem)?, backend)?;
+        let r = clocked::run_clocked_vectors(&mut e, &tb, scfg, Some(&mut sgate), 0, false)?;
+        println!(
+            "sweep period={:4} rt high={} lead={}: {}/{} vectors pass, gate-level divergent cycles={}{}",
+            sp, scfg.high, scfg.in_lead, r.passed, r.total, r.div_cycles,
+            r.first_div.as_ref().map(|d| format!(" (first at #{}: {} flops differ)", d.cycle, d.flop_diffs.len())).unwrap_or_default()
+        );
+    }
+    let mut gate = if a.compare_gate_level {
+        Some(GateRef {
+            sim: sim::redstone::PostPnrSim::new(
+                &prep.nl,
+                &prep.celllib,
+                &prep.placement,
+                &prep.routing,
+            )?,
+            probes: clocked::build_probes(&prep.nl, &prep.routing, prep.origin, tb.clock.as_deref()),
+            port_paths: clocked::build_port_paths(&prep.placement, &prep.routing, prep.origin),
+        })
+    } else {
+        None
+    };
+    let mut eng = Engine::new(prep.mc, backend)?;
+    let rep = clocked::run_clocked_vectors(&mut eng, &tb, cfg, gate.as_mut(), 24, a.verbose)?;
+    println!(
+        "{}/{} passed (clocked, {:?}, {} rt in {:.2}s = {:.0} rt/s)",
+        rep.passed,
+        rep.total,
+        backend,
+        rep.ticks,
+        rep.secs,
+        rep.ticks as f64 / rep.secs.max(1e-9)
+    );
+    if a.compare_gate_level {
+        match &rep.first_div {
+            Some(d) => {
+                println!("gate-level compare: {} divergent cycles", rep.div_cycles);
+                clocked::print_divergence(d, 24);
+            }
+            None => println!(
+                "gate-level compare: all {} cycles match (outputs + {} nets)",
+                rep.total,
+                gate.as_ref().map(|g| g.probes.len()).unwrap_or(0)
+            ),
+        }
+    }
+    if rep.passed < rep.total || rep.first_div.is_some() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
+    let prep = prepare_mc(&a.netlist, cli)?;
+    let st = clocked::sta(
+        &prep.nl,
+        &prep.celllib,
+        &prep.placement,
+        &prep.routing,
+        Some("clk"),
+    );
+    let apply = a
+        .apply_delay_rt
+        .unwrap_or((st.clk_arr_max + 2).max(2) as u32);
+    println!(
+        "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw cpu period {} rt (apply-delay {})",
+        st.reg2reg,
+        st.in2reg,
+        st.clk2out,
+        st.clk_arr_min,
+        st.clk_arr_max,
+        st.flops,
+        st.suggested_cpu_period(apply),
+        apply
+    );
+    let period = match (a.clk.period_rt, a.clk.sta) {
+        (Some(p), _) => p,
+        (None, true) => (st.suggested_cpu_period(apply) as f64 * a.clk.sta_margin).ceil() as u32,
+        (None, false) => anyhow::bail!("give --period-rt N or --sta"),
+    };
+    let high = a.clk.high_rt.unwrap_or((period / 2).max(1));
+    let cfg = ClockCfg {
+        period,
+        high,
+        in_lead: period.saturating_sub(apply),
+    };
+    println!(
+        "clock: period={} rt high={} rt apply_delay={} rt",
+        period, high, apply
+    );
+
+    let gate_trace = if a.compare_gate_level {
+        let mut g = sim::redstone::PostPnrSim::new(
+            &prep.nl,
+            &prep.celllib,
+            &prep.placement,
+            &prep.routing,
+        )?;
+        Some(cpu_harness::run_port(&mut cpu_harness::GatePort(&mut g), a.reset_cycles, a.cycles)?.1)
+    } else {
+        None
+    };
+
+    let backend = parse_backend(&a.clk.backend)?;
+    let const_outs = clocked::const_output_bits(&prep.nl);
+    let mut eng = Engine::new(prep.mc, backend)?;
+    let t0 = std::time::Instant::now();
+    let (report, trace) = {
+        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
+        port.const_outputs = const_outs;
+        cpu_harness::run_port(&mut port, a.reset_cycles, a.cycles)?
+    };
+    let secs = t0.elapsed().as_secs_f64();
+    println!(
+        "ran {} cycles ({} rt, {:?}) in {:.2}s = {:.0} rt/s; {} writes to 0x3fc, trap={}",
+        report.cycles_run,
+        eng.now,
+        backend,
+        secs,
+        eng.now as f64 / secs.max(1e-9),
+        report.writes_to_3fc.len(),
+        report.trap
+    );
+    let mut diverged = false;
+    if let Some(gt) = gate_trace {
+        let n = gt.len().min(trace.len());
+        match (0..n).find(|&i| gt[i] != trace[i]) {
+            Some(i) => {
+                diverged = true;
+                println!("gate-level compare: FIRST DIVERGENCE at cycle {}", i);
+                println!("  gate:    ready={} {:?}", gt[i].0, gt[i].1);
+                println!("  mchprs:  ready={} {:?}", trace[i].0, trace[i].1);
+            }
+            None if gt.len() != trace.len() => {
+                diverged = true;
+                println!(
+                    "gate-level compare: trace lengths differ ({} vs {})",
+                    gt.len(),
+                    trace.len()
+                );
+            }
+            None => println!("gate-level compare: all {} cycles match", n),
+        }
+    }
+    if report.pass() && !diverged {
+        println!("CHECK PASS: incrementing write sequence verified");
+        Ok(())
+    } else {
+        println!("CHECK FAIL");
+        std::process::exit(1);
+    }
+}
+
+/// Free-running tick-rate benchmark on the routed world: clock at `cfg`,
+/// all non-clock inputs re-randomized every cycle.
+fn bench_engines(prep: &McPrep, tb: &sim::Testbench, cfg: ClockCfg, secs: f64) -> Result<()> {
+    use mchprs_blocks::blocks::Block;
+    use mchprs_blocks::BlockPos;
+    use mchprs_world::World;
+    let clk = tb.clock.clone().unwrap_or_else(|| "clk".to_string());
+    let w = &prep.mc.world;
+    let (mut blocks, mut wires) = (0usize, 0usize);
+    for x in 0..w.x_size * 16 {
+        for z in 0..w.z_size * 16 {
+            for y in 0..w.y_size * 16 {
+                match w.get_block(BlockPos::new(x, y, z)) {
+                    Block::Air {} => {}
+                    Block::RedstoneWire(_) => {
+                        blocks += 1;
+                        wires += 1;
+                    }
+                    _ => blocks += 1,
+                }
+            }
+        }
+    }
+    println!(
+        "bench world: {} cells, {} non-air blocks, {} wires, {} inputs",
+        prep.nl.cells.len(),
+        blocks,
+        wires,
+        prep.mc.input_names().len()
+    );
+    // routed blocks on the clock net vs everything, for activity scaling
+    let mut clk_cells = std::collections::HashSet::new();
+    let mut all_cells = std::collections::HashSet::new();
+    let clk_nets: std::collections::HashSet<u32> = prep
+        .nl
+        .nets
+        .iter()
+        .filter(|n| matches!(&n.driver, Some((c, p)) if *c == u32::MAX && *p == clk))
+        .map(|n| n.id)
+        .collect();
+    for wr in &prep.routing.wires {
+        for c in &wr.path {
+            all_cells.insert(*c);
+            if clk_nets.contains(&wr.net_id) {
+                clk_cells.insert(*c);
+            }
+        }
+    }
+    println!("routed path cells: {} total, {} on the clock net", all_cells.len(), clk_cells.len());
+    // calibration (redpiler): idle ticks, clock-only, clock + random inputs
+    {
+        let mut e = Engine::new(sim::mc::McSim::load(&prep.schem)?, Backend::Redpiler)?;
+        let n = 2_000_000u64;
+        let t0 = std::time::Instant::now();
+        e.advance_to(n)?;
+        let idle = t0.elapsed().as_secs_f64() / n as f64;
+        let mut e = Engine::new(sim::mc::McSim::load(&prep.schem)?, Backend::Redpiler)?;
+        e.set_clock(&clk, cfg.period, cfg.high, cfg.period as u64);
+        let cycles = 5000u64;
+        let t0 = std::time::Instant::now();
+        e.advance_to(cfg.period as u64 * cycles)?;
+        let per_cycle = t0.elapsed().as_secs_f64() / cycles as f64;
+        let toggles = 2.0 * clk_cells.len().max(1) as f64;
+        println!(
+            "redpiler calibration: idle tick {:.0} ns; clock-only cycle {:.1} us -> {:.0} ns per clock-net block toggle (idle ticks subtracted)",
+            idle * 1e9,
+            per_cycle * 1e6,
+            (per_cycle - idle * cfg.period as f64) / toggles * 1e9
+        );
+    }
+    for backend in [Backend::Redpiler, Backend::Interp] {
+        let t_c = std::time::Instant::now();
+        let mut e = Engine::new(sim::mc::McSim::load(&prep.schem)?, backend)?;
+        let compile = t_c.elapsed().as_secs_f64();
+        let names: Vec<String> = e.mc.input_names().into_iter().filter(|n| *n != clk).collect();
+        e.set_clock(&clk, cfg.period, cfg.high, e.now + cfg.period as u64);
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let t0 = std::time::Instant::now();
+        let start = e.now;
+        let mut cyc = 0u64;
+        while t0.elapsed().as_secs_f64() < secs {
+            let t = e.now + cfg.period as u64 - cfg.in_lead as u64;
+            e.advance_to(t)?;
+            for n in &names {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                e.set_input(n, rng & 1 == 1)?;
+            }
+            let t = e.now + cfg.in_lead as u64;
+            e.advance_to(t)?;
+            cyc += 1;
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        e.sync();
+        println!(
+            "bench {:?}: load+compile {:.2}s; {} cycles / {} rt in {:.2}s = {:.0} rt/s ({:.0} cycles/s)",
+            backend,
+            compile,
+            cyc,
+            e.now - start,
+            dt,
+            (e.now - start) as f64 / dt,
+            cyc as f64 / dt
+        );
+    }
+    Ok(())
+}

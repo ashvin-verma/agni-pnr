@@ -1,0 +1,10 @@
+# tinycpu reset + first transactions (mem_rdata held 0): valid/addr/wstrb/wdata
+inputs: resetn mem_ready
+outputs: mem_valid mem_addr[9] mem_addr[2] mem_wstrb[0] trap
+clock: clk
+0 0 | 0 0 0 0 0
+0 0 | 1 1 1 1 0
+1 0 | 1 1 1 1 0
+1 1 | 1 1 1 0 0
+1 0 | 1 1 1 0 0
+1 1 | 1 1 1 1 0

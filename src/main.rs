@@ -1,4 +1,5 @@
 mod celllib;
+mod clocked_cmds;
 mod export;
 mod netlist;
 mod placer;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
     name = "agni-pnr",
     about = "Place-and-route compiler targeting Minecraft redstone"
 )]
-struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
@@ -126,6 +127,11 @@ enum Commands {
         #[arg(long)]
         anneal: bool,
     },
+    /// Clocked MCHPRS run (real clock, in-flight sampling, optional
+    /// gate-level cycle compare)
+    SimMcClocked(clocked_cmds::ClockedArgs),
+    /// picorv32 bus model driving the routed design inside MCHPRS
+    SimCpuMc(clocked_cmds::CpuMcArgs),
     /// Route-only benchmark: parse + place + route, print routing stats, no
     /// export/sim. Fast experiment loop for capacity work. Honors the
     /// AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
@@ -206,6 +212,14 @@ fn main() -> Result<()> {
                 ..cli
             };
             run_sim_mc(&netlist, &testbench, settle_ticks, &cli)
+        }
+        Some(Commands::SimMcClocked(a)) => {
+            let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
+            clocked_cmds::run_sim_mc_clocked(&a, &cli)
+        }
+        Some(Commands::SimCpuMc(a)) => {
+            let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
+            clocked_cmds::run_sim_cpu_mc(&a, &cli)
         }
         Some(Commands::Test {
             verilog,
@@ -370,7 +384,7 @@ pub(crate) fn pnr_best_spacing(
     Ok(best.expect("spacing ladder is never empty"))
 }
 
-fn do_pnr(
+pub(crate) fn do_pnr(
     netlist: &netlist::Netlist,
     cli: &Cli,
 ) -> Result<(placer::Placement, router::RoutingResult)> {

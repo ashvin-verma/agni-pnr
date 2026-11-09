@@ -1,0 +1,11 @@
+# yosys -s tinycpu.ys   (from examples/)
+read_verilog tinycpu.v
+synth -top tinycpu -run begin:fine
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFFE_PP_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX
+opt_clean
+stat
+write_json tinycpu_seq_synth.json
