@@ -5,6 +5,7 @@ use anyhow::Result;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+mod ckpt;
 mod par;
 
 const MAX_SIGNAL_STRENGTH: i32 = 15;
@@ -2039,7 +2040,26 @@ fn route_with_negotiation(
     let bounded_fallback = net_endpoints.len() > 2000;
     let mut done = 0usize;
     let mut next_mark = 500usize;
-    let hard_order: Vec<usize> = (0..net_endpoints.len().min(route_first_n))
+    // AGNI_CKPT_SAVE / AGNI_CKPT_LOAD: hard-pass checkpoint (see ckpt.rs).
+    let ckpt_load = std::env::var("AGNI_CKPT_LOAD").ok();
+    let ckpt_save = std::env::var("AGNI_CKPT_SAVE").ok();
+    let ckpt_fp = if ckpt_load.is_some() || ckpt_save.is_some() {
+        ckpt::fingerprint(grid, net_endpoints, &attempt, route_first_n, config)
+    } else {
+        String::new()
+    };
+    let mut hard_fail_loaded: Option<usize> = None;
+    if let Some(path) = &ckpt_load {
+        let t = std::time::Instant::now();
+        match ckpt::load(path, &ckpt_fp, grid, &mut routes, &mut fully_routed, &mut queue) {
+            Ok(h) => {
+                log::info!("loaded hard-pass checkpoint {} in {:.1}s", path, t.elapsed().as_secs_f64());
+                hard_fail_loaded = Some(h);
+            }
+            Err(e) => panic!("AGNI_CKPT_LOAD: {}", e),
+        }
+    }
+    let hard_order: Vec<usize> = (0..net_endpoints.len().min(if hard_fail_loaded.is_some() { 0 } else { route_first_n }))
         .filter(|&i| attempt[i])
         .collect();
     let par_threads = par::par_threads();
@@ -2103,7 +2123,15 @@ fn route_with_negotiation(
         attempted_total
     );
     log_stratum_table("hard pass", net_endpoints, &attempt, &fully_routed);
-    let hard_fail_count = queue.len();
+    let hard_fail_count = hard_fail_loaded.unwrap_or(queue.len());
+    if hard_fail_loaded.is_none() {
+        if let Some(path) = &ckpt_save {
+            match ckpt::save(path, &ckpt_fp, grid, &routes, &fully_routed, &queue, hard_fail_count) {
+                Ok(n) => log::info!("saved hard-pass checkpoint {} ({} bytes)", path, n),
+                Err(e) => log::warn!("AGNI_CKPT_SAVE failed: {}", e),
+            }
+        }
+    }
 
     // Fast-loop diagnostics: dump the hard-pass failure anatomy while the grid
     // is exactly consistent with the hard-pass routes.
