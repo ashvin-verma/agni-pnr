@@ -2118,7 +2118,7 @@ fn route_with_negotiation(
         {
             if let Some(rep) = spine::prewire(grid, astar, ne, config, &mut routes, bounded_fallback) {
                 spine_violations.extend(rep.violations);
-                fully_routed[i] = true;
+                fully_routed[i] = rep.unrouted == 0;
                 spine_done.insert(i);
             }
         }

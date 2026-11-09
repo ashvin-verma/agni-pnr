@@ -173,6 +173,8 @@ pub(super) struct SpineReport {
     pub skew_min: u32,
     pub skew_max: u32,
     pub violations: Vec<String>,
+    /// sinks the spine could not reach (net is reported as failed, spine kept)
+    pub unrouted: usize,
 }
 
 /// Pre-route `ne` as a spine. On success the net's paths are in `routes`, its
@@ -579,7 +581,13 @@ fn prewire_inner(
             }
         }
         if still > 0 {
-            return fail(grid, routes, &format!("{} sinks unroutable", still));
+            // a handful of stragglers must not throw away a 1600-sink spine:
+            // keep it and let the net count as failed
+            if still > 2.max(order.len() / 100) {
+                return fail(grid, routes, &format!("{} sinks unroutable", still));
+            }
+            log::warn!("spine: net {}: {} of {} sinks unrouted (spine kept, net counts as failed)", net, still, order.len());
+            rep.unrouted = still;
         }
     }
     rep.sinks = order.len();
