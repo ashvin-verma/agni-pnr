@@ -1496,7 +1496,10 @@ pub fn route(
             let is_clock = net.sinks.iter().any(|(cid, port)| {
                 port == "C" && ctype.get(cid).map(|t| t.contains("DFF")).unwrap_or(false)
             });
-            if is_clock || n > 200 {
+            // other >200-sink nets share the y=6 plane with the clock and would
+            // collide with its trunk: opt-in only (AGNI_SPINE_OTHERS=1)
+            let others = std::env::var("AGNI_SPINE_OTHERS").map(|v| v == "1").unwrap_or(false);
+            if is_clock || (others && n > 200) {
                 spine_nets.insert(net.id);
             }
         }
@@ -2106,8 +2109,13 @@ fn route_with_negotiation(
     // plane (see spine.rs), frozen, and removed from the hard pass.
     let mut spine_done: HashSet<usize> = HashSet::new();
     let mut spine_violations: Vec<String> = Vec::new();
-    for (i, ne) in net_endpoints.iter().enumerate() {
-        if spine_nets.contains(&ne.net_id) {
+    let mut spine_order: Vec<usize> = (0..net_endpoints.len())
+        .filter(|&i| spine_nets.contains(&net_endpoints[i].net_id))
+        .collect();
+    spine_order.sort_by_key(|&i| Reverse(net_endpoints[i].sinks.len()));
+    for i in spine_order {
+        let ne = &net_endpoints[i];
+        {
             if let Some(rep) = spine::prewire(grid, astar, ne, config, &mut routes, bounded_fallback) {
                 spine_violations.extend(rep.violations);
                 fully_routed[i] = true;
