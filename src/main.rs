@@ -1,5 +1,6 @@
 mod celllib;
 mod export;
+mod lattice;
 mod netlist;
 mod placer;
 mod router;
