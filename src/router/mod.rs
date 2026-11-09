@@ -5,6 +5,8 @@ use anyhow::Result;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
+mod par;
+
 const MAX_SIGNAL_STRENGTH: i32 = 15;
 /// Strength modeled at a top-level input port (a lever drives the wire
 /// beside it to 15; 14 is one hop conservative). Cell output pins use the
@@ -212,155 +214,6 @@ impl OccupancyGrid {
                 .unwrap_or(false),
             lever_cells: HashSet::new(),
         }
-    }
-
-    /// Can `net_id` place a WIRE at `pos`, and at what extra cost?
-    /// None = blocked. Some(0) = free or already ours. Some(p) = crossing
-    /// another net's wire, allowed only in soft (negotiation) mode at
-    /// penalty p — the victim gets evicted when the path commits.
-    ///
-    /// Physical redstone rules enforced here:
-    /// - the cell below must be able to hold a support solid (not a
-    ///   foreign wire)
-    /// - no foreign wire may sit within cardinal distance 1 at dy in
-    ///   {-1,0,+1}: such wires CONNECT in Minecraft (same-level and
-    ///   staircase-diagonal), shorting the nets together
-    fn passability(
-        &self,
-        pos: &Pos3,
-        net_id: NetId,
-        _gap: i32,
-        is_endpoint: bool,
-        soft_penalty: Option<u32>,
-    ) -> Option<u32> {
-        let idx = self.index(*pos)?;
-
-        if (self.occ(idx) == CELL_BLOCKER || self.occ(idx) == SUPPORT_BLOCKER)
-            && !self.cell_ports(idx)
-        {
-            return None;
-        }
-
-        // input pins are tree LEAVES: any extra wire connection bends the
-        // pin's N-S shape and it stops powering the gate solid behind it
-        if self.cell_input_pin(idx) && !is_endpoint {
-            return None;
-        }
-
-        let mut extra = 0u32;
-        if let Some(existing_net) = self.net_at_index(idx) {
-            if existing_net == net_id {
-                // own headroom claim must stay air — never a wire
-                if self.claimed(idx) {
-                    return None;
-                }
-                // own WIRE / pin-claim cell is reusable at no cost, BUT the
-                // neighborhood checks below (support, above, isolation) still
-                // apply. A net routing a wire onto its OWN reserved pin stub
-                // can still land cardinally adjacent to a FOREIGN net's wire
-                // or pin cell — a physical short. Skipping the isolation loop
-                // here (the old fast-path `return Some(0)`) let exactly that
-                // through: a cell-input's north escape stub materialised as a
-                // wire directly in front of a top-level port on the next row,
-                // shorting the two nets. Fall through instead of returning.
-            } else if !is_endpoint {
-                match soft_penalty {
-                    Some(p) if !self.pin_reserved(idx) && !self.is_frozen(existing_net) => {
-                        extra = p;
-                    }
-                    _ => return None,
-                }
-            }
-        }
-
-        // support: the cell below must be free or solid — no wire (not
-        // even our own) can hold a support block
-        let below = Pos3::new(pos.x, pos.y - 1, pos.z);
-        if let Some(bidx) = self.index(below) {
-            if let Some(other) = self.net_at_index(bidx) {
-                if other == net_id {
-                    // own REAL wire or headroom claim below: unsupportable.
-                    // Own PIN RESERVATION below is the support slot the pin
-                    // wire was always going to use — allowed (without this,
-                    // every pin whose y-1 access reservation exists would be
-                    // self-sealed).
-                    if self.is_wire(bidx) || self.claimed(bidx) {
-                        return None;
-                    }
-                } else {
-                    match soft_penalty {
-                        Some(p) if !self.pin_reserved(bidx) && !self.is_frozen(other) => {
-                            extra = extra.max(p);
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-        } else {
-            return None; // below grid bottom: no support possible
-        }
-        // strong-power short: a redstone torch two levels below strong-powers
-        // the support block directly beneath this wire, driving the wire to
-        // full power regardless of its real net. Never rest a wire there.
-        let two_below = Pos3::new(pos.x, pos.y - 2, pos.z);
-        if let Some(tidx) = self.index(two_below) {
-            if self.cell_torch(tidx) {
-                return None;
-            }
-        }
-        // symmetric to the support rule: a wire directly ABOVE (same column,
-        // one level up) rests ON this cell as its solid support, so this
-        // cell cannot itself become a wire — that would strand the upper
-        // wire with no support. A headroom CLAIM above is air, not a wire,
-        // and is fine; a support/cell blocker above is solid and also fine.
-        let above = Pos3::new(pos.x, pos.y + 1, pos.z);
-        if let Some(aidx) = self.index(above) {
-            if !self.claimed(aidx) {
-                if let Some(owner) = self.net_at_index(aidx) {
-                    if owner == net_id {
-                        return None; // own wire above: cannot support it from here
-                    }
-                    match soft_penalty {
-                        Some(p) if !self.pin_reserved(aidx) && !self.is_frozen(owner) => {
-                            extra = extra.max(p);
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-        }
-
-        // isolation: foreign wires connect across cardinal+-1y adjacency,
-        // and cell-internal wires/torches interfere the same way (only a
-        // net's own pin may be neighbored)
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            for dy in -1..=1 {
-                let neighbor = Pos3::new(pos.x + dx, pos.y + dy, pos.z + dz);
-                if let Some(nidx) = self.index(neighbor) {
-                    let owner = self.net_at_index(nidx);
-                    if self.cell_wire_hazard(nidx)
-                        && owner != Some(net_id)
-                        && self.hazard_owner(nidx) != net_to_occ(net_id)
-                    {
-                        return None; // cannot evict a cell's internals
-                    }
-                    if let Some(other_net) = owner {
-                        if other_net != net_id {
-                            match soft_penalty {
-                                Some(p)
-                                    if !self.pin_reserved(nidx)
-                                        && !self.is_frozen(other_net) =>
-                                {
-                                    extra = extra.max(p);
-                                }
-                                _ => return None,
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Some(extra)
     }
 
     #[inline]
@@ -625,6 +478,260 @@ impl OccupancyGrid {
 
     fn len(&self) -> usize {
         self.cells.len()
+    }
+}
+
+/// Read/write view of the occupancy state used by the A* search and the
+/// per-net tree commit. `OccupancyGrid` implements it directly; the
+/// parallel hard pass uses `SpecGrid` (src/router/par.rs), a copy-on-write
+/// overlay over a shared immutable snapshot that records its writes
+/// instead of applying them.
+trait GridView {
+    fn base(&self) -> &OccupancyGrid;
+    /// packed cell word (occupancy code + flags), overlay-aware
+    fn word(&self, i: usize) -> u32;
+    fn mark(&mut self, pos: Pos3, net_id: NetId);
+    fn mark_claim(&mut self, pos: Pos3, net_id: NetId);
+    /// Declare that the search is about to read cells inside this inclusive
+    /// x/z rectangle (callers include the +-1 neighbor margin themselves).
+    /// No-op for the live grid.
+    #[inline(always)]
+    fn note_read_rect(&mut self, _x0: i32, _x1: i32, _z0: i32, _z1: i32) {}
+
+    #[inline(always)]
+    fn index(&self, pos: Pos3) -> Option<usize> {
+        self.base().bounds.index(pos)
+    }
+    #[inline(always)]
+    fn pos_from_index(&self, idx: u32) -> Pos3 {
+        self.base().bounds.pos_from_index(idx)
+    }
+    #[inline(always)]
+    fn occ(&self, i: usize) -> u32 {
+        let r = self.word(i) & OCC_MASK;
+        if r >= OCC_SUPPORT_BLOCKER {
+            r | !OCC_MASK
+        } else {
+            r
+        }
+    }
+    #[inline(always)]
+    fn net_at_index(&self, idx: usize) -> Option<NetId> {
+        occ_to_net(self.occ(idx))
+    }
+    #[inline(always)]
+    fn cell_ports(&self, i: usize) -> bool {
+        self.word(i) & F_PORTS != 0
+    }
+    #[inline(always)]
+    fn pin_reserved(&self, i: usize) -> bool {
+        self.word(i) & F_PIN_RESERVED != 0
+    }
+    #[inline(always)]
+    fn claimed(&self, i: usize) -> bool {
+        self.word(i) & F_CLAIMED != 0
+    }
+    #[inline(always)]
+    fn is_wire(&self, i: usize) -> bool {
+        self.word(i) & F_IS_WIRE != 0
+    }
+    #[inline(always)]
+    fn cell_wire_hazard(&self, i: usize) -> bool {
+        self.word(i) & F_WIRE_HAZARD != 0
+    }
+    #[inline(always)]
+    fn cell_input_pin(&self, i: usize) -> bool {
+        self.word(i) & F_INPUT_PIN != 0
+    }
+    #[inline(always)]
+    fn cell_torch(&self, i: usize) -> bool {
+        self.word(i) & F_TORCH != 0
+    }
+    #[inline(always)]
+    fn lever_bm(&self, i: usize) -> bool {
+        self.word(i) & F_LEVER != 0
+    }
+    #[inline(always)]
+    fn corridor_bm(&self, i: usize) -> bool {
+        self.word(i) & F_CORRIDOR != 0
+    }
+    #[inline(always)]
+    fn hazard_owner(&self, i: usize) -> u32 {
+        self.base().hazard_owner(i)
+    }
+    #[inline(always)]
+    fn corridor_owner_bm(&self, i: usize) -> u32 {
+        self.base().corridor_owner_bm(i)
+    }
+    #[inline(always)]
+    fn is_frozen(&self, n: NetId) -> bool {
+        self.base().is_frozen(n)
+    }
+
+    /// Can `net_id` place a WIRE at `pos`, and at what extra cost?
+    /// None = blocked. Some(0) = free or already ours. Some(p) = crossing
+    /// another net's wire, allowed only in soft (negotiation) mode at
+    /// penalty p — the victim gets evicted when the path commits.
+    ///
+    /// Physical redstone rules enforced here:
+    /// - the cell below must be able to hold a support solid (not a
+    ///   foreign wire)
+    /// - no foreign wire may sit within cardinal distance 1 at dy in
+    ///   {-1,0,+1}: such wires CONNECT in Minecraft (same-level and
+    ///   staircase-diagonal), shorting the nets together
+    fn passability(
+        &self,
+        pos: &Pos3,
+        net_id: NetId,
+        _gap: i32,
+        is_endpoint: bool,
+        soft_penalty: Option<u32>,
+    ) -> Option<u32> {
+        let idx = self.index(*pos)?;
+
+        if (self.occ(idx) == CELL_BLOCKER || self.occ(idx) == SUPPORT_BLOCKER)
+            && !self.cell_ports(idx)
+        {
+            return None;
+        }
+
+        // input pins are tree LEAVES: any extra wire connection bends the
+        // pin's N-S shape and it stops powering the gate solid behind it
+        if self.cell_input_pin(idx) && !is_endpoint {
+            return None;
+        }
+
+        let mut extra = 0u32;
+        if let Some(existing_net) = self.net_at_index(idx) {
+            if existing_net == net_id {
+                // own headroom claim must stay air — never a wire
+                if self.claimed(idx) {
+                    return None;
+                }
+                // own WIRE / pin-claim cell is reusable at no cost, BUT the
+                // neighborhood checks below (support, above, isolation) still
+                // apply. A net routing a wire onto its OWN reserved pin stub
+                // can still land cardinally adjacent to a FOREIGN net's wire
+                // or pin cell — a physical short. Skipping the isolation loop
+                // here (the old fast-path `return Some(0)`) let exactly that
+                // through: a cell-input's north escape stub materialised as a
+                // wire directly in front of a top-level port on the next row,
+                // shorting the two nets. Fall through instead of returning.
+            } else if !is_endpoint {
+                match soft_penalty {
+                    Some(p) if !self.pin_reserved(idx) && !self.is_frozen(existing_net) => {
+                        extra = p;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+
+        // support: the cell below must be free or solid — no wire (not
+        // even our own) can hold a support block
+        let below = Pos3::new(pos.x, pos.y - 1, pos.z);
+        if let Some(bidx) = self.index(below) {
+            if let Some(other) = self.net_at_index(bidx) {
+                if other == net_id {
+                    // own REAL wire or headroom claim below: unsupportable.
+                    // Own PIN RESERVATION below is the support slot the pin
+                    // wire was always going to use — allowed (without this,
+                    // every pin whose y-1 access reservation exists would be
+                    // self-sealed).
+                    if self.is_wire(bidx) || self.claimed(bidx) {
+                        return None;
+                    }
+                } else {
+                    match soft_penalty {
+                        Some(p) if !self.pin_reserved(bidx) && !self.is_frozen(other) => {
+                            extra = extra.max(p);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        } else {
+            return None; // below grid bottom: no support possible
+        }
+        // strong-power short: a redstone torch two levels below strong-powers
+        // the support block directly beneath this wire, driving the wire to
+        // full power regardless of its real net. Never rest a wire there.
+        let two_below = Pos3::new(pos.x, pos.y - 2, pos.z);
+        if let Some(tidx) = self.index(two_below) {
+            if self.cell_torch(tidx) {
+                return None;
+            }
+        }
+        // symmetric to the support rule: a wire directly ABOVE (same column,
+        // one level up) rests ON this cell as its solid support, so this
+        // cell cannot itself become a wire — that would strand the upper
+        // wire with no support. A headroom CLAIM above is air, not a wire,
+        // and is fine; a support/cell blocker above is solid and also fine.
+        let above = Pos3::new(pos.x, pos.y + 1, pos.z);
+        if let Some(aidx) = self.index(above) {
+            if !self.claimed(aidx) {
+                if let Some(owner) = self.net_at_index(aidx) {
+                    if owner == net_id {
+                        return None; // own wire above: cannot support it from here
+                    }
+                    match soft_penalty {
+                        Some(p) if !self.pin_reserved(aidx) && !self.is_frozen(owner) => {
+                            extra = extra.max(p);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+
+        // isolation: foreign wires connect across cardinal+-1y adjacency,
+        // and cell-internal wires/torches interfere the same way (only a
+        // net's own pin may be neighbored)
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in -1..=1 {
+                let neighbor = Pos3::new(pos.x + dx, pos.y + dy, pos.z + dz);
+                if let Some(nidx) = self.index(neighbor) {
+                    let owner = self.net_at_index(nidx);
+                    if self.cell_wire_hazard(nidx)
+                        && owner != Some(net_id)
+                        && self.hazard_owner(nidx) != net_to_occ(net_id)
+                    {
+                        return None; // cannot evict a cell's internals
+                    }
+                    if let Some(other_net) = owner {
+                        if other_net != net_id {
+                            match soft_penalty {
+                                Some(p)
+                                    if !self.pin_reserved(nidx)
+                                        && !self.is_frozen(other_net) =>
+                                {
+                                    extra = extra.max(p);
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(extra)
+    }
+}
+
+impl GridView for OccupancyGrid {
+    #[inline(always)]
+    fn base(&self) -> &OccupancyGrid {
+        self
+    }
+    #[inline(always)]
+    fn word(&self, i: usize) -> u32 {
+        self.cells[i]
+    }
+    fn mark(&mut self, pos: Pos3, net_id: NetId) {
+        OccupancyGrid::mark(self, pos, net_id)
+    }
+    fn mark_claim(&mut self, pos: Pos3, net_id: NetId) {
+        OccupancyGrid::mark_claim(self, pos, net_id)
     }
 }
 
@@ -1579,8 +1686,8 @@ fn rip_net(
 /// Route one net as a tree (nearest sinks first, multi-source A*).
 /// Returns whether every sink connected, plus all victim nets crossed
 /// in soft mode. Paths accumulate into `routes`.
-fn route_net(
-    grid: &mut OccupancyGrid,
+fn route_net<G: GridView>(
+    grid: &mut G,
     astar: &mut AstarScratch,
     ne: &NetEndpoints,
     config: &RouterConfig,
@@ -1932,11 +2039,13 @@ fn route_with_negotiation(
     let bounded_fallback = net_endpoints.len() > 2000;
     let mut done = 0usize;
     let mut next_mark = 500usize;
-    for (idx, ne) in net_endpoints.iter().enumerate().take(route_first_n) {
-        if !attempt[idx] {
-            continue;
-        }
-        let (ok, _) = route_net(grid, astar, ne, config, &mut routes, None, bounded_fallback);
+    let hard_order: Vec<usize> = (0..net_endpoints.len().min(route_first_n))
+        .filter(|&i| attempt[i])
+        .collect();
+    let par_threads = par::par_threads();
+    let par_min_nets = env_usize("AGNI_PAR_MIN_NETS").unwrap_or(500);
+    let use_par = par_threads > 1 && net_endpoints.len() >= par_min_nets;
+    let mut hard_done = |idx: usize, ok: bool| {
         fully_routed[idx] = ok;
         if !ok {
             queue.push_back(idx);
@@ -1959,6 +2068,32 @@ fn route_with_negotiation(
                 hard_start.elapsed().as_secs_f64()
             );
             prof::dump("hard");
+        }
+    };
+    if use_par {
+        par::route_hard_pass(
+            grid,
+            astar,
+            net_endpoints,
+            &hard_order,
+            config,
+            &mut routes,
+            bounded_fallback,
+            par_threads,
+            &mut hard_done,
+        );
+    } else {
+        for &idx in &hard_order {
+            let (ok, _) = route_net(
+                grid,
+                astar,
+                &net_endpoints[idx],
+                config,
+                &mut routes,
+                None,
+                bounded_fallback,
+            );
+            hard_done(idx, ok);
         }
     }
     log::info!(
@@ -3283,13 +3418,20 @@ fn weighted_h(a: &Pos3, b: &Pos3) -> u32 {
 /// forward route exists and the expensive window exhaustions can be
 /// skipped outright. Measured on picorv32, sealed sinks (standing pin
 /// claims of unrouted neighbors) are the dominant hard-pass failure mode.
-fn sink_pocket_sealed(
-    grid: &OccupancyGrid,
+fn sink_pocket_sealed<G: GridView>(
+    grid: &mut G,
     astar: &mut AstarScratch,
     net_id: NetId,
     sink: Pos3,
 ) -> bool {
     const POCKET_RADIUS: i32 = 7;
+    // flood nodes reach radius POCKET_RADIUS+1; passability reads one more
+    grid.note_read_rect(
+        sink.x - POCKET_RADIUS - 2,
+        sink.x + POCKET_RADIUS + 2,
+        sink.z - POCKET_RADIUS - 2,
+        sink.z + POCKET_RADIUS + 2,
+    );
     let epoch = astar.begin_epoch();
     let mut stack: Vec<Pos3> = Vec::with_capacity(64);
 
@@ -3371,8 +3513,8 @@ fn sink_pocket_sealed(
     true // flood exhausted inside the ball: sink is sealed
 }
 
-fn route_net_astar(
-    grid: &mut OccupancyGrid,
+fn route_net_astar<G: GridView>(
+    grid: &mut G,
     astar: &mut AstarScratch,
     net_id: NetId,
     seeds: &[Pos3],
@@ -3415,8 +3557,8 @@ fn route_net_astar(
     DIAG_SINK_ROUTED.with(|c| c.set(false));
     for &margin in margins {
         let window = match margin {
-            Some(margin) => SearchWindow::between(nearest, sink, margin, grid.bounds),
-            None => SearchWindow::full(grid.bounds),
+            Some(margin) => SearchWindow::between(nearest, sink, margin, grid.base().bounds),
+            None => SearchWindow::full(grid.base().bounds),
         };
 
         match route_net_astar_attempt(
@@ -3507,8 +3649,8 @@ enum FailReason {
 /// collecting the path cells and the headroom claims their y-steps
 /// generated. Extracted so the A* expansion can rebuild the window lazily
 /// (most pops never need it — see AstarNode::flat_run).
-fn rebuild_recent_window(
-    grid: &OccupancyGrid,
+fn rebuild_recent_window<G: GridView>(
+    grid: &G,
     astar: &AstarScratch,
     band: &BandCtx,
     current_idx: usize,
@@ -3548,8 +3690,8 @@ fn rebuild_recent_window(
     }
 }
 
-fn route_net_astar_attempt(
-    grid: &mut OccupancyGrid,
+fn route_net_astar_attempt<G: GridView>(
+    grid: &mut G,
     astar: &mut AstarScratch,
     net_id: NetId,
     seeds: &[Pos3],
@@ -3580,8 +3722,8 @@ fn route_net_astar_attempt(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn route_net_astar_attempt_inner(
-    grid: &mut OccupancyGrid,
+fn route_net_astar_attempt_inner<G: GridView>(
+    grid: &mut G,
     astar: &mut AstarScratch,
     net_id: NetId,
     seeds: &[Pos3],
@@ -3604,6 +3746,14 @@ fn route_net_astar_attempt_inner(
     let iter_cap = config.max_iterations;
     let _ = bounded_fallback;
     let mut open = BinaryHeap::new();
+    // every grid read of this search stays within the window plus a
+    // 1-cell neighbor margin (passability / headroom / support reads)
+    grid.note_read_rect(
+        window.min_x - 1,
+        window.max_x + 1,
+        window.min_z - 1,
+        window.max_z + 1,
+    );
     let epoch = astar.begin_epoch();
     let Some(sink_idx) = grid.index(sink) else {
         return Err(FailReason::Exhausted(0, false));
@@ -3615,7 +3765,7 @@ fn route_net_astar_attempt_inner(
     // landing (z-2, the northernmost reserved-clear approach cell) anchors the
     // Chebyshev r<=2 banding ball.
     let mut band = BandCtx::new(
-        band_enabled() && grid.corridor_sinks.contains(&sink),
+        band_enabled() && grid.base().corridor_sinks.contains(&sink),
         Pos3::new(sink.x, sink.y, sink.z - 2),
     );
 
@@ -3669,7 +3819,7 @@ fn route_net_astar_attempt_inner(
         if iterations as usize > iter_cap {
             return Err(FailReason::IterCap(iterations));
         }
-        if !touched_growable_edge && window.on_growable_boundary(current.pos, grid.bounds) {
+        if !touched_growable_edge && window.on_growable_boundary(current.pos, grid.base().bounds) {
             touched_growable_edge = true;
         }
 
@@ -3768,7 +3918,7 @@ fn route_net_astar_attempt_inner(
             // route unless evicted (soft mode only; hard mode never
             // admits such cells).
             let mut victims: HashSet<NetId> = HashSet::new();
-            let mut collect_victim = |pos: Pos3, grid: &OccupancyGrid| {
+            let mut collect_victim = |pos: Pos3, grid: &G| {
                 if let Some(idx) = grid.index(pos) {
                     if let Some(other) = grid.net_at_index(idx) {
                         if other != net_id {
@@ -3891,7 +4041,7 @@ fn route_net_astar_attempt_inner(
             // arrival at z-1 straight-flat, so the boost-before-sink rule
             // below is always applicable. Only corridor sinks (failed nets'
             // high-min pins) pay this restriction.
-            if !grid.corridor_sinks.is_empty() && !(dx == 0 && dz == 1 && dy == 0) {
+            if !grid.base().corridor_sinks.is_empty() && !(dx == 0 && dz == 1 && dy == 0) {
                 let below = Pos3::new(next.x, next.y, next.z + 1);
                 // Owner-scoped mode: only the net that OWNS the corridor sink
                 // pays the one-way-entry restriction. Globally scoped (the
@@ -3900,7 +4050,7 @@ fn route_net_astar_attempt_inner(
                 // whole chip.
                 let applies = match grid.index(below) {
                     Some(bi) => {
-                        if grid.corridor_owned {
+                        if grid.base().corridor_owned {
                             grid.corridor_owner_bm(bi) == net_to_occ(net_id)
                         } else {
                             grid.corridor_bm(bi)
@@ -4123,7 +4273,7 @@ fn route_net_astar_attempt_inner(
             let boost_before_sink = at_straight_flat
                 && next == sink
                 && s - 1 < sink_min
-                && grid.corridor_sinks.contains(&sink);
+                && grid.base().corridor_sinks.contains(&sink);
             let place_repeater = at_straight_flat && (s <= 4 || boost_before_sink);
             let new_strength = if place_repeater {
                 MAX_SIGNAL_STRENGTH - 1
