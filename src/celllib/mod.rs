@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 pub mod seq;
 mod complex;
+pub mod comparator;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
@@ -98,11 +99,25 @@ pub struct CellLibrary {
 }
 
 impl CellLibrary {
+    /// Default library; comparator-based alternates are selected by env
+    /// (AGNI_CELL_XOR=cmp, AGNI_CELL_MUX=cmp), otherwise the classic cells.
     pub fn new() -> Self {
+        let on = |k: &str| std::env::var(k).map(|v| v == "cmp").unwrap_or(false);
+        Self::with_alternates(on("AGNI_CELL_XOR"), on("AGNI_CELL_MUX"))
+    }
+
+    pub fn with_alternates(xor_cmp: bool, mux_cmp: bool) -> Self {
         let mut lib = Self {
             cells: HashMap::new(),
         };
         lib.register_builtins();
+        if xor_cmp {
+            lib.cells.insert("$_XOR_".into(), comparator::xor_cmp());
+        }
+        if mux_cmp {
+            lib.cells.insert("$_MUX_".into(), comparator::mux_cmp());
+        }
+        lib.compute_port_models();
         lib
     }
 
@@ -122,7 +137,9 @@ impl CellLibrary {
         self.cells.insert("$_PROBE_".into(), probe_cell());
         seq::register(&mut self.cells);
         complex::register(&mut self.cells);
+    }
 
+    fn compute_port_models(&mut self) {
         // Fill in each port's electrical model from the cell's physical
         // wire geometry (see CellPort::min_strength / drive_strength).
         for def in self.cells.values_mut() {
@@ -136,6 +153,7 @@ impl CellLibrary {
                     }
                 }
             }
+            comparator::apply_port_overrides(def);
         }
         complex::finalize_drive(&mut self.cells, &complex::NAMES_ALL);
     }
@@ -727,5 +745,23 @@ mod strength_tests {
         }
         assert_eq!(port("$_XNOR_", "B").min_strength, 3);
         assert_eq!(port("$_OAI4_", "D").min_strength, 1);
+    }
+
+    /// Comparator alternates (AGNI_CELL_XOR/MUX=cmp): same derivation, plus
+    /// the MUX drive override (weakest source). Real-engine sweeps in
+    /// sim::mc::cmp_tests assert measured output >= these.
+    #[test]
+    fn port_strength_model_cmp() {
+        let lib = CellLibrary::with_alternates(true, true);
+        let port = |cell: &str, name: &str| -> CellPort {
+            lib.get(cell).unwrap().ports.iter().find(|p| p.name == name).unwrap().clone()
+        };
+        assert_eq!(port("$_XOR_", "Y").drive_strength, 15);
+        assert_eq!(port("$_XOR_", "A").min_strength, 2);
+        assert_eq!(port("$_XOR_", "B").min_strength, 2);
+        assert_eq!(port("$_MUX_", "Y").drive_strength, 9);
+        assert_eq!(port("$_MUX_", "A").min_strength, 1);
+        assert_eq!(port("$_MUX_", "S").min_strength, 2);
+        assert_eq!(port("$_MUX_", "B").min_strength, 4);
     }
 }
