@@ -1329,6 +1329,11 @@ pub fn route(
         );
     }
 
+    // spine skew balancing needs extra room north of the first row for the
+    // per-sink delay stubs (grid only grows when AGNI_SPINE_BALANCE=1)
+    if spine::enabled() && spine::balance_on() {
+        min_z -= 24;
+    }
     let bounds = GridBounds::new(min_x, max_x, min_z, max_z, config.routing_layers);
     let mut grid = OccupancyGrid::new(bounds);
     grid.log_layout();

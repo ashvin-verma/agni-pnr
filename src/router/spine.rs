@@ -33,6 +33,10 @@ pub(super) fn min_sinks() -> usize {
         .unwrap_or(200)
 }
 
+pub(super) fn balance_on() -> bool {
+    std::env::var("AGNI_SPINE_BALANCE").map(|v| v == "1").unwrap_or(false)
+}
+
 fn env_i32(k: &str, d: i32) -> i32 {
     std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d)
 }
@@ -173,6 +177,43 @@ pub(super) fn prewire(
     routes: &mut HashMap<NetId, Vec<RoutedPath>>,
     bounded_fallback: bool,
 ) -> Option<SpineReport> {
+    let bal = std::env::var("AGNI_SPINE_BALANCE").map(|v| v == "1").unwrap_or(false);
+    let mut m = 0;
+    if bal {
+        // dry run: skeleton only, to learn the tap-latency spread S
+        if let Some(r) = prewire_inner(grid, astar, ne, config, routes, bounded_fallback, 0, true) {
+            let sk = r.skew_max - r.skew_min;
+            let mut cells: Vec<Pos3> = Vec::new();
+            for p in routes.get(&ne.net_id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                cells.extend(p.cells.iter().copied());
+            }
+            rip_net(grid, routes, ne.net_id);
+            for c in cells {
+                let below = Pos3::new(c.x, c.y - 1, c.z);
+                if let Some(i) = grid.index(below) {
+                    if grid.occ(i) == SUPPORT_BLOCKER {
+                        grid.cells[i] &= !OCC_MASK;
+                    }
+                }
+            }
+            let cap = env_i32("AGNI_SPINE_STUB_MAX", 16);
+            m = (((sk as i32 + 3) + 2) / 3 + 1).min(cap);
+            log::info!("spine: net {} balance: tap spread {} ticks -> stub length {}", ne.net_id, sk, m);
+        }
+    }
+    prewire_inner(grid, astar, ne, config, routes, bounded_fallback, m, false)
+}
+
+fn prewire_inner(
+    grid: &mut OccupancyGrid,
+    astar: &mut AstarScratch,
+    ne: &NetEndpoints,
+    config: &RouterConfig,
+    routes: &mut HashMap<NetId, Vec<RoutedPath>>,
+    bounded_fallback: bool,
+    stub_m: i32,
+    skel_only: bool,
+) -> Option<SpineReport> {
     let t0 = std::time::Instant::now();
     let net = ne.net_id;
     let b = grid.bounds;
@@ -206,7 +247,7 @@ pub(super) fn prewire(
             }
         }
         first_z = *z;
-        clusters.push((z - 1 - ys - slack, mn, mx));
+        clusters.push((z - 1 - ys - slack - stub_m, mn, mx));
         z_cluster.insert(*z, clusters.len() - 1);
     }
     for c in clusters.iter_mut() {
@@ -218,12 +259,26 @@ pub(super) fn prewire(
     if (x_t - src.x).abs() < 3 {
         x_t = src.x + 3;
     }
+    if stub_m > 0 {
+        // stubs hang below every tap: keep the trunk column clear of them
+        let sx: HashSet<i32> = xs_all.iter().copied().collect();
+        while (-1..=1).any(|d| sx.contains(&(x_t + d))) || (x_t - src.x).abs() < 3 {
+            x_t += 1;
+        }
+    }
     // feeder row z_f: beside the source, ys+1 cells away from its pin
-    let z_f = if from_port {
+    let mut z_f = if from_port {
         (src.z - 1 - ys).max(b.z0 + 1)
     } else {
         (src.z + 1 + ys).min(b.max_z() - 1)
     };
+    // keep the feeder row clear of every branch row (>= 4 cells apart)
+    if clusters.iter().any(|c| (c.0 - z_f).abs() < 4) {
+        let zmin_b = clusters.iter().map(|c| c.0).min().unwrap();
+        let zmax_b = clusters.iter().map(|c| c.0).max().unwrap();
+        z_f = if from_port { zmin_b - 4 } else { zmax_b + 4 };
+        z_f = z_f.clamp(b.z0 + 1, b.max_z() - 1);
+    }
     let s0 = Pos3::new(src.x, ys, z_f);
     let j = Pos3::new(x_t, ys, z_f);
 
@@ -290,7 +345,9 @@ pub(super) fn prewire(
     for (p, _) in &ne.sinks {
         let zb = clusters[z_cluster[&p.z]].0.max(b.z0 + 1);
         let d = (p.x - x_t).signum();
-        if d != 0 && (p.x - x_t).abs() >= 2 {
+        if stub_m > 0 {
+            avoid.insert(Pos3::new(p.x, ys, zb));
+        } else if d != 0 && (p.x - x_t).abs() >= 2 {
             force.insert(Pos3::new(p.x - d, ys, zb));
         }
     }
@@ -356,6 +413,40 @@ pub(super) fn prewire(
         t0.elapsed().as_secs_f64()
     );
 
+    if skel_only {
+        let taps: HashSet<Pos3> = ne
+            .sinks
+            .iter()
+            .map(|(p, _)| Pos3::new(p.x, ys, clusters[z_cluster[&p.z]].0.max(b.z0 + 1)))
+            .collect();
+        let mut clone = routes[&net].clone();
+        let r = balance(&mut clone, src, &taps);
+        rep.skew_min = r.0;
+        rep.skew_max = r.1;
+        return Some(rep);
+    }
+    let mut stub_end: HashMap<Pos3, Pos3> = HashMap::new();
+    if stub_m > 0 {
+        let nofrc: HashSet<Pos3> = HashSet::new();
+        for (p, _) in &ne.sinks {
+            let zb = clusters[z_cluster[&p.z]].0.max(b.z0 + 1);
+            let tap = Pos3::new(p.x, ys, zb);
+            let e = Pos3::new(p.x, ys, zb + stub_m + 1);
+            let l = line(tap, e);
+            let mut frc: HashSet<Pos3> = l[1..l.len() - 1].iter().copied().collect();
+            frc.extend(nofrc.iter().copied());
+            let st = match t.strength_at.get(&tap) {
+                Some(v) => *v,
+                None => return fail(grid, routes, "tap not on branch"),
+            };
+            if !commit_line(grid, net, l, st, &HashSet::new(), &frc, 12, &mut t, routes) {
+                return fail(grid, routes, "stub");
+            }
+            stub_end.insert(*p, e);
+        }
+        t.seeds.retain(|c| !(stub_end.values().any(|e| e == c)) || true);
+    }
+
     // ---- drops ----
     let mut order: Vec<(Pos3, i32)> = ne.sinks.clone();
     order.sort_by_key(|(p, _)| (p.z, p.x));
@@ -370,7 +461,13 @@ pub(super) fn prewire(
         }
     }
     for &(sink, smin) in &order {
-        let own_seeds = &cl_seeds[z_cluster[&sink.z]];
+        let own_vec: Vec<Pos3>;
+        let own_seeds: &Vec<Pos3> = if stub_m > 0 {
+            own_vec = vec![stub_end[&sink]];
+            &own_vec
+        } else {
+            &cl_seeds[z_cluster[&sink.z]]
+        };
         match route_net_astar(
             grid,
             astar,
@@ -460,6 +557,16 @@ pub(super) fn prewire(
         }
     }
     rep.sinks = order.len();
+
+    // ---- optional skew balancing (AGNI_SPINE_BALANCE=1) ----
+    if std::env::var("AGNI_SPINE_BALANCE").map(|v| v == "1").unwrap_or(false) {
+        let sink_set: HashSet<Pos3> = ne.sinks.iter().map(|(p, _)| *p).collect();
+        let before = balance(routes.get_mut(&net).unwrap(), src, &sink_set);
+        log::info!(
+            "spine: net {} balance: arrival ticks min/max {}..{} (skew {}) -> {}..{} (skew {})",
+            net, before.0, before.1, before.1 - before.0, before.2, before.3, before.3 - before.2
+        );
+    }
 
     // ---- invariants (same checker as every other net) ----
     let paths = &routes[&net];
@@ -557,4 +664,93 @@ pub(super) fn prewire(
     }
     grid.freeze(net);
     Some(rep)
+}
+
+/// Equalize clock arrival across sinks by raising repeater delay settings
+/// (1..=4 redstone ticks each) top-down: every repeater is padded by the
+/// smallest remaining slack in its subtree, capped at +3. Returns
+/// (min_before, max_before, min_after, max_after) sink arrival ticks.
+fn balance(
+    paths: &mut Vec<RoutedPath>,
+    src: Pos3,
+    sinks: &HashSet<Pos3>,
+) -> (u32, u32, u32, u32) {
+    // tree: parent links in commit order (first path to reach a cell owns it)
+    let mut order: Vec<Pos3> = vec![src];
+    let mut parent: HashMap<Pos3, Pos3> = HashMap::new();
+    let mut known: HashSet<Pos3> = HashSet::new();
+    known.insert(src);
+    for p in paths.iter() {
+        for w in p.cells.windows(2) {
+            if known.insert(w[1]) {
+                parent.insert(w[1], w[0]);
+                order.push(w[1]);
+            }
+        }
+    }
+    let mut delay: HashMap<Pos3, u32> = HashMap::new();
+    for p in paths.iter() {
+        for r in &p.repeaters {
+            delay.insert(r.pos, r.delay as u32);
+        }
+    }
+    let lat_of = |delay: &HashMap<Pos3, u32>| {
+        let mut lat: HashMap<Pos3, u32> = HashMap::new();
+        lat.insert(src, 0);
+        for c in order.iter().skip(1) {
+            let l = lat[&parent[c]] + delay.get(c).copied().unwrap_or(0);
+            lat.insert(*c, l);
+        }
+        lat
+    };
+    let minmax = |lat: &HashMap<Pos3, u32>| {
+        let v: Vec<u32> = sinks.iter().filter_map(|s| lat.get(s).copied()).collect();
+        (*v.iter().min().unwrap_or(&0), *v.iter().max().unwrap_or(&0))
+    };
+    let lat0 = lat_of(&delay);
+    let (mn0, mx0) = minmax(&lat0);
+    // subtree minimum slack (reverse order: children before parents)
+    let mut sub: HashMap<Pos3, u32> = HashMap::new();
+    for c in order.iter().rev() {
+        let mut m = sub.get(c).copied().unwrap_or(u32::MAX);
+        if sinks.contains(c) {
+            m = m.min(mx0 - lat0[c]);
+        }
+        sub.insert(*c, m);
+        if let Some(pp) = parent.get(c) {
+            let e = sub.entry(*pp).or_insert(u32::MAX);
+            *e = (*e).min(m);
+        }
+    }
+    let mut cum: HashMap<Pos3, u32> = HashMap::new();
+    cum.insert(src, 0);
+    let mut pad: HashMap<Pos3, u32> = HashMap::new();
+    for c in order.iter().skip(1) {
+        let cp = cum[&parent[c]];
+        let mut cc = cp;
+        if delay.contains_key(c) {
+            let m = sub[c];
+            if m != u32::MAX {
+                let eff = m.saturating_sub(cp);
+                let pd = if std::env::var("AGNI_SPINE_NOPAD").is_ok() { 0 } else { eff.min(3) };
+                if pd > 0 {
+                    pad.insert(*c, pd);
+                    cc += pd;
+                }
+            }
+        }
+        cum.insert(*c, cc);
+    }
+    for p in paths.iter_mut() {
+        for r in p.repeaters.iter_mut() {
+            if let Some(pd) = pad.get(&r.pos) {
+                r.delay = (r.delay as u32 + pd).min(4) as u8;
+            }
+        }
+    }
+    for (c, d) in delay.iter_mut() {
+        *d += pad.get(c).copied().unwrap_or(0);
+    }
+    let (mn1, mx1) = minmax(&lat_of(&delay));
+    (mn0, mx0, mn1, mx1)
 }
