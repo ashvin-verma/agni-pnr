@@ -172,10 +172,67 @@ pub(super) fn net_retry() -> bool {
     *E.get_or_init(|| std::env::var("AGNI_NET_RETRY").map(|v| v == "1").unwrap_or(false))
 }
 
+/// Write-through view of the live grid that journals every cell word it
+/// changes, so a whole `route_net` can be rolled back exactly (support solids
+/// included, unlike `rip_net`). Reads go straight to the grid: full speed.
+struct JournalGrid<'a> {
+    g: &'a mut OccupancyGrid,
+    log: Vec<(usize, u32)>,
+}
+
+impl JournalGrid<'_> {
+    fn save(&mut self, pos: Pos3) {
+        if let Some(i) = self.g.bounds.index(pos) {
+            self.log.push((i, self.g.cells[i]));
+        }
+    }
+    fn rollback(&mut self) {
+        while let Some((i, w)) = self.log.pop() {
+            self.g.cells[i] = w;
+        }
+    }
+}
+
+impl GridView for JournalGrid<'_> {
+    #[inline(always)]
+    fn base(&self) -> &OccupancyGrid {
+        self.g
+    }
+    #[inline(always)]
+    fn word(&self, i: usize) -> u32 {
+        self.g.cells[i]
+    }
+    fn mark(&mut self, pos: Pos3, net_id: NetId) {
+        self.save(pos);
+        self.save(Pos3::new(pos.x, pos.y - 1, pos.z));
+        self.g.mark(pos, net_id);
+    }
+    fn mark_claim(&mut self, pos: Pos3, net_id: NetId) {
+        self.save(pos);
+        self.g.mark_claim(pos, net_id);
+    }
+}
+
+/// One journaled hard-pass `route_net`: (ok, paths, failed sinks).
+fn route_net_journaled(
+    j: &mut JournalGrid,
+    astar: &mut AstarScratch,
+    ne: &NetEndpoints,
+    config: &RouterConfig,
+    bounded_fallback: bool,
+) -> (bool, Vec<RoutedPath>, Vec<SinkFail>) {
+    DIAG_FAILS.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let mut r: HashMap<NetId, Vec<RoutedPath>> = HashMap::new();
+    let (ok, _) = route_net(j, astar, ne, config, &mut r, None, bounded_fallback);
+    let fails = DIAG_FAILS.with(|c| c.borrow_mut().take().unwrap_or_default());
+    (ok, r.remove(&ne.net_id).unwrap_or_default(), fails)
+}
+
 /// Hard-pass `route_net` on the live grid with the failed-sinks-first retry.
-/// Both attempts run on copy-on-write overlays of the live grid (exactly what
-/// a live search would see), so the retry is a transaction: the better one's
-/// op log is replayed, the other is dropped. Without AGNI_NET_RETRY, or for
+/// The first attempt is journaled; if it fails some sinks, it is rolled back
+/// and the net is re-routed with the failed sinks first. If that is not
+/// strictly better it is rolled back too and the first attempt is re-run
+/// (deterministic on the identical grid). Without AGNI_NET_RETRY, or for
 /// single-sink nets, this is plain `route_net`.
 pub(super) fn route_net_retrying(
     grid: &mut OccupancyGrid,
@@ -189,37 +246,38 @@ pub(super) fn route_net_retrying(
         return route_net(grid, astar, ne, config, routes, None, bounded_fallback).0;
     }
     let saved = DIAG_FAILS.with(|c| c.borrow_mut().take());
-    let mut best = speculate_net(grid, astar, ne, config, bounded_fallback);
-    if !best.ok && !best.fails.is_empty() {
+    let mut j = JournalGrid { g: grid, log: Vec::new() };
+    let (mut ok, mut paths, mut fails) =
+        route_net_journaled(&mut j, astar, ne, config, bounded_fallback);
+    if !ok && !fails.is_empty() {
         prof::add(&prof::RETRY_RUNS, 1);
-        let failed: HashSet<Pos3> = best.fails.iter().map(|f| f.sink).collect();
+        let n_first = fails.len();
+        let failed: HashSet<Pos3> = fails.iter().map(|f| f.sink).collect();
+        j.rollback();
         SINK_FIRST.with(|c| *c.borrow_mut() = Some(failed));
-        let second = speculate_net(grid, astar, ne, config, bounded_fallback);
+        let second = route_net_journaled(&mut j, astar, ne, config, bounded_fallback);
         SINK_FIRST.with(|c| *c.borrow_mut() = None);
-        if second.ok || second.fails.len() < best.fails.len() {
+        if second.0 || second.2.len() < n_first {
             prof::add(&prof::RETRY_WINS, 1);
-            if second.ok {
+            if second.0 {
                 prof::add(&prof::RETRY_FIXED, 1);
             }
-            best = second;
+            (ok, paths, fails) = second;
+        } else {
+            j.rollback();
+            (ok, paths, fails) = route_net_journaled(&mut j, astar, ne, config, bounded_fallback);
         }
     }
     DIAG_FAILS.with(|c| *c.borrow_mut() = saved);
-    for op in &best.ops {
-        match *op {
-            SpecOp::Mark(p) => grid.mark(p, ne.net_id),
-            SpecOp::Claim(p) => grid.mark_claim(p, ne.net_id),
-        }
-    }
-    if !best.paths.is_empty() {
-        routes.entry(ne.net_id).or_default().extend(best.paths);
+    if !paths.is_empty() {
+        routes.entry(ne.net_id).or_default().extend(paths);
     }
     DIAG_FAILS.with(|c| {
         if let Some(v) = c.borrow_mut().as_mut() {
-            v.extend(best.fails);
+            v.extend(fails);
         }
     });
-    best.ok
+    ok
 }
 
 /// Worker count. AGNI_THREADS overrides. Default: min(cpus/2, 8). Each
