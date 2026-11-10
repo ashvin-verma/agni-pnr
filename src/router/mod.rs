@@ -1282,6 +1282,30 @@ fn max_iter_override() -> Option<usize> {
     *E.get_or_init(|| std::env::var("AGNI_MAX_ITER").ok().and_then(|v| v.parse().ok()))
 }
 
+/// Hard-pass pop budget mode (AGNI_CAP_MODE): `window` (default) sizes the
+/// budget of a large-design hard-pass search to its window volume, clamped to
+/// [max_iterations, WINDOW_CAP_MAX]; `fixed` keeps the flat max_iterations.
+/// Measured (docs/routing_plan_long_nets.md 2.1): a successful long search
+/// pops ~1.06x its window volume, so a flat 2 M cap false-fails every window
+/// above 2 M cells ("itercap").
+fn cap_mode_window() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("AGNI_CAP_MODE").map(|v| v != "fixed").unwrap_or(true))
+}
+
+const WINDOW_CAP_MAX: usize = 32_000_000;
+
+/// AGNI_CAP_MULT: pops allowed per window cell in `window` cap mode. A
+/// search that floods its window also re-pops stale heap entries, so a
+/// failing-then-exhausting or late-succeeding search needs more than one pop
+/// per cell; at 1x the B0 benchmark still capped 46 attempts.
+fn cap_mult() -> usize {
+    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        std::env::var("AGNI_CAP_MULT").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1)
+    })
+}
+
 fn hard_band_forced() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("AGNI_HARD_BAND").map(|v| v != "0").unwrap_or(true))
@@ -4100,8 +4124,17 @@ fn route_net_astar_attempt_inner<G: GridView>(
     // is the price of a sound hard pass.
     // AGNI_MAX_ITER=<n> overrides the per-search pop budget (diagnostics:
     // picorv32's long top-stratum nets fail mostly on "itercap").
-    let iter_cap = max_iter_override().unwrap_or(config.max_iterations);
-    let _ = bounded_fallback;
+    let iter_cap = max_iter_override().unwrap_or_else(|| {
+        if bounded_fallback && soft_penalty.is_none() && cap_mode_window() {
+            let vol = (window.max_x - window.min_x + 1) as usize
+                * (window.max_y - window.min_y + 1) as usize
+                * (window.max_z - window.min_z + 1) as usize;
+            vol.saturating_mul(cap_mult())
+                .clamp(config.max_iterations, WINDOW_CAP_MAX.max(config.max_iterations))
+        } else {
+            config.max_iterations
+        }
+    });
     let mut open = BinaryHeap::new();
     // every grid read of this search stays within the window plus a
     // 1-cell neighbor margin (passability / headroom / support reads)
