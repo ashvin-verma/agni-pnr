@@ -1242,6 +1242,14 @@ pub(crate) mod prof {
     pub static STARVE_COMMIT: AtomicU64 = AtomicU64::new(0);
     pub static BOOST_ACC: AtomicU64 = AtomicU64::new(0);
     pub static BOOST_REJ: AtomicU64 = AtomicU64::new(0);
+    pub static GUIDE_RUNS: AtomicU64 = AtomicU64::new(0);
+    pub static GUIDE_POPS: AtomicU64 = AtomicU64::new(0);
+    pub static GUIDE_FOUND: AtomicU64 = AtomicU64::new(0);
+    pub static GUIDE_SEALED: AtomicU64 = AtomicU64::new(0);
+    pub static GUIDE_BUDGET: AtomicU64 = AtomicU64::new(0);
+    pub static TUBE_ATT: AtomicU64 = AtomicU64::new(0);
+    pub static TUBE_OK: AtomicU64 = AtomicU64::new(0);
+    pub static TUBE_POPS: AtomicU64 = AtomicU64::new(0);
     pub static POPS_BY_Y: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
     pub fn on() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1273,6 +1281,11 @@ pub(crate) mod prof {
             g(&S_WIN) as f64 / g(&S_CELLS).max(1) as f64,
             g(&F_CAP_ATT), g(&F_CAP_POPS), g(&F_EXH_ATT), g(&F_EXH_POPS), g(&F_WIN),
             by_y.join(",")
+        );
+        log::info!(
+            "PROF[{}] tube: guide runs={} pops={} found={} sealed={} budget={} | tube att={} ok={} pops={}",
+            tag, g(&GUIDE_RUNS), g(&GUIDE_POPS), g(&GUIDE_FOUND), g(&GUIDE_SEALED), g(&GUIDE_BUDGET),
+            g(&TUBE_ATT), g(&TUBE_OK), g(&TUBE_POPS)
         );
     }
 }
@@ -1318,6 +1331,256 @@ fn cap_mult() -> usize {
     *E.get_or_init(|| {
         std::env::var("AGNI_CAP_MULT").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1)
     })
+}
+
+/// Two-level (guide + tube) search, docs/routing_plan_long_nets.md change 2.
+/// AGNI_TUBE=1 enables it for hard-pass sinks on large designs whose nearest
+/// tree cell is at least AGNI_TUBE_MIN (96) cells away. AGNI_TUBE_TILE (8)
+/// is the x/z tile edge, AGNI_TUBE_DILATE (1) the first ladder rung's tile
+/// dilation (the second rung uses 3x that).
+#[derive(Clone, Copy)]
+struct TubeCfg {
+    on: bool,
+    min_dist: u32,
+    tile: i32,
+    dilate: i32,
+}
+
+fn tube_cfg() -> TubeCfg {
+    static E: std::sync::OnceLock<TubeCfg> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        let g = |k: &str, d: i64| -> i64 {
+            std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+        };
+        TubeCfg {
+            on: g("AGNI_TUBE", 0) == 1,
+            min_dist: g("AGNI_TUBE_MIN", 96).max(0) as u32,
+            tile: g("AGNI_TUBE_TILE", 8).max(1) as i32,
+            dilate: g("AGNI_TUBE_DILATE", 1).max(0) as i32,
+        }
+    })
+}
+
+/// x/z tile set (all y) that confines a detailed search to a tube around a
+/// guide path.
+struct TileMask {
+    tile: i32,
+    x0: i32,
+    z0: i32,
+    ntx: i32,
+    ntz: i32,
+    bits: Vec<u64>,
+    count: usize,
+}
+
+impl TileMask {
+    fn new(bounds: GridBounds, tile: i32) -> Self {
+        let ntx = (bounds.nx as i32 + tile - 1) / tile;
+        let ntz = (bounds.nz as i32 + tile - 1) / tile;
+        let n = (ntx as usize) * (ntz as usize);
+        Self { tile, x0: bounds.x0, z0: bounds.z0, ntx, ntz, bits: vec![0; n.div_ceil(64)], count: 0 }
+    }
+
+    #[inline]
+    fn tile_of(&self, x: i32, z: i32) -> (i32, i32) {
+        ((x - self.x0).div_euclid(self.tile), (z - self.z0).div_euclid(self.tile))
+    }
+
+    fn set(&mut self, tx: i32, tz: i32) {
+        if tx < 0 || tz < 0 || tx >= self.ntx || tz >= self.ntz {
+            return;
+        }
+        let i = (tz * self.ntx + tx) as usize;
+        let (w, b) = (i >> 6, 1u64 << (i & 63));
+        if self.bits[w] & b == 0 {
+            self.bits[w] |= b;
+            self.count += 1;
+        }
+    }
+
+    #[inline]
+    fn contains_xz(&self, x: i32, z: i32) -> bool {
+        let (tx, tz) = self.tile_of(x, z);
+        if tx < 0 || tz < 0 || tx >= self.ntx || tz >= self.ntz {
+            return false;
+        }
+        let i = (tz * self.ntx + tx) as usize;
+        self.bits[i >> 6] & (1u64 << (i & 63)) != 0
+    }
+
+    /// Tiles touched by `path`, dilated by `dilate` tiles (Chebyshev).
+    fn around_path(bounds: GridBounds, tile: i32, path: &[Pos3], dilate: i32) -> Self {
+        let mut m = Self::new(bounds, tile);
+        let mut last = (i32::MIN, i32::MIN);
+        for p in path {
+            let t = m.tile_of(p.x, p.z);
+            if t == last {
+                continue;
+            }
+            last = t;
+            for dz in -dilate..=dilate {
+                for dx in -dilate..=dilate {
+                    m.set(t.0 + dx, t.1 + dz);
+                }
+            }
+        }
+        m
+    }
+
+    /// Number of grid cells inside the tube (all y levels).
+    fn cells(&self, ny: usize) -> usize {
+        self.count * (self.tile * self.tile) as usize * ny
+    }
+}
+
+/// Outcome of the geometric guide search.
+enum Guide {
+    /// tree cell ... sink, legal under the path-independent rules
+    Found(Vec<Pos3>),
+    /// open set exhausted inside the limit window: no tree cell can reach
+    /// the sink there, so no detailed search in that window can either
+    Sealed,
+    /// pop budget hit
+    Budget,
+}
+
+/// Greedy guide search backwards from `sink` to the net's tree under the
+/// path-independent rules only (hard passability, staircase headroom,
+/// north-only pin entry) -- the expansion of `sink_pocket_sealed` with a
+/// heap, a 2 x Manhattan heuristic toward `target` and predecessors. There is
+/// no path-dependent state, so greedy order cannot lose reachability.
+/// A goal is any seed-eligible own tree cell (own wire in `strength_at`, not
+/// a repeater or input pin) or `target` itself.
+#[allow(clippy::too_many_arguments)]
+fn guide_path<G: GridView>(
+    grid: &mut G,
+    astar: &mut AstarScratch,
+    net_id: NetId,
+    sink: Pos3,
+    target: Pos3,
+    strength_at: &HashMap<Pos3, i32>,
+    tree_rep_dirs: &HashMap<Pos3, (i32, i32)>,
+    limit: SearchWindow,
+    budget: usize,
+    via_cost: u32,
+) -> Guide {
+    let epoch = astar.begin_epoch();
+    let mut open: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new(); // (f, g, idx)
+    let (mut bx0, mut bx1, mut bz0, mut bz1) = (sink.x, sink.x, sink.z, sink.z);
+    let Some(sink_idx) = grid.index(sink) else {
+        return Guide::Sealed;
+    };
+    for dy in -1..=1 {
+        let n = Pos3::new(sink.x, sink.y + dy, sink.z - 1);
+        if !limit.contains(n) || grid.passability(&n, net_id, 0, false, None).is_none() {
+            continue;
+        }
+        if let Some(idx) = grid.index(n) {
+            if astar.cost_at(idx, epoch) == u32::MAX {
+                astar.set(idx, epoch, 1, sink_idx as u32);
+                open.push(Reverse((1 + 2 * manhattan(&n, &target), 1, idx as u32)));
+            }
+        }
+    }
+    let is_goal = |grid: &G, p: Pos3, idx: usize| -> bool {
+        p == target
+            || (grid.is_wire(idx)
+                && grid.net_at_index(idx) == Some(net_id)
+                && !grid.cell_input_pin(idx)
+                && strength_at.contains_key(&p)
+                && !tree_rep_dirs.contains_key(&p))
+    };
+    let mut pops = 0usize;
+    let mut result = Guide::Sealed;
+    while let Some(Reverse((_, g, idx))) = open.pop() {
+        let idx = idx as usize;
+        if astar.is_closed(idx, epoch) {
+            continue;
+        }
+        astar.close(idx, epoch);
+        pops += 1;
+        if pops > budget {
+            result = Guide::Budget;
+            break;
+        }
+        let p = grid.pos_from_index(idx as u32);
+        bx0 = bx0.min(p.x);
+        bx1 = bx1.max(p.x);
+        bz0 = bz0.min(p.z);
+        bz1 = bz1.max(p.z);
+        if is_goal(grid, p, idx) {
+            // walk predecessors: p (tree) -> ... -> sink
+            let mut path = vec![p];
+            let mut cur = idx as u32;
+            while cur as usize != sink_idx {
+                cur = astar.came_from_at(cur as usize);
+                path.push(grid.pos_from_index(cur));
+            }
+            result = Guide::Found(path);
+            break;
+        }
+        for (dx, dy, dz) in [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+            (1, 1, 0),
+            (-1, 1, 0),
+            (0, 1, 1),
+            (0, 1, -1),
+            (1, -1, 0),
+            (-1, -1, 0),
+            (0, -1, 1),
+            (0, -1, -1),
+        ] {
+            let next = Pos3::new(p.x + dx, p.y + dy, p.z + dz);
+            if !limit.contains(next) {
+                continue;
+            }
+            let Some(nidx) = grid.index(next) else { continue };
+            if astar.is_closed(nidx, epoch) {
+                continue;
+            }
+            let ng = g + 1 + if dy != 0 { via_cost } else { 0 };
+            if ng >= astar.cost_at(nidx, epoch) {
+                continue;
+            }
+            if grid.passability(&next, net_id, 0, false, None).is_none() {
+                continue;
+            }
+            if dy != 0 {
+                let lower = if dy > 0 { p } else { next };
+                let head = Pos3::new(lower.x, lower.y + 1, lower.z);
+                match grid.index(head) {
+                    Some(hidx) => {
+                        if grid.occ(hidx) == CELL_BLOCKER
+                            || grid.occ(hidx) == SUPPORT_BLOCKER
+                            || grid.net_at_index(hidx).is_some_and(|o| o != net_id)
+                            || (grid.net_at_index(hidx) == Some(net_id) && !grid.claimed(hidx))
+                        {
+                            continue;
+                        }
+                    }
+                    None => continue,
+                }
+            }
+            astar.set(nidx, epoch, ng, idx as u32);
+            open.push(Reverse((ng + 2 * manhattan(&next, &target), ng, nidx as u32)));
+        }
+    }
+    // every read stays within the explored box plus the 1-cell neighbour
+    // margin (passability / headroom / support reads)
+    grid.note_read_rect(bx0 - 2, bx1 + 2, bz0 - 2, bz1 + 2);
+    if prof::on() {
+        prof::add(&prof::GUIDE_POPS, pops as u64);
+        prof::add(&prof::GUIDE_RUNS, 1);
+        match &result {
+            Guide::Found(_) => prof::add(&prof::GUIDE_FOUND, 1),
+            Guide::Sealed => prof::add(&prof::GUIDE_SEALED, 1),
+            Guide::Budget => prof::add(&prof::GUIDE_BUDGET, 1),
+        }
+    }
+    result
 }
 
 fn hard_band_forced() -> bool {
@@ -1984,6 +2247,7 @@ fn route_net<G: GridView>(
                 all_ok = false;
                 let reached = DIAG_SINK_REACHED.with(|c| c.get());
                 let reason = match DIAG_LAST_FAIL.with(|c| c.get()) {
+                    3 => "pocket",
                     2 => "itercap",
                     1 => "strength",
                     _ => "unreached",
@@ -3964,6 +4228,99 @@ fn route_net_astar<G: GridView>(
     let mut last_fail = FailReason::Exhausted(0, false);
     DIAG_SINK_REACHED.with(|c| c.set(0));
     DIAG_SINK_ROUTED.with(|c| c.set(false));
+
+    // Two-level search (AGNI_TUBE): a rule-free guide from the sink to the
+    // tree, then the unchanged detailed search confined to a tile tube around
+    // it (dilation d, then 3d), then the ordinary window ladder below.
+    let tc = tube_cfg();
+    if tc.on
+        && soft_penalty.is_none()
+        && bounded_fallback
+        && manhattan(&nearest, &sink) >= tc.min_dist
+    {
+        let bounds = grid.base().bounds;
+        let limit = SearchWindow::between(nearest, sink, WINDOW_MARGIN_LARGE, bounds);
+        let budget = 64 * manhattan(&nearest, &sink) as usize + 50_000;
+        match guide_path(
+            grid,
+            astar,
+            net_id,
+            sink,
+            nearest,
+            strength_at,
+            tree_rep_dirs,
+            limit,
+            budget,
+            config.via_penalty,
+        ) {
+            Guide::Sealed => {
+                // no tree cell reaches the sink inside the largest window
+                // the hard pass would try: every detailed attempt would
+                // exhaust. Record as a sealed pocket.
+                DIAG_LAST_FAIL.with(|c| c.set(3));
+                return None;
+            }
+            Guide::Budget => {}
+            Guide::Found(gpath) => {
+                let start = gpath[0];
+                let (mut x0, mut x1, mut z0, mut z1) = (start.x, start.x, start.z, start.z);
+                for p in &gpath {
+                    x0 = x0.min(p.x);
+                    x1 = x1.max(p.x);
+                    z0 = z0.min(p.z);
+                    z1 = z1.max(p.z);
+                }
+                let pad = tc.tile * (3 * tc.dilate + 1);
+                let window = SearchWindow {
+                    min_x: (x0 - pad).max(bounds.x0),
+                    max_x: (x1 + pad).min(bounds.max_x()),
+                    min_y: bounds.y0,
+                    max_y: bounds.max_y(),
+                    min_z: (z0 - pad).max(bounds.z0),
+                    max_z: (z1 + pad).min(bounds.max_z()),
+                };
+                for d in [tc.dilate, 3 * tc.dilate] {
+                    let mask = TileMask::around_path(bounds, tc.tile, &gpath, d);
+                    if prof::on() {
+                        prof::add(&prof::TUBE_ATT, 1);
+                    }
+                    let p0 = prof::POPS.load(std::sync::atomic::Ordering::Relaxed);
+                    let r = route_net_astar_attempt(
+                        grid,
+                        astar,
+                        net_id,
+                        seeds,
+                        strength_at,
+                        tree_rep_dirs,
+                        start,
+                        sink,
+                        sink_min,
+                        config,
+                        window,
+                        soft_penalty,
+                        bounded_fallback,
+                        Some(&mask),
+                    );
+                    if prof::on() {
+                        prof::add(
+                            &prof::TUBE_POPS,
+                            prof::POPS.load(std::sync::atomic::Ordering::Relaxed) - p0,
+                        );
+                    }
+                    match r {
+                        Ok(result) => {
+                            if prof::on() {
+                                prof::add(&prof::TUBE_OK, 1);
+                            }
+                            return Some(result);
+                        }
+                        Err(reason) => last_fail = reason,
+                    }
+                }
+            }
+        }
+    }
+
     for &margin in margins {
         let window = match margin {
             Some(margin) => SearchWindow::between(nearest, sink, margin, grid.base().bounds),
@@ -3984,6 +4341,7 @@ fn route_net_astar<G: GridView>(
             window,
             soft_penalty,
             bounded_fallback,
+            None,
         ) {
             Ok(result) => return Some(result),
             Err(reason) => {
@@ -4113,17 +4471,18 @@ fn route_net_astar_attempt<G: GridView>(
     window: SearchWindow,
     soft_penalty: Option<u32>,
     bounded_fallback: bool,
+    tube: Option<&TileMask>,
 ) -> Result<(RoutedPath, HashSet<NetId>), FailReason> {
     if !prof::on() {
         return route_net_astar_attempt_inner(
             grid, astar, net_id, seeds, strength_at, tree_rep_dirs, nearest_seed, sink,
-            sink_min, config, window, soft_penalty, bounded_fallback,
+            sink_min, config, window, soft_penalty, bounded_fallback, tube,
         );
     }
     let t = std::time::Instant::now();
     let r = route_net_astar_attempt_inner(
         grid, astar, net_id, seeds, strength_at, tree_rep_dirs, nearest_seed, sink,
-        sink_min, config, window, soft_penalty, bounded_fallback,
+        sink_min, config, window, soft_penalty, bounded_fallback, tube,
     );
     prof::add(&prof::ATTEMPT_NS, t.elapsed().as_nanos() as u64);
     prof::add(&prof::ATTEMPTS, 1);
@@ -4145,6 +4504,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
     window: SearchWindow,
     soft_penalty: Option<u32>,
     bounded_fallback: bool,
+    tube: Option<&TileMask>,
 ) -> Result<(RoutedPath, HashSet<NetId>), FailReason> {
     // NOTE: a length-proportional hard-pass budget (200x(L+32)) was tried
     // here to kill failed-net window exhaustions; it cut the hard pass 2.2x
@@ -4156,9 +4516,14 @@ fn route_net_astar_attempt_inner<G: GridView>(
     // picorv32's long top-stratum nets fail mostly on "itercap").
     let iter_cap = max_iter_override().unwrap_or_else(|| {
         if bounded_fallback && soft_penalty.is_none() && cap_mode_window() {
-            let vol = (window.max_x - window.min_x + 1) as usize
-                * (window.max_y - window.min_y + 1) as usize
-                * (window.max_z - window.min_z + 1) as usize;
+            let vol = match tube {
+                Some(t) => t.cells(window.max_y as usize - window.min_y as usize + 1),
+                None => {
+                    (window.max_x - window.min_x + 1) as usize
+                        * (window.max_y - window.min_y + 1) as usize
+                        * (window.max_z - window.min_z + 1) as usize
+                }
+            };
             vol.saturating_mul(cap_mult())
                 .clamp(config.max_iterations, WINDOW_CAP_MAX.max(config.max_iterations))
         } else {
@@ -4224,7 +4589,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
         }
     };
     for &seed in seeds {
-        if window.contains(seed) {
+        if window.contains(seed) && tube.is_none_or(|t| t.contains_xz(seed.x, seed.z)) {
             push_seed(seed, &mut open, astar, &mut band);
         }
     }
@@ -4480,6 +4845,11 @@ fn route_net_astar_attempt_inner<G: GridView>(
 
             if !window.contains(next) {
                 continue;
+            }
+            if let Some(t) = tube {
+                if !t.contains_xz(next.x, next.z) {
+                    continue;
+                }
             }
 
             // Exact early-out: every filter below is a pure `continue`, and
