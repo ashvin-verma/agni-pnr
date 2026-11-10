@@ -1342,13 +1342,13 @@ fn band_enabled() -> bool {
     *E.get_or_init(|| std::env::var("AGNI_BAND").map(|v| v != "0").unwrap_or(true))
 }
 
-/// AGNI_SINK_BOOST (=1 enables): on large designs (bounded_fallback) accept
+/// AGNI_SINK_BOOST (default on, =0 disables): on large designs (bounded_fallback) accept
 /// a sink arrival below the pin minimum when a repeater on the path's most
 /// recent straight-flat site would deliver it (docs/routing_plan_long_nets.md
 /// change 3).
 fn sink_boost_enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_SINK_BOOST").map(|v| v == "1").unwrap_or(false))
+    *E.get_or_init(|| std::env::var("AGNI_SINK_BOOST").map(|v| v != "0").unwrap_or(true))
 }
 
 /// AGNI_FULL_STATE_RETRY=1 (change 4b): a hard-pass sink on a large design
