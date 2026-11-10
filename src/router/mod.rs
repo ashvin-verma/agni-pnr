@@ -1250,6 +1250,11 @@ fn band_enabled() -> bool {
     *E.get_or_init(|| std::env::var("AGNI_BAND").map(|v| v != "0").unwrap_or(true))
 }
 
+fn max_iter_override() -> Option<usize> {
+    static E: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("AGNI_MAX_ITER").ok().and_then(|v| v.parse().ok()))
+}
+
 fn hard_band_forced() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("AGNI_HARD_BAND").map(|v| v != "0").unwrap_or(true))
@@ -3984,7 +3989,9 @@ fn route_net_astar_attempt_inner<G: GridView>(
     // claim-dense grid makes even successful searches explore ~1000 pops
     // per path cell), tripling the negotiation load. Reverted — exhaustion
     // is the price of a sound hard pass.
-    let iter_cap = config.max_iterations;
+    // AGNI_MAX_ITER=<n> overrides the per-search pop budget (diagnostics:
+    // picorv32's long top-stratum nets fail mostly on "itercap").
+    let iter_cap = max_iter_override().unwrap_or(config.max_iterations);
     let _ = bounded_fallback;
     let mut open = BinaryHeap::new();
     // every grid read of this search stays within the window plus a
