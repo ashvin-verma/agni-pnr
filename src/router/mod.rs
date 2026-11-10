@@ -1344,7 +1344,7 @@ fn cap_mult() -> usize {
 }
 
 /// Two-level (guide + tube) search, docs/routing_plan_long_nets.md change 2.
-/// AGNI_TUBE=1 enables it for hard-pass sinks on large designs whose nearest
+/// On by default (AGNI_TUBE=0 disables) for hard-pass sinks on large designs whose nearest
 /// tree cell is at least AGNI_TUBE_MIN (96) cells away. AGNI_TUBE_TILE (8)
 /// is the x/z tile edge, AGNI_TUBE_DILATE (1) the first ladder rung's tile
 /// dilation (the second rung uses 3x that).
@@ -1363,7 +1363,7 @@ fn tube_cfg() -> TubeCfg {
             std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
         };
         TubeCfg {
-            on: g("AGNI_TUBE", 0) == 1,
+            on: g("AGNI_TUBE", 1) == 1,
             min_dist: g("AGNI_TUBE_MIN", 96).max(0) as u32,
             tile: g("AGNI_TUBE_TILE", 8).max(1) as i32,
             dilate: g("AGNI_TUBE_DILATE", 1).max(0) as i32,
