@@ -1260,6 +1260,9 @@ pub(crate) mod prof {
     pub static TUBE_ATT: AtomicU64 = AtomicU64::new(0);
     pub static TUBE_OK: AtomicU64 = AtomicU64::new(0);
     pub static TUBE_POPS: AtomicU64 = AtomicU64::new(0);
+    pub static RETRY_RUNS: AtomicU64 = AtomicU64::new(0);
+    pub static RETRY_WINS: AtomicU64 = AtomicU64::new(0);
+    pub static RETRY_FIXED: AtomicU64 = AtomicU64::new(0);
     pub static POPS_BY_Y: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
     pub fn on() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2227,6 +2230,13 @@ fn route_net<G: GridView>(
 
     let mut sinks: Vec<(Pos3, i32)> = ne.sinks.clone();
     sinks.sort_by_key(|(s, _)| manhattan(&ne.source, s));
+    // failed-sinks-first retry (AGNI_NET_RETRY): the previous attempt's
+    // failed sinks go first, the rest keep their distance order
+    SINK_FIRST.with(|c| {
+        if let Some(first) = c.borrow().as_ref() {
+            sinks.sort_by_key(|(s, _)| (!first.contains(s), manhattan(&ne.source, s)));
+        }
+    });
 
     // True per-cell signal strength of the net's routed tree. A fresh pin
     // delivers its celldef-computed drive strength (15 beside a torch, 13
@@ -2692,13 +2702,12 @@ fn route_with_negotiation(
         );
     } else {
         for &idx in &hard_order {
-            let (ok, _) = route_net(
+            let ok = par::route_net_retrying(
                 grid,
                 astar,
                 &net_endpoints[idx],
                 config,
                 &mut routes,
-                None,
                 bounded_fallback,
             );
             hard_done(idx, ok);
@@ -2719,6 +2728,12 @@ fn route_with_negotiation(
             prof::STARVE_COMMIT.load(Relaxed),
             prof::BOOST_ACC.load(Relaxed),
             prof::BOOST_REJ.load(Relaxed),
+        );
+        log::info!(
+            "hard pass retry: {} failed-sinks-first retries, {} improved, {} fully fixed",
+            prof::RETRY_RUNS.load(Relaxed),
+            prof::RETRY_WINS.load(Relaxed),
+            prof::RETRY_FIXED.load(Relaxed),
         );
     }
     log_stratum_table("hard pass", net_endpoints, &attempt, &fully_routed);
@@ -4009,6 +4024,9 @@ impl PartialOrd for AstarNode {
 }
 
 thread_local! {
+    /// Sinks route_net must route first (failed-sinks-first retry, change 4a).
+    static SINK_FIRST: std::cell::RefCell<Option<HashSet<Pos3>>> =
+        const { std::cell::RefCell::new(None) };
     /// diagnostic: max (strength+1) at which the sink cell was reached but
     /// strength-pruned during the current attempt (0 = never reached & pruned)
     static DIAG_SINK_REACHED: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };

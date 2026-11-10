@@ -164,6 +164,64 @@ fn speculate_net(
     }
 }
 
+/// AGNI_NET_RETRY=1 (docs/routing_plan_long_nets.md change 4a): a multi-sink
+/// net that fails some sinks in the hard pass is re-searched with its failed
+/// sinks first; the attempt with fewer failed sinks is committed.
+pub(super) fn net_retry() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("AGNI_NET_RETRY").map(|v| v == "1").unwrap_or(false))
+}
+
+/// Hard-pass `route_net` on the live grid with the failed-sinks-first retry.
+/// Both attempts run on copy-on-write overlays of the live grid (exactly what
+/// a live search would see), so the retry is a transaction: the better one's
+/// op log is replayed, the other is dropped. Without AGNI_NET_RETRY, or for
+/// single-sink nets, this is plain `route_net`.
+pub(super) fn route_net_retrying(
+    grid: &mut OccupancyGrid,
+    astar: &mut AstarScratch,
+    ne: &NetEndpoints,
+    config: &RouterConfig,
+    routes: &mut HashMap<NetId, Vec<RoutedPath>>,
+    bounded_fallback: bool,
+) -> bool {
+    if !net_retry() || !bounded_fallback || ne.sinks.len() < 2 {
+        return route_net(grid, astar, ne, config, routes, None, bounded_fallback).0;
+    }
+    let saved = DIAG_FAILS.with(|c| c.borrow_mut().take());
+    let mut best = speculate_net(grid, astar, ne, config, bounded_fallback);
+    if !best.ok && !best.fails.is_empty() {
+        prof::add(&prof::RETRY_RUNS, 1);
+        let failed: HashSet<Pos3> = best.fails.iter().map(|f| f.sink).collect();
+        SINK_FIRST.with(|c| *c.borrow_mut() = Some(failed));
+        let second = speculate_net(grid, astar, ne, config, bounded_fallback);
+        SINK_FIRST.with(|c| *c.borrow_mut() = None);
+        if second.ok || second.fails.len() < best.fails.len() {
+            prof::add(&prof::RETRY_WINS, 1);
+            if second.ok {
+                prof::add(&prof::RETRY_FIXED, 1);
+            }
+            best = second;
+        }
+    }
+    DIAG_FAILS.with(|c| *c.borrow_mut() = saved);
+    for op in &best.ops {
+        match *op {
+            SpecOp::Mark(p) => grid.mark(p, ne.net_id),
+            SpecOp::Claim(p) => grid.mark_claim(p, ne.net_id),
+        }
+    }
+    if !best.paths.is_empty() {
+        routes.entry(ne.net_id).or_default().extend(best.paths);
+    }
+    DIAG_FAILS.with(|c| {
+        if let Some(v) = c.borrow_mut().as_mut() {
+            v.extend(best.fails);
+        }
+    });
+    best.ok
+}
+
 /// Worker count. AGNI_THREADS overrides. Default: min(cpus/2, 8). Each
 /// worker's `AstarScratch` is pooled per search (a few MB, proportional to one
 /// search's footprint, not the chip), so memory no longer limits the count;
@@ -325,7 +383,12 @@ pub(super) fn route_hard_pass(
             };
             let before = routes.get(&ne.net_id).map(|v| v.len()).unwrap_or(0);
             let ok;
-            if valid && !verify {
+            // a failed multi-sink speculation goes through the live retry
+            let retry = net_retry()
+                && bounded_fallback
+                && ne.sinks.len() > 1
+                && spec.as_ref().is_some_and(|r| !r.ok);
+            if valid && !verify && !retry {
                 let r = spec.unwrap();
                 hits += 1;
                 for op in &r.ops {
@@ -350,9 +413,7 @@ pub(super) fn route_hard_pass(
                 });
                 ok = r.ok;
             } else {
-                let (live_ok, _) =
-                    route_net(grid, astar, ne, config, routes, None, bounded_fallback);
-                ok = live_ok;
+                ok = route_net_retrying(grid, astar, ne, config, routes, bounded_fallback);
                 if let Some(paths) = routes.get(&ne.net_id) {
                     for p in &paths[before..] {
                         for c in p.cells.iter().chain(p.claims.iter()) {
@@ -360,7 +421,7 @@ pub(super) fn route_hard_pass(
                         }
                     }
                 }
-                if valid {
+                if valid && verify {
                     // AGNI_PAR_VERIFY: the speculative result must equal live
                     let r = spec.unwrap();
                     hits += 1;
