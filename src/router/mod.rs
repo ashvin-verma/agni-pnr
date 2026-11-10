@@ -503,6 +503,16 @@ trait GridView {
     /// No-op for the live grid.
     #[inline(always)]
     fn note_read_rect(&mut self, _x0: i32, _x1: i32, _z0: i32, _z1: i32) {}
+    /// Whether this view wants tube reads declared as tile sets
+    /// (`note_read_tiles`) instead of bounding rectangles.
+    #[inline(always)]
+    fn tile_reads(&self) -> bool {
+        false
+    }
+    /// Declare that the search reads cells only inside these x/z tiles (all
+    /// y). Callers include the neighbour margin (one tile of dilation).
+    #[inline(always)]
+    fn note_read_tiles(&mut self, _m: TileMask) {}
 
     #[inline(always)]
     fn index(&self, pos: Pos3) -> Option<usize> {
@@ -1363,6 +1373,7 @@ fn tube_cfg() -> TubeCfg {
 
 /// x/z tile set (all y) that confines a detailed search to a tube around a
 /// guide path.
+#[derive(Clone)]
 struct TileMask {
     tile: i32,
     x0: i32,
@@ -1421,6 +1432,25 @@ impl TileMask {
             for dz in -dilate..=dilate {
                 for dx in -dilate..=dilate {
                     m.set(t.0 + dx, t.1 + dz);
+                }
+            }
+        }
+        m
+    }
+
+    /// Copy with every set tile dilated by `d` tiles (Chebyshev).
+    fn dilated(&self, d: i32) -> Self {
+        let mut m = Self { bits: vec![0; self.bits.len()], count: 0, ..*self };
+        for tz in 0..self.ntz {
+            for tx in 0..self.ntx {
+                let i = (tz * self.ntx + tx) as usize;
+                if self.bits[i >> 6] & (1u64 << (i & 63)) == 0 {
+                    continue;
+                }
+                for dz in -d..=d {
+                    for dx in -d..=d {
+                        m.set(tx + dx, tz + dz);
+                    }
                 }
             }
         }
@@ -1492,6 +1522,15 @@ fn guide_path<G: GridView>(
     };
     let mut pops = 0usize;
     let mut result = Guide::Sealed;
+    let tile_reads = grid.tile_reads();
+    let mut read_tiles = if tile_reads {
+        let mut m = TileMask::new(grid.base().bounds, tube_cfg().tile);
+        let t = m.tile_of(sink.x, sink.z);
+        m.set(t.0, t.1);
+        Some(m)
+    } else {
+        None
+    };
     while let Some(Reverse((_, g, idx))) = open.pop() {
         let idx = idx as usize;
         if astar.is_closed(idx, epoch) {
@@ -1504,6 +1543,10 @@ fn guide_path<G: GridView>(
             break;
         }
         let p = grid.pos_from_index(idx as u32);
+        if let Some(m) = read_tiles.as_mut() {
+            let t = m.tile_of(p.x, p.z);
+            m.set(t.0, t.1);
+        }
         bx0 = bx0.min(p.x);
         bx1 = bx1.max(p.x);
         bz0 = bz0.min(p.z);
@@ -1568,9 +1611,12 @@ fn guide_path<G: GridView>(
             open.push(Reverse((ng + 2 * manhattan(&next, &target), ng, nidx as u32)));
         }
     }
-    // every read stays within the explored box plus the 1-cell neighbour
-    // margin (passability / headroom / support reads)
-    grid.note_read_rect(bx0 - 2, bx1 + 2, bz0 - 2, bz1 + 2);
+    // every read stays within the explored cells plus a 2-cell neighbour
+    // margin (passability of a neighbour reads its own neighbours)
+    match read_tiles {
+        Some(m) => grid.note_read_tiles(m.dilated(1)),
+        None => grid.note_read_rect(bx0 - 2, bx1 + 2, bz0 - 2, bz1 + 2),
+    }
     if prof::on() {
         prof::add(&prof::GUIDE_POPS, pops as u64);
         prof::add(&prof::GUIDE_RUNS, 1);
@@ -4533,13 +4579,17 @@ fn route_net_astar_attempt_inner<G: GridView>(
     let sink_boost = bounded_fallback && sink_boost_enabled();
     let mut open = BinaryHeap::new();
     // every grid read of this search stays within the window plus a
-    // 1-cell neighbor margin (passability / headroom / support reads)
-    grid.note_read_rect(
-        window.min_x - 1,
-        window.max_x + 1,
-        window.min_z - 1,
-        window.max_z + 1,
-    );
+    // 1-cell neighbor margin (passability / headroom / support reads); a tube
+    // search stays within its tiles plus that margin (one tile of dilation)
+    match tube {
+        Some(t) if grid.tile_reads() => grid.note_read_tiles(t.dilated(1)),
+        _ => grid.note_read_rect(
+            window.min_x - 1,
+            window.max_x + 1,
+            window.min_z - 1,
+            window.max_z + 1,
+        ),
+    }
     let epoch = astar.begin_epoch();
     let Some(sink_idx) = grid.index(sink) else {
         return Err(FailReason::Exhausted(0, false));

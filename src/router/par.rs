@@ -49,6 +49,9 @@ pub(super) struct SpecGrid<'a> {
     ops: Vec<SpecOp>,
     /// inclusive x/z rectangle covering every cell this search may read
     rect: [i32; 4],
+    /// tube searches' read tiles (AGNI_SPEC_TILES=1); reads = rect + tiles
+    tiles: Vec<TileMask>,
+    tile_mode: bool,
 }
 
 impl<'a> SpecGrid<'a> {
@@ -58,6 +61,8 @@ impl<'a> SpecGrid<'a> {
             ov: HashMap::default(),
             ops: Vec::new(),
             rect: [i32::MAX, i32::MIN, i32::MAX, i32::MIN],
+            tiles: Vec::new(),
+            tile_mode: spec_tiles(),
         }
     }
 }
@@ -111,6 +116,20 @@ impl GridView for SpecGrid<'_> {
         self.rect[2] = self.rect[2].min(z0);
         self.rect[3] = self.rect[3].max(z1);
     }
+    fn tile_reads(&self) -> bool {
+        self.tile_mode
+    }
+    fn note_read_tiles(&mut self, m: TileMask) {
+        self.tiles.push(m);
+    }
+}
+
+/// AGNI_SPEC_TILES=1: tube searches record their reads as tile sets, so a
+/// long net's speculation conflicts only with writes inside its tube, and
+/// long nets become eligible for speculation by estimated tube volume.
+fn spec_tiles() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("AGNI_SPEC_TILES").map(|v| v == "1").unwrap_or(false))
 }
 
 pub(super) struct SpecResult {
@@ -118,6 +137,7 @@ pub(super) struct SpecResult {
     paths: Vec<RoutedPath>,
     ops: Vec<SpecOp>,
     rect: [i32; 4],
+    tiles: Vec<TileMask>,
     fails: Vec<SinkFail>,
 }
 
@@ -139,6 +159,7 @@ fn speculate_net(
         paths: routes.remove(&ne.net_id).unwrap_or_default(),
         ops: g.ops,
         rect: g.rect,
+        tiles: g.tiles,
         fails,
     }
 }
@@ -173,7 +194,32 @@ fn spec_eligible(grid: &OccupancyGrid, ne: &NetEndpoints) -> bool {
     let m = WINDOW_MARGIN_LARGE as i64;
     let dx = (x1 - x0) as i64 + 2 * m + 1;
     let dz = (z1 - z0) as i64 + 2 * m + 1;
-    dx * dz * grid.bounds.ny as i64 <= 6_000_000
+    let ny = grid.bounds.ny as i64;
+    if dx * dz * ny <= 6_000_000 {
+        return true;
+    }
+    let tc = tube_cfg();
+    if !(spec_tiles() && tc.on) {
+        return false;
+    }
+    // estimated read volume with tubes: long sinks read a tube of
+    // (2*dilate+1) tiles across along their length, short ones a margin-16
+    // window (distances measured from the source: an upper bound for the
+    // nearest-tree distance the router actually uses)
+    let (t, w) = (tc.tile as i64, 2 * tc.dilate as i64 + 1);
+    let ms = WINDOW_MARGIN_SMALL as i64;
+    let mut est = 0i64;
+    for (s, _) in &ne.sinks {
+        let d = manhattan(&ne.source, s) as i64;
+        if d >= tc.min_dist as i64 {
+            est += (d / t + 1 + 2 * tc.dilate as i64) * w * t * t * ny;
+        } else {
+            let ddx = (s.x - ne.source.x).abs() as i64 + 2 * ms + 1;
+            let ddz = (s.z - ne.source.z).abs() as i64 + 2 * ms + 1;
+            est += ddx * ddz * ny;
+        }
+    }
+    est <= 6_000_000
 }
 
 /// Hard pass over `order` (net indices in routing order). Bit-identical to
@@ -268,7 +314,8 @@ pub(super) fn route_hard_pass(
                 }
                 Some(r) => {
                     let hit = written.iter().any(|&(x, z)| {
-                        x >= r.rect[0] && x <= r.rect[1] && z >= r.rect[2] && z <= r.rect[3]
+                        (x >= r.rect[0] && x <= r.rect[1] && z >= r.rect[2] && z <= r.rect[3])
+                            || r.tiles.iter().any(|m| m.contains_xz(x, z))
                     });
                     if hit {
                         conflicts += 1;
