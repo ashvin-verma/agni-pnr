@@ -1223,6 +1223,21 @@ pub(crate) mod prof {
     pub static WINDOW_NS: AtomicU64 = AtomicU64::new(0);
     pub static SNAP_NS: AtomicU64 = AtomicU64::new(0);
     pub static SNAPS: AtomicU64 = AtomicU64::new(0);
+    // --- research instrumentation (AGNI_PROF=1): A* search anatomy ---
+    pub static S_ATT: AtomicU64 = AtomicU64::new(0); // successful attempts
+    pub static S_POPS: AtomicU64 = AtomicU64::new(0); // pops in successful attempts
+    pub static S_CELLS: AtomicU64 = AtomicU64::new(0); // path cells found
+    pub static S_G: AtomicU64 = AtomicU64::new(0); // sum of path cost g
+    pub static S_H0: AtomicU64 = AtomicU64::new(0); // sum of manhattan(nearest, sink)
+    pub static S_BENDS: AtomicU64 = AtomicU64::new(0);
+    pub static S_VIAS: AtomicU64 = AtomicU64::new(0);
+    pub static S_WIN: AtomicU64 = AtomicU64::new(0); // sum of window volumes
+    pub static F_CAP_POPS: AtomicU64 = AtomicU64::new(0);
+    pub static F_CAP_ATT: AtomicU64 = AtomicU64::new(0);
+    pub static F_EXH_POPS: AtomicU64 = AtomicU64::new(0);
+    pub static F_EXH_ATT: AtomicU64 = AtomicU64::new(0);
+    pub static F_WIN: AtomicU64 = AtomicU64::new(0);
+    pub static POPS_BY_Y: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
     pub fn on() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *E.get_or_init(|| std::env::var("AGNI_PROF").map(|v| v == "1").unwrap_or(false))
@@ -1241,6 +1256,18 @@ pub(crate) mod prof {
             g(&ATTEMPT_NS) as f64 / 1e9, g(&POCKET_NS) as f64 / 1e9, g(&ROUTE_NET_NS) as f64 / 1e9,
             g(&RIPCLAIM_NS) as f64 / 1e9, g(&VICTIM_NS) as f64 / 1e9, g(&WINDOW_NS) as f64 / 1e9,
             g(&SNAP_NS) as f64 / 1e9, g(&SNAPS)
+        );
+        let by_y: Vec<String> = POPS_BY_Y.iter().map(|c| c.load(Relaxed).to_string()).collect();
+        log::info!(
+            "PROF[{}] astar: bends/100cells={:.1} vias/100cells={:.1} succ att={} pops={} cells={} pops/cell={:.1} g/h0={:.3} len/h0={:.3} win/cells={:.1} | cap att={} pops={} | exh att={} pops={} fail_win={} | pops_by_y(y0=-4)=[{}]",
+            tag, 100.0 * g(&S_BENDS) as f64 / g(&S_CELLS).max(1) as f64, 100.0 * g(&S_VIAS) as f64 / g(&S_CELLS).max(1) as f64,
+            g(&S_ATT), g(&S_POPS), g(&S_CELLS),
+            g(&S_POPS) as f64 / g(&S_CELLS).max(1) as f64,
+            g(&S_G) as f64 / g(&S_H0).max(1) as f64,
+            g(&S_CELLS) as f64 / g(&S_H0).max(1) as f64,
+            g(&S_WIN) as f64 / g(&S_CELLS).max(1) as f64,
+            g(&F_CAP_ATT), g(&F_CAP_POPS), g(&F_EXH_ATT), g(&F_EXH_POPS), g(&F_WIN),
+            by_y.join(",")
         );
     }
 }
@@ -1923,6 +1950,15 @@ fn route_net<G: GridView>(
                     1 => "strength",
                     _ => "unreached",
                 };
+                if prof::on() && soft_penalty.is_none() {
+                    let nearest = net_cells.iter().map(|c| manhattan(c, &sink)).min().unwrap_or(0);
+                    let (out, n) = diag_sink_flood(grid, astar, ne.net_id, sink, 64);
+                    log::info!(
+                        "SINKFAIL net {} sink {:?} min {} reason {} reached {} tree_cells {} nearest_tree {} revflood64={} cells={}",
+                        ne.net_id, sink, sink_min, reason, reached.saturating_sub(1), net_cells.len(), nearest,
+                        match out { 0 => "sealed", 1 => "hits-own-tree", _ => "escapes" }, n
+                    );
+                }
                 // reached encodes (strength+1); recover the arrival strength
                 diag_record_fail(ne.net_id, sink, sink_min, reason, reached.saturating_sub(1));
             }
@@ -2326,6 +2362,7 @@ fn route_with_negotiation(
         net_endpoints.len(),
         attempted_total
     );
+    prof::dump("hard-end");
     log_stratum_table("hard pass", net_endpoints, &attempt, &fully_routed);
     let hard_fail_count = hard_fail_loaded.unwrap_or(queue.len());
     if hard_fail_loaded.is_none() {
@@ -3653,6 +3690,7 @@ fn weighted_h(a: &Pos3, b: &Pos3) -> u32 {
 
 
 
+
 #[allow(clippy::too_many_arguments)]
 /// Fast negative filter for the hard pass on large designs: reverse
 /// reachability flood from `sink` under the direction-symmetric physical
@@ -3757,6 +3795,77 @@ fn sink_pocket_sealed<G: GridView>(
     }
 
     true // flood exhausted inside the ball: sink is sealed
+}
+
+/// Research diagnostic: the reverse flood of `sink_pocket_sealed` with a
+/// caller-chosen radius. Returns (0 sealed | 1 reached own tree | 2 escaped
+/// the ball, cells flooded).
+fn diag_sink_flood<G: GridView>(
+    grid: &mut G,
+    astar: &mut AstarScratch,
+    net_id: NetId,
+    sink: Pos3,
+    radius: i32,
+) -> (u8, usize) {
+    grid.note_read_rect(sink.x - radius - 2, sink.x + radius + 2, sink.z - radius - 2, sink.z + radius + 2);
+    let epoch = astar.begin_epoch();
+    let mut stack: Vec<Pos3> = Vec::new();
+    let mut n = 0usize;
+    for dy in -1..=1 {
+        let p = Pos3::new(sink.x, sink.y + dy, sink.z - 1);
+        if grid.passability(&p, net_id, 0, false, None).is_some() {
+            if let Some(idx) = grid.index(p) {
+                if !astar.is_closed(idx, epoch) {
+                    astar.close(idx, epoch);
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    while let Some(p) = stack.pop() {
+        n += 1;
+        if (p.x - sink.x).abs() > radius || (p.z - sink.z).abs() > radius {
+            return (2, n);
+        }
+        if let Some(idx) = grid.index(p) {
+            if grid.is_wire(idx) && grid.net_at_index(idx) == Some(net_id) {
+                return (1, n);
+            }
+        }
+        for (dx, dy, dz) in [
+            (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1),
+            (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1),
+            (1, -1, 0), (-1, -1, 0), (0, -1, 1), (0, -1, -1),
+        ] {
+            let next = Pos3::new(p.x + dx, p.y + dy, p.z + dz);
+            let Some(idx) = grid.index(next) else { continue };
+            if astar.is_closed(idx, epoch) {
+                continue;
+            }
+            if grid.passability(&next, net_id, 0, false, None).is_none() {
+                continue;
+            }
+            if dy != 0 {
+                let lower = if dy > 0 { p } else { next };
+                let head = Pos3::new(lower.x, lower.y + 1, lower.z);
+                match grid.index(head) {
+                    Some(hidx) => {
+                        if grid.occ(hidx) == CELL_BLOCKER
+                            || grid.occ(hidx) == SUPPORT_BLOCKER
+                            || grid.net_at_index(hidx).is_some_and(|o| o != net_id)
+                            || (grid.net_at_index(hidx) == Some(net_id) && !grid.claimed(hidx))
+                        {
+                            continue;
+                        }
+                    }
+                    None => continue,
+                }
+            }
+            astar.close(idx, epoch);
+            stack.push(next);
+        }
+    }
+    (0, n)
 }
 
 fn route_net_astar<G: GridView>(
@@ -4062,12 +4171,23 @@ fn route_net_astar_attempt_inner<G: GridView>(
 
     let mut touched_growable_edge = false;
     let prof_on = prof::on();
+    let win_vol: u64 = (window.max_x - window.min_x + 1) as u64
+        * (window.max_y - window.min_y + 1) as u64
+        * (window.max_z - window.min_z + 1) as u64;
+    let h0 = manhattan(&nearest_seed, &sink) as u64;
     while let Some(current) = open.pop() {
         iterations += 1;
         if prof_on {
             prof::add(&prof::POPS, 1);
+            let yi = (current.pos.y - grid.base().bounds.y0).clamp(0, 15) as usize;
+            prof::add(&prof::POPS_BY_Y[yi], 1);
         }
         if iterations as usize > iter_cap {
+            if prof_on {
+                prof::add(&prof::F_CAP_ATT, 1);
+                prof::add(&prof::F_CAP_POPS, iterations as u64);
+                prof::add(&prof::F_WIN, win_vol);
+            }
             return Err(FailReason::IterCap(iterations));
         }
         if !touched_growable_edge && window.on_growable_boundary(current.pos, grid.base().bounds) {
@@ -4197,6 +4317,26 @@ fn route_net_astar_attempt_inner<G: GridView>(
             }
             for c in &claims {
                 grid.mark_claim(*c, net_id);
+            }
+            if prof_on {
+                prof::add(&prof::S_ATT, 1);
+                prof::add(&prof::S_POPS, iterations as u64);
+                prof::add(&prof::S_CELLS, path.len() as u64);
+                prof::add(&prof::S_G, current.cost as u64);
+                let bends = path.windows(3).filter(|w| {
+                    (w[1].x - w[0].x, w[1].z - w[0].z) != (w[2].x - w[1].x, w[2].z - w[1].z)
+                }).count();
+                let vias = path.windows(2).filter(|w| w[0].y != w[1].y).count();
+                prof::add(&prof::S_BENDS, bends as u64);
+                prof::add(&prof::S_VIAS, vias as u64);
+                prof::add(&prof::S_H0, h0);
+                prof::add(&prof::S_WIN, win_vol);
+                if iterations > 200_000 {
+                    log::info!(
+                        "ASTAR-BIG net {} sink {:?} h0={} len={} g={} pops={} win={} y-range seeds->sink",
+                        net_id, sink, h0, path.len(), current.cost, iterations, win_vol
+                    );
+                }
             }
             return Ok((
                 RoutedPath {
@@ -4608,6 +4748,11 @@ fn route_net_astar_attempt_inner<G: GridView>(
         }
     }
 
+    if prof_on {
+        prof::add(&prof::F_EXH_ATT, 1);
+        prof::add(&prof::F_EXH_POPS, iterations as u64);
+        prof::add(&prof::F_WIN, win_vol);
+    }
     Err(FailReason::Exhausted(iterations, touched_growable_edge))
 }
 
