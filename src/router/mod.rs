@@ -1237,6 +1237,11 @@ pub(crate) mod prof {
     pub static F_EXH_POPS: AtomicU64 = AtomicU64::new(0);
     pub static F_EXH_ATT: AtomicU64 = AtomicU64::new(0);
     pub static F_WIN: AtomicU64 = AtomicU64::new(0);
+    // sink-aware acceptance / starve accounting (counted even without PROF)
+    pub static STARVE_REJ: AtomicU64 = AtomicU64::new(0);
+    pub static STARVE_COMMIT: AtomicU64 = AtomicU64::new(0);
+    pub static BOOST_ACC: AtomicU64 = AtomicU64::new(0);
+    pub static BOOST_REJ: AtomicU64 = AtomicU64::new(0);
     pub static POPS_BY_Y: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
     pub fn on() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1275,6 +1280,15 @@ pub(crate) mod prof {
 fn band_enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("AGNI_BAND").map(|v| v != "0").unwrap_or(true))
+}
+
+/// AGNI_SINK_BOOST (=1 enables): on large designs (bounded_fallback) accept
+/// a sink arrival below the pin minimum when a repeater on the path's most
+/// recent straight-flat site would deliver it (docs/routing_plan_long_nets.md
+/// change 3).
+fn sink_boost_enabled() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("AGNI_SINK_BOOST").map(|v| v == "1").unwrap_or(false))
 }
 
 fn max_iter_override() -> Option<usize> {
@@ -2387,6 +2401,16 @@ fn route_with_negotiation(
         attempted_total
     );
     prof::dump("hard-end");
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        log::info!(
+            "hard pass strength: starve-rejected arrivals {}, starved commits {}, sink-boost accepted {} rejected {}",
+            prof::STARVE_REJ.load(Relaxed),
+            prof::STARVE_COMMIT.load(Relaxed),
+            prof::BOOST_ACC.load(Relaxed),
+            prof::BOOST_REJ.load(Relaxed),
+        );
+    }
     log_stratum_table("hard pass", net_endpoints, &attempt, &fully_routed);
     let hard_fail_count = hard_fail_loaded.unwrap_or(queue.len());
     if hard_fail_loaded.is_none() {
@@ -3654,6 +3678,12 @@ struct AstarNode {
     /// cell (single-state, flat scratch); 1..=BAND_K for flagged pin-funnel
     /// cells, where a stronger arrival gets its own competing state.
     band: u8,
+    /// Steps from the most recent repeater site on this path (a
+    /// straight-flat, non-tree cell -- the set plan_repeaters may use) to
+    /// `pos`, saturating; 255 = none. A sink reached below its minimum is
+    /// still buildable if 15 - sf_back >= sink_min (AGNI_SINK_BOOST): the
+    /// sink-aware planner puts its last repeater there.
+    sf_back: u8,
 }
 
 impl Ord for AstarNode {
@@ -4135,6 +4165,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
             config.max_iterations
         }
     });
+    let sink_boost = bounded_fallback && sink_boost_enabled();
     let mut open = BinaryHeap::new();
     // every grid read of this search stays within the window plus a
     // 1-cell neighbor margin (passability / headroom / support reads)
@@ -4187,6 +4218,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     rep_dist: None,
                     flat_run: RECENT_LOOKBACK as u16,
                     band: seed_band,
+                    sf_back: u8::MAX,
                 });
             }
         }
@@ -4278,6 +4310,37 @@ fn route_net_astar_attempt_inner<G: GridView>(
                         net_id
                     );
                     return Err(FailReason::Exhausted(iterations, touched_growable_edge));
+                }
+            }
+
+            // Electrical acceptance: the commit-time repeater plan (same
+            // start strength and tree context as commit_branch) must deliver
+            // >= sink_min at the pin. A starved plan used to be committed with
+            // a warning (under-powered sink); it is now a rejected arrival and
+            // the search continues (another strength band may still arrive).
+            // A boosted arrival (below sink_min in the search model) also
+            // must not touch its own cells across a planned repeater
+            // (repeater-bypass rule), which the search only checked against
+            // its own s <= 4 repeater sites.
+            {
+                let start = strength_at.get(&path[0]).copied().unwrap_or(PIN_STRENGTH);
+                let tree_cells: HashSet<Pos3> =
+                    path.iter().copied().filter(|c| strength_at.contains_key(c)).collect();
+                let (reps, starved) = plan_repeaters_checked(&path, start, sink_min, &tree_cells);
+                let boosted = (current.signal_strength as i32) < sink_min;
+                if starved || (boosted && path_bypasses_repeater(&path, &reps)) {
+                    if starved {
+                        prof::add(&prof::STARVE_REJ, 1);
+                    } else {
+                        prof::add(&prof::BOOST_REJ, 1);
+                    }
+                    DIAG_SINK_REACHED.with(|c| {
+                        c.set(c.get().max((current.signal_strength as i32).max(0) + 1))
+                    });
+                    continue;
+                }
+                if boosted {
+                    prof::add(&prof::BOOST_ACC, 1);
                 }
             }
 
@@ -4710,7 +4773,23 @@ fn route_net_astar_attempt_inner<G: GridView>(
             // destination cell's internal fan-out eats the rest); a weaker
             // arrival leaves the pin "on" but the gate internals dead, so
             // such a path is electrically unbuildable — prune it
-            if next == sink && new_strength < sink_min {
+            // Repeater-site distance for this move: `current` is a site iff
+            // the move is straight-flat out of it and it is not already a
+            // tree cell (plan_repeaters never puts a diode on the tree).
+            let next_sf_back = if at_straight_flat && !strength_at.contains_key(&current.pos) {
+                1u8
+            } else {
+                current.sf_back.saturating_add(1)
+            };
+            // Sink-aware acceptance (AGNI_SINK_BOOST, large designs): the
+            // search regenerates only at s <= 4, but plan_repeaters is
+            // sink-aware and can put the last repeater on the most recent
+            // straight-flat site, which delivers 15 - sf_back at the pin.
+            // The pop-time plan check verifies the result.
+            if next == sink
+                && new_strength < sink_min
+                && !(sink_boost && MAX_SIGNAL_STRENGTH - next_sf_back as i32 >= sink_min)
+            {
                 DIAG_SINK_REACHED.with(|c| c.set(c.get().max(new_strength.max(0) + 1)));
                 continue;
             }
@@ -4776,6 +4855,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                         0
                     },
                     band: next_band,
+                    sf_back: next_sf_back,
                 });
             }
         }
@@ -4811,9 +4891,63 @@ fn plan_repeaters_with_start(
     sink_min: i32,
     forbidden: &HashSet<Pos3>,
 ) -> Vec<RepeaterPlacement> {
+    let (reps, starved) = plan_repeaters_checked(path, start_strength, sink_min, forbidden);
+    if starved {
+        // the A* pop-time check rejects starved plans, so this is only a
+        // backstop (a caller whose start strength differs from the search's)
+        prof::add(&prof::STARVE_COMMIT, 1);
+        log::warn!("signal starves mid-path: committed branch is under-powered (backstop)");
+    }
+    reps
+}
+
+/// True if two non-consecutive cells of `path` are conduction-adjacent
+/// (cardinal, |dy| <= 1) with one of `reps` between them by path index:
+/// the [repeater-bypass] checker class, in O(path) via a position map.
+fn path_bypasses_repeater(path: &[Pos3], reps: &[RepeaterPlacement]) -> bool {
+    if reps.is_empty() {
+        return false;
+    }
+    let index: HashMap<Pos3, usize> = path.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+    let mut is_rep = vec![false; path.len()];
+    for r in reps {
+        if let Some(&i) = index.get(&r.pos) {
+            is_rep[i] = true;
+        }
+    }
+    // reps_upto[k] = number of repeaters at path indices < k
+    let mut reps_upto = vec![0u32; path.len() + 1];
+    for i in 0..path.len() {
+        reps_upto[i + 1] = reps_upto[i] + is_rep[i] as u32;
+    }
+    for (j, c) in path.iter().enumerate() {
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in -1..=1 {
+                if let Some(&i) = index.get(&Pos3::new(c.x + dx, c.y + dy, c.z + dz)) {
+                    // a repeater r with i < r <= j
+                    if i + 2 <= j && reps_upto[j + 1] > reps_upto[i + 1] {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// plan_repeaters_with_start, also reporting whether the signal starves
+/// (no straight-flat site within reach somewhere, so some stretch of the
+/// path, or the sink, ends up under-powered).
+fn plan_repeaters_checked(
+    path: &[Pos3],
+    start_strength: i32,
+    sink_min: i32,
+    forbidden: &HashSet<Pos3>,
+) -> (Vec<RepeaterPlacement>, bool) {
     let mut repeaters = Vec::new();
+    let mut starved = false;
     if path.len() < 2 {
-        return repeaters;
+        return (repeaters, false);
     }
 
     // A repeater conducts straight through only, so it may sit ONLY on a
@@ -4883,10 +5017,11 @@ fn plan_repeaters_with_start(
                 reach = MAX_SIGNAL_STRENGTH as usize;
             }
             None => {
-                log::warn!(
+                log::debug!(
                     "signal starves mid-path near {:?} (no straight-flat cell within reach)",
                     path[hi]
                 );
+                starved = true;
                 // advance past the dead window so we do not spin; the export
                 // will be under-powered here (router should have prevented it)
                 anchor = hi;
@@ -4894,7 +5029,7 @@ fn plan_repeaters_with_start(
         }
     }
 
-    repeaters
+    (repeaters, starved)
 }
 
 #[cfg(test)]
