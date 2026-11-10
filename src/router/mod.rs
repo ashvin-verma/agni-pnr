@@ -1106,6 +1106,9 @@ fn band_slot(s: i32) -> u8 {
 /// the original single-state search.
 struct BandCtx {
     active: bool,
+    /// full-state retry (change 4b): every cell is flagged and the band key
+    /// is (exact strength, arrival direction, flat/stair arrival)
+    full: bool,
     center: Pos3,
     /// (cell, band) -> (cost, parent_cell, parent_band); holds open AND closed
     /// flagged states (closed ones are never re-set, so their predecessor is
@@ -1122,6 +1125,7 @@ impl BandCtx {
     fn new(active: bool, center: Pos3) -> Self {
         Self {
             active,
+            full: false,
             center,
             entries: HashMap::new(),
             closed: HashSet::new(),
@@ -1131,16 +1135,28 @@ impl BandCtx {
 
     fn is_flagged(&self, p: Pos3) -> bool {
         self.active
-            && (p.x - self.center.x).abs() <= 2
-            && (p.y - self.center.y).abs() <= 2
-            && (p.z - self.center.z).abs() <= 2
+            && (self.full
+                || ((p.x - self.center.x).abs() <= 2
+                    && (p.y - self.center.y).abs() <= 2
+                    && (p.z - self.center.z).abs() <= 2))
     }
 
-    fn band_of(&self, pos: Pos3, strength: i32) -> u8 {
-        if self.is_flagged(pos) {
-            band_slot(strength)
-        } else {
+    /// Band of a state. Funnel mode: strength slot 1..=BAND_K. Full mode:
+    /// 1 + strength*8 + dir*2 + stair, i.e. 1..=128, so arrivals that differ
+    /// in anything the move rules read (strength, direction for bends and
+    /// straight-flat, flat vs staircase arrival) are distinct states.
+    fn band_of(&self, pos: Pos3, strength: i32, dir: Option<u8>, dy: i8) -> u8 {
+        if !self.is_flagged(pos) {
             0
+        } else if self.full {
+            let s = strength.clamp(0, 15) as u8;
+            let (d, st) = match dir {
+                Some(d) => (d, (dy != 0) as u8),
+                None => (0, 1),
+            };
+            1 + s * 8 + d * 2 + st
+        } else {
+            band_slot(strength)
         }
     }
 
@@ -1208,6 +1224,21 @@ impl BandCtx {
     /// state is both no weaker AND no costlier. Pure pruning of the state
     /// blow-up; never changes which routes are reachable.
     fn dominated(&self, idx: u32, band: u8, cost: u32) -> bool {
+        if self.full {
+            // same direction/arrival class, no weaker, no costlier
+            let mut b = band;
+            loop {
+                if let Some(&(c, _, _)) = self.entries.get(&(idx, b)) {
+                    if c <= cost {
+                        return true;
+                    }
+                }
+                if b > 128 - 8 {
+                    return false;
+                }
+                b += 8;
+            }
+        }
         for b in band..=BAND_K {
             if let Some(&(c, _, _)) = self.entries.get(&(idx, b)) {
                 if c <= cost {
@@ -1263,6 +1294,9 @@ pub(crate) mod prof {
     pub static RETRY_RUNS: AtomicU64 = AtomicU64::new(0);
     pub static RETRY_WINS: AtomicU64 = AtomicU64::new(0);
     pub static RETRY_FIXED: AtomicU64 = AtomicU64::new(0);
+    pub static FULL_RUNS: AtomicU64 = AtomicU64::new(0);
+    pub static FULL_OK: AtomicU64 = AtomicU64::new(0);
+    pub static FULL_CAP: AtomicU64 = AtomicU64::new(0);
     pub static POPS_BY_Y: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
     pub fn on() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1315,6 +1349,22 @@ fn band_enabled() -> bool {
 fn sink_boost_enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *E.get_or_init(|| std::env::var("AGNI_SINK_BOOST").map(|v| v == "1").unwrap_or(false))
+}
+
+/// AGNI_FULL_STATE_RETRY=1 (change 4b): a hard-pass sink on a large design
+/// that fails every ordinary attempt is searched once more with a full
+/// (cell, strength, direction, stair) state on every cell, inside its tube
+/// (long sinks) or its margin-16 window. AGNI_FULL_STATE_POPS (2 M) caps it.
+fn full_state_retry() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("AGNI_FULL_STATE_RETRY").map(|v| v == "1").unwrap_or(false))
+}
+
+fn full_state_pops() -> usize {
+    static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        std::env::var("AGNI_FULL_STATE_POPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000)
+    })
 }
 
 fn max_iter_override() -> Option<usize> {
@@ -2563,7 +2613,9 @@ fn route_with_negotiation(
     // The commit-time invariant checker re-validates every committed path;
     // for very large designs (picorv32-scale) that is too costly to run at
     // each checkpoint, so auto-suppress it above a size threshold.
-    let do_check = config.check_invariants && net_endpoints.len() <= 2000;
+    let do_check = config.check_invariants
+        && (net_endpoints.len() <= 2000
+            || std::env::var("AGNI_CHECK").map(|v| v == "1").unwrap_or(false));
 
     // --- Fast experiment loop knobs (env-gated, never set in normal runs) ---
     // AGNI_ROUTE_FIRST_N: attempt to route only the first N nets (by the
@@ -2730,10 +2782,14 @@ fn route_with_negotiation(
             prof::BOOST_REJ.load(Relaxed),
         );
         log::info!(
-            "hard pass retry: {} failed-sinks-first retries, {} improved, {} fully fixed",
+            "hard pass retry: {} failed-sinks-first retries, {} improved, {} fully fixed; \
+             full-state retries {} ok {} capped {}",
             prof::RETRY_RUNS.load(Relaxed),
             prof::RETRY_WINS.load(Relaxed),
             prof::RETRY_FIXED.load(Relaxed),
+            prof::FULL_RUNS.load(Relaxed),
+            prof::FULL_OK.load(Relaxed),
+            prof::FULL_CAP.load(Relaxed),
         );
     }
     log_stratum_table("hard pass", net_endpoints, &attempt, &fully_routed);
@@ -2839,6 +2895,24 @@ fn route_with_negotiation(
     let neg_max_secs: Option<f64> = std::env::var("AGNI_NEG_MAX_SECS")
         .ok()
         .and_then(|s| s.parse().ok());
+    // Change 5 (docs/routing_plan_long_nets.md): on large designs negotiation
+    // recovers nothing (picorv32 full run: 0 of 184 in 120 s; earlier 0 of 285
+    // in 600 s while unrouted rose to 452) and the best-snapshot rule already
+    // ships the hard-pass result, so it is skipped unless AGNI_NEG=1. This
+    // overrides AGNI_NEG_MAX_SECS. Small designs are unaffected.
+    let neg_max_secs = if bounded_fallback
+        && std::env::var("AGNI_NEG").map(|v| v != "1").unwrap_or(true)
+    {
+        if !queue.is_empty() {
+            log::info!(
+                "negotiation skipped: {} nets > 2000 (AGNI_NEG=1 enables it)",
+                net_endpoints.len()
+            );
+        }
+        Some(0.0)
+    } else {
+        neg_max_secs
+    };
     let neg_start = std::time::Instant::now();
     let mut last_progress_log = std::time::Instant::now();
     // Evicting isolation-adjacent nets cascades: one commit can rip ~10
@@ -4024,6 +4098,8 @@ impl PartialOrd for AstarNode {
 }
 
 thread_local! {
+    /// Set around a full-state retry attempt (change 4b).
+    static FULL_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Sinks route_net must route first (failed-sinks-first retry, change 4a).
     static SINK_FIRST: std::cell::RefCell<Option<HashSet<Pos3>>> =
         const { std::cell::RefCell::new(None) };
@@ -4297,6 +4373,9 @@ fn route_net_astar<G: GridView>(
     // tree, then the unchanged detailed search confined to a tile tube around
     // it (dilation d, then 3d), then the ordinary window ladder below.
     let tc = tube_cfg();
+    // the guide's tube (widest rung) and window, reused by the full-state retry
+    let mut retry_tube: Option<(TileMask, SearchWindow, Pos3)> = None;
+    let mut guide_sealed = false;
     if tc.on
         && soft_penalty.is_none()
         && bounded_fallback
@@ -4321,8 +4400,7 @@ fn route_net_astar<G: GridView>(
                 // no tree cell reaches the sink inside the largest window
                 // the hard pass would try: every detailed attempt would
                 // exhaust. Record as a sealed pocket.
-                DIAG_LAST_FAIL.with(|c| c.set(3));
-                return None;
+                guide_sealed = true;
             }
             Guide::Budget => {}
             Guide::Found(gpath) => {
@@ -4381,8 +4459,17 @@ fn route_net_astar<G: GridView>(
                         Err(reason) => last_fail = reason,
                     }
                 }
+                retry_tube = Some((
+                    TileMask::around_path(bounds, tc.tile, &gpath, 3 * tc.dilate),
+                    window,
+                    start,
+                ));
             }
         }
+    }
+    if guide_sealed {
+        DIAG_LAST_FAIL.with(|c| c.set(3));
+        return None;
     }
 
     for &margin in margins {
@@ -4439,6 +4526,50 @@ fn route_net_astar<G: GridView>(
                     }
                 }
             }
+        }
+    }
+
+    // Full-state retry (change 4b): the ordinary search keeps one state per
+    // cell outside the pin funnel, so the first arrival at a cell fixes its
+    // strength and direction and can prune the only legal continuation.
+    if full_state_retry()
+        && soft_penalty.is_none()
+        && bounded_fallback
+    {
+        let (tube, window, start) = match &retry_tube {
+            Some((m, w, st)) => (Some(m), *w, *st),
+            None => (
+                None,
+                SearchWindow::between(nearest, sink, WINDOW_MARGIN_SMALL, grid.base().bounds),
+                nearest,
+            ),
+        };
+        prof::add(&prof::FULL_RUNS, 1);
+        FULL_STATE.with(|c| c.set(true));
+        let r = route_net_astar_attempt(
+            grid,
+            astar,
+            net_id,
+            seeds,
+            strength_at,
+            tree_rep_dirs,
+            start,
+            sink,
+            sink_min,
+            config,
+            window,
+            soft_penalty,
+            bounded_fallback,
+            tube,
+        );
+        FULL_STATE.with(|c| c.set(false));
+        match r {
+            Ok(result) => {
+                prof::add(&prof::FULL_OK, 1);
+                return Some(result);
+            }
+            Err(FailReason::IterCap(_)) => prof::add(&prof::FULL_CAP, 1),
+            Err(_) => {}
         }
     }
 
@@ -4594,6 +4725,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
             config.max_iterations
         }
     });
+    let iter_cap = if FULL_STATE.with(|c| c.get()) { iter_cap.min(full_state_pops()) } else { iter_cap };
     let sink_boost = bounded_fallback && sink_boost_enabled();
     let mut open = BinaryHeap::new();
     // every grid read of this search stays within the window plus a
@@ -4621,10 +4753,14 @@ fn route_net_astar_attempt_inner<G: GridView>(
     // Every hard-pass sink is banded (default; AGNI_HARD_BAND=0 disables): forensics showed 98.6%
     // of hard-pass failures have a legal, strength-feasible path that the
     // one-state-per-cell search prunes in the pin funnel (replica: 889 -> 48).
+    let full_state = FULL_STATE.with(|c| c.get());
     let mut band = BandCtx::new(
-        band_enabled() && (hard_band_forced() || grid.base().corridor_sinks.contains(&sink)),
+        full_state
+            || (band_enabled()
+                && (hard_band_forced() || grid.base().corridor_sinks.contains(&sink))),
         Pos3::new(sink.x, sink.y, sink.z - 2),
     );
+    band.full = full_state;
 
     // seed from every tree cell inside the window (cost 0, came_from = self);
     // the nearest seed is always included so the search can never start empty
@@ -4634,7 +4770,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                          band: &mut BandCtx| {
         if let Some(idx) = grid.index(seed) {
             let s = strength_at.get(&seed).copied().unwrap_or(PIN_STRENGTH);
-            let seed_band = band.band_of(seed, s);
+            let seed_band = band.band_of(seed, s, None, 0);
             if band.cost(astar, idx as u32, seed_band, epoch) != 0 {
                 // seed points at itself (parent_cell == idx) with its own band,
                 // so reconstruction stops here
@@ -5251,7 +5387,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
             let next_idx_u = next_idx as u32;
             // Lever A: a flagged pin-funnel cell gets a strength band; every
             // other cell stays band 0 (single flat-scratch state, unchanged).
-            let next_band = band.band_of(next, new_strength);
+            let next_band = band.band_of(next, new_strength, Some(dir_id), dy as i8);
             // a closed state is frozen; never reopen it
             if band.is_closed(astar, next_idx_u, next_band, epoch) {
                 continue;
