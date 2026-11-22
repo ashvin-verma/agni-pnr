@@ -83,21 +83,35 @@ fn write_ports_sidecar(
     Ok(())
 }
 
-/// Sponge Schematic v2 exporter.
-/// Writes a .schem file that WorldEdit/Litematica/MCHPRS can load.
-/// Returns the block-map minimum (schem origin in placement coords) so
-/// callers can translate placement coordinates into schem space.
-pub fn export_schem(
-    path: &std::path::Path,
+/// One exported block, tagged with where it came from. `assemble_layout`
+/// is the single source of truth for what the .schem contains; the
+/// exporter stringifies it and the DRC (`src/drc/`) checks it directly.
+#[derive(Debug, Clone, Copy)]
+pub enum Placed<'a> {
+    /// a celllib block of netlist cell `cell` (index into netlist.cells)
+    Cell { cell: usize, block: &'a str },
+    /// a routed redstone wire of `net`
+    Wire { net: crate::netlist::NetId },
+    /// a routed repeater (index into routing.repeaters)
+    Repeater { rep: usize },
+    /// exporter-added support stone under a wire/repeater
+    Support,
+}
+
+/// Assemble the final block map exactly as `export_schem` writes it:
+/// cell blocks, then routed wires (never overwriting a cell block), then
+/// repeaters (overwriting), then a stone support under every wire/repeater
+/// whose support cell is empty and is not a staircase headroom cell.
+pub fn assemble_layout<'a>(
     netlist: &Netlist,
-    celllib: &CellLibrary,
+    celllib: &'a CellLibrary,
     placement: &Placement,
     routing: &RoutingResult,
-) -> Result<Pos3> {
-    let mut block_map: HashMap<Pos3, String> = HashMap::new();
+) -> HashMap<Pos3, Placed<'a>> {
+    let mut block_map: HashMap<Pos3, Placed<'a>> = HashMap::new();
 
     // place cell blocks
-    for cell in &netlist.cells {
+    for (ci, cell) in netlist.cells.iter().enumerate() {
         let cell_pos = match placement.cell_positions.get(&cell.id) {
             Some(p) => *p,
             None => continue,
@@ -107,32 +121,20 @@ pub fn export_schem(
             None => continue,
         };
         for bp in &celldef.blocks {
-            block_map.insert(cell_pos + bp.pos, bp.block.clone());
+            block_map.insert(cell_pos + bp.pos, Placed::Cell { cell: ci, block: bp.block.as_str() });
         }
     }
 
     // place wires
     for wire in &routing.wires {
         for pos in &wire.path {
-            block_map.entry(*pos).or_insert_with(|| {
-                "minecraft:redstone_wire[east=side,north=side,south=side,west=side]".into()
-            });
+            block_map.entry(*pos).or_insert(Placed::Wire { net: wire.net_id });
         }
     }
 
     // place repeaters
-    for rep in &routing.repeaters {
-        let facing = match rep.facing {
-            Direction::North => "north",
-            Direction::South => "south",
-            Direction::East => "east",
-            Direction::West => "west",
-            _ => "north",
-        };
-        block_map.insert(
-            rep.pos,
-            format!("minecraft:repeater[delay={},facing={}]", rep.delay, facing),
-        );
+    for (ri, rep) in routing.repeaters.iter().enumerate() {
+        block_map.insert(rep.pos, Placed::Repeater { rep: ri });
     }
 
     // staircase headroom: the cell above the lower step of every y-step
@@ -153,7 +155,11 @@ pub fn export_schem(
     // place support blocks under wires (redstone needs a solid block beneath)
     let wire_positions: Vec<Pos3> = block_map
         .iter()
-        .filter(|(_, b)| b.contains("redstone_wire") || b.contains("repeater"))
+        .filter(|(_, b)| match b {
+            Placed::Wire { .. } | Placed::Repeater { .. } => true,
+            Placed::Cell { block, .. } => block.contains("redstone_wire") || block.contains("repeater"),
+            Placed::Support => false,
+        })
         .map(|(p, _)| *p)
         .collect();
     for pos in wire_positions {
@@ -165,10 +171,48 @@ pub fn export_schem(
             );
             continue;
         }
-        block_map
-            .entry(below)
-            .or_insert_with(|| "minecraft:stone".into());
+        block_map.entry(below).or_insert(Placed::Support);
     }
+    block_map
+}
+
+/// Block-state string for a placed block (Sponge palette entry).
+pub fn placed_block_string(p: &Placed<'_>, routing: &RoutingResult) -> String {
+    match p {
+        Placed::Cell { block, .. } => (*block).to_string(),
+        Placed::Wire { .. } => {
+            "minecraft:redstone_wire[east=side,north=side,south=side,west=side]".into()
+        }
+        Placed::Repeater { rep } => {
+            let rep = &routing.repeaters[*rep];
+            let facing = match rep.facing {
+                Direction::North => "north",
+                Direction::South => "south",
+                Direction::East => "east",
+                Direction::West => "west",
+                _ => "north",
+            };
+            format!("minecraft:repeater[delay={},facing={}]", rep.delay, facing)
+        }
+        Placed::Support => "minecraft:stone".into(),
+    }
+}
+
+/// Sponge Schematic v2 exporter.
+/// Writes a .schem file that WorldEdit/Litematica/MCHPRS can load.
+/// Returns the block-map minimum (schem origin in placement coords) so
+/// callers can translate placement coordinates into schem space.
+pub fn export_schem(
+    path: &std::path::Path,
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    placement: &Placement,
+    routing: &RoutingResult,
+) -> Result<Pos3> {
+    let block_map: HashMap<Pos3, String> = assemble_layout(netlist, celllib, placement, routing)
+        .iter()
+        .map(|(p, b)| (*p, placed_block_string(b, routing)))
+        .collect();
 
     if block_map.is_empty() {
         log::warn!("no blocks to export");

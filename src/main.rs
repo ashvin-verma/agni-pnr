@@ -1,5 +1,6 @@
 mod celllib;
 mod clocked_cmds;
+mod drc;
 mod export;
 mod lattice;
 mod netlist;
@@ -66,6 +67,12 @@ pub(crate) struct Cli {
     /// `lattice` (pitch-2 track lattice + PathFinder, src/lattice/)
     #[arg(long, global = true, default_value = "maze")]
     fabric: String,
+
+    /// Run the independent DRC/ERC sign-off checker (src/drc/, rule deck
+    /// docs/rule_deck.md) on the final layout after PnR and print a per-rule
+    /// summary. Also enabled by AGNI_DRC=1.
+    #[arg(long, global = true)]
+    drc: bool,
 }
 
 #[derive(Subcommand)]
@@ -143,6 +150,17 @@ enum Commands {
     /// AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
     /// AGNI_FAIL_DIAG env knobs read inside the router.
     RouteBench {
+        /// Yosys JSON netlist
+        #[arg(short, long)]
+        netlist: PathBuf,
+
+        /// Use simulated annealing placer
+        #[arg(long)]
+        anneal: bool,
+    },
+    /// Place + route, then run the DRC/ERC sign-off checker on the final
+    /// layout and print per-rule counts with example coordinates
+    Drc {
         /// Yosys JSON netlist
         #[arg(short, long)]
         netlist: PathBuf,
@@ -246,6 +264,16 @@ fn main() -> Result<()> {
                 anneal,
                 command: None,
                 netlist: None,
+                ..cli
+            };
+            run_route_bench(&netlist, &cli)
+        }
+        Some(Commands::Drc { netlist, anneal }) => {
+            let cli = Cli {
+                anneal,
+                command: None,
+                netlist: None,
+                drc: true,
                 ..cli
             };
             run_route_bench(&netlist, &cli)
@@ -454,7 +482,27 @@ fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
     if !routing.violations.is_empty() {
         println!("VIOLATIONS: {}", routing.violations.len());
     }
+    maybe_drc(&nl, &placement, &routing, cli);
     Ok(())
+}
+
+fn drc_enabled(cli: &Cli) -> bool {
+    cli.drc || std::env::var("AGNI_DRC").map(|v| v == "1").unwrap_or(false)
+}
+
+/// `--drc` / AGNI_DRC=1: independent sign-off check of the final layout.
+pub(crate) fn maybe_drc(
+    nl: &netlist::Netlist,
+    placement: &placer::Placement,
+    routing: &router::RoutingResult,
+    cli: &Cli,
+) {
+    if !drc_enabled(cli) {
+        return;
+    }
+    let celllib = celllib::CellLibrary::new();
+    let rep = drc::run_flow(nl, &celllib, placement, routing);
+    print!("{}", rep.summary());
 }
 
 fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli) -> Result<()> {
@@ -477,6 +525,7 @@ fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli
         return Ok(());
     }
     let (placement, routing) = do_pnr(&nl, cli)?;
+    maybe_drc(&nl, &placement, &routing, cli);
 
     export::export_schem(output, &nl, &celllib, &placement, &routing)?;
     println!("wrote {}", output.display());
@@ -614,6 +663,7 @@ fn run_sim_mc(
         sim::mc::McSim::load(&schem_path)?
     } else {
         let (placement, routing) = do_pnr(&nl, cli)?;
+        maybe_drc(&nl, &placement, &routing, cli);
         if routing.stats.failed_nets > 0 {
             anyhow::bail!(
                 "{} nets failed to route, refusing to simulate a broken schematic",

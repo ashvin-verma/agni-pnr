@@ -1069,6 +1069,7 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
         fabric: "maze".into(),
         placement_init: None,
         refine_temp: 0.5,
+        drc: false,
     };
     let rc = crate::router::RouterConfig {
         routing_layers: 8,
