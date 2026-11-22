@@ -2130,6 +2130,16 @@ fn pin_claim_cells(
                 out.push((Pos3::new(sink.x + dx, sink.y, sink.z), ClaimKind::AirGuard));
                 out.push((Pos3::new(sink.x + dx, sink.y - 1, sink.z), ClaimKind::AirGuard));
             }
+            // Experiment (AGNI_PIN_STUB_DEPTH=N, default 1 = off): extend the
+            // input pin's north escape stub to z-N. With the default 1-deep
+            // stub, isolation keeps foreign wires off z-2 but not z-3, and a
+            // single foreign E-W wire at z-3 seals z-2 (and the y+1 cells
+            // above it) for the owner — 100% of small-net hard-pass failures
+            // on picorv32 show exactly that.
+            for dz in 2..=pin_stub_depth() {
+                out.push((Pos3::new(sink.x, sink.y, sink.z - dz), ClaimKind::Plain));
+                out.push((Pos3::new(sink.x, sink.y - 1, sink.z - dz), ClaimKind::Plain));
+            }
             // Reserved straight approach corridor for HIGH-MINIMUM input pins
             // (XOR≥3, MUX≥4, DFF C≥5). Such a pin only conducts if the signal
             // ARRIVES at >= sink_min, which means a repeater must sit close
@@ -2177,6 +2187,16 @@ fn pin_claim_cells(
         }
     }
     out
+}
+
+fn pin_stub_depth() -> i32 {
+    static D: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("AGNI_PIN_STUB_DEPTH")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+    })
 }
 
 fn claim_pin_access(
@@ -3506,12 +3526,48 @@ fn write_fail_dump(
     let mut up_free_sinks = 0usize; // sinks with a free cell at (x, y+2, z)
     let mut up_free_north = 0usize; // sinks with free (x, y+2, z-1)
     let mut n_fsinks = 0usize;
+    let mut north_col: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut foreign_pinres_hist: std::collections::BTreeMap<usize, usize> = Default::default();
     for f in fails {
         n_fsinks += 1;
         let p = f.sink;
         if let Some(i) = b.index(Pos3::new(p.x, p.y, p.z - 1)) {
             *north_cat.entry(categorize(i)).or_default() += 1;
         }
+        // Owner-aware north column (z-1..z-4) and 5x5 ring at pin y: tags
+        // each occupied cell own/foreign, so the failing net's OWN escape
+        // stub (pin_claim_cells reserves z-1 for the pin's net) is not
+        // mistaken for a neighbour boxing the pin in.
+        let own = net_to_occ(f.net_id);
+        let tag = |i: usize| -> String {
+            let c = categorize(i);
+            let o = grid.occ(i);
+            if o != 0 && o != CELL_BLOCKER && o != SUPPORT_BLOCKER {
+                format!("{}:{}", if o == own { "own" } else { "foreign" }, c)
+            } else {
+                c.to_string()
+            }
+        };
+        for dz in 1..=4i32 {
+            if let Some(i) = b.index(Pos3::new(p.x, p.y, p.z - dz)) {
+                *north_col.entry(format!("z-{} {}", dz, tag(i))).or_default() += 1;
+            }
+            if let Some(i) = b.index(Pos3::new(p.x, p.y + 1, p.z - dz)) {
+                *north_col.entry(format!("y+1 z-{} {}", dz, tag(i))).or_default() += 1;
+            }
+        }
+        let mut foreign_pinres_r2 = 0usize;
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                if let Some(i) = b.index(Pos3::new(p.x + dx, p.y, p.z + dz)) {
+                    let o = grid.occ(i);
+                    if grid.pin_reserved(i) && o != 0 && o != own {
+                        foreign_pinres_r2 += 1;
+                    }
+                }
+            }
+        }
+        *foreign_pinres_hist.entry(foreign_pinres_r2).or_default() += 1;
         for dx in -1i32..=1 {
             for dz in -1i32..=1 {
                 if let Some(i) = b.index(Pos3::new(p.x + dx, p.y, p.z + dz)) {
@@ -3538,6 +3594,14 @@ fn write_fail_dump(
     nk.sort_by_key(|(_, c)| std::cmp::Reverse(**c));
     for (k, c) in nk {
         let _ = writeln!(s, "  {:<8} {} ({:.0}%)", k, c, 100.0 * *c as f64 / n_fsinks.max(1) as f64);
+    }
+    let _ = writeln!(s, "owner-aware north column (pin y and y+1, z-1..z-4):");
+    for (k, c) in &north_col {
+        let _ = writeln!(s, "  {:<32} {} ({:.0}%)", k, c, 100.0 * *c as f64 / n_fsinks.max(1) as f64);
+    }
+    let _ = writeln!(s, "foreign pin-reserved cells in 5x5 @pin y (count -> sinks):");
+    for (k, c) in &foreign_pinres_hist {
+        let _ = writeln!(s, "  {:>3} -> {}", k, c);
     }
     let _ = writeln!(s, "3x3 approach ring (@pin y) category totals:");
     let mut rk: Vec<_> = ring_counts.iter().collect();
