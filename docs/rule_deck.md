@@ -68,12 +68,22 @@ Net-level checks (LVS-style):
 
 ## Rule summary
 
-31 rules: DRC 11 (4 HARD, 7 PRACTICE), ERC 20 (19 HARD, 1 INFO).
-MCHPRS ground truth: 16 rules verified by a violating/compliant pair (including
-the bottom-face case of HOT.3), 4 more verified by existing tests. 1 HARD rule is
-refuted in MCHPRS (SUP.1, vanilla-only). 5 PRACTICE rules, or parts of rules,
-are shown to be over-conservative (REP.1 ×2 forms, SP.1 at repeater sides,
-SP.2 capped, DRV.1 down-diagonal (router side), HR on output pins (router side)).
+32 rules: DRC 12 (5 HARD, 7 PRACTICE), ERC 20 (19 HARD, 1 INFO).
+MCHPRS ground truth (18 micro-tests):
+
+* 13 HARD rules are **verified** by violating/compliant pairs: HR.1, SHORT.1,
+  SHORT.2, HOT.1-4, DRV.1, DRV.2, SHAPE.1, STR.2, LOOP.1, LOOP.2, and HOT.3's
+  bottom face (the audit's R1 up-out guard).
+* 4 more rest on existing tests: SHORT.3 and VIA.1 [prim], DRV.3
+  `lever_wire_power`, DIO.3/4 `probe_repeater_orientation`.
+* 1 HARD rule is **refuted in MCHPRS**: SUP.1, whose effect is vanilla-only.
+* 6 constraints are **over-conservative** (lost capacity):
+  * REP.1: down-in (R1) and up-out (R1) both work;
+  * SP.1 at repeater sides (R8);
+  * SP.2 when capped (R4);
+  * router lever first hop: down-diagonal is live (R8);
+  * router headroom on output pins (R6).
+* Assumed: OWN.1, OWN.2 (harness code), SP.4 width, DIO.5, SHAPE.2.
 
 ### DRC (geometric)
 
@@ -137,4 +147,27 @@ and dust does not connect diagonally to a repeater, so there is no loop. This is
 a false positive in the router checker: its `conduct_adjacent` treats repeater
 cells as dust. MCHPRS agrees with the DRC (alu4 is 6/6 in-world).
 
-picorv32: see the run log section appended below.
+### picorv32 (full route, `route-bench --placement-init tmp/gpl/pos1.json --refine-temp 0 --drc`, master defaults, AGNI_THREADS=4)
+
+Route: 25117 wires, 145359 repeaters, 194 failed nets, 590 s. DRC: 2.36M
+elements checked in **3.0 s** (single thread, ~0.5 GB extra).
+**72 HARD**, 7265 total:
+
+| rule | count | what it is |
+|---|---|---|
+| ERC.LOOP.2 | **4** | **Audit C1 confirmed: cross-branch repeater-bypass latches**, on nets 2 (the clock), 588, 1323 and 3937. Example net 3937: the repeater at (2611,0,1768) faces W on branch 10371, and branch 10372 runs at pitch 1 along z=1767, touching both the input cell (2610,1768) and the output cell (2612,1768). The router has no guard for this, in A* or in CK. |
+| ERC.OPEN.1 | 3 | Nets 8, 175 and 180 are cut in-world because their wires run along the I/O row over the pads of **unused** input ports. picorv32 has 67 unused input bits (irq, pcpi_*). Those nets have no sinks, so the router never reserves their pads, and the sim-mc harness turns each pad into a lever. |
+| DRC.OWN.2 | 17 | The pads behind the OPEN.1 cases: foreign wires on unused input pads. |
+| ERC.DRV.3 | 41 | Harness levers on pads touching foreign wires: unused pads plus the pads of failed nets. |
+| DRC.SUP.1 | 7 | Wires whose support pad became a lever (vanilla-only). |
+| ERC.OPEN.UNROUTED | 446 (INFO) | Sinks of the 194 nets the router reported failed. |
+| DRC.SP.1 / SP.2 | 29 / 45 | All at the I/O row, next to harness levers (PRACTICE). |
+| DRC.REP.1 | 1 | A repeater fed by a harness lever (I/O row). |
+| DRC.PIN.1 (D=2) | 6672 | A foreign conductor at depth 3 of an input pin's approach column: the geometry that seals pins when `AGNI_PIN_STUB_DEPTH`=1. |
+
+Zero SHORT, HOT.1-4, DRV.1/2, DIO, SHAPE, STR.2, LOOP.1, VIA, HR or OWN.1 on
+2.36M elements. Where the router's own rules apply, the router's output is clean.
+The HARD findings fall in the two places no router rule covers: cross-branch
+loops (C1) and unused-port pads (OWN.2). Router behaviour was not changed. The
+fixes would be a stage-id guard (audit C1) and reserving or harness-skipping
+pads of sink-less inputs.
