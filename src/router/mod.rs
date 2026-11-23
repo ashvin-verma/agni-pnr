@@ -87,6 +87,130 @@ pub struct RepeaterPlacement {
     pub delay: u8,
 }
 
+/// Committed repeater state of the net currently being routed (one tree).
+///
+/// `dirs`: every repeater cell committed for this net, mapped to its
+/// conduction direction (dx, dz). `stage`: every other committed tree cell
+/// mapped to its REPEATER STAGE id: 0 for the source segment, and a fresh id
+/// for the segment after each planned repeater. Two own-net cells of
+/// different stages must never be conduction-adjacent (cardinal, |dy| <= 1):
+/// such a contact can close a loop through a repeater (its output feeding
+/// back into its input), which latches the net high (rule deck ERC.LOOP.2,
+/// audit C1). Sibling-stage contact is electrically harmless, but the router
+/// forbids every cross-stage contact: cheap, local, and conservative.
+#[derive(Debug, Clone)]
+pub(super) struct TreeReps {
+    pub(super) dirs: HashMap<Pos3, (i32, i32)>,
+    pub(super) stage: HashMap<Pos3, u32>,
+    pub(super) n_stages: u32,
+}
+
+/// Stage id of an A* state that has passed one of its own (search-model)
+/// repeater sites: a new segment, compatible with no committed tree cell.
+const STAGE_FRESH: u32 = u32::MAX;
+
+impl TreeReps {
+    pub(super) fn new() -> Self {
+        Self { dirs: HashMap::new(), stage: HashMap::new(), n_stages: 1 }
+    }
+    #[inline]
+    pub(super) fn contains_key(&self, p: &Pos3) -> bool {
+        self.dirs.contains_key(p)
+    }
+    #[inline]
+    fn stage_of(&self, p: &Pos3) -> u32 {
+        self.stage.get(p).copied().unwrap_or(0)
+    }
+    /// Record the stages of a freshly committed path whose cells[0] is
+    /// already on the tree (or is the source). `new_reps` are this path's own
+    /// planned repeaters (already inserted into `dirs`); each starts a new
+    /// stage. Cells that are already tree cells keep their stage.
+    pub(super) fn assign_stages(&mut self, cells: &[Pos3], new_reps: &[Pos3]) {
+        let Some(first) = cells.first() else { return };
+        let mut cur = self.stage_of(first);
+        for c in cells {
+            if self.dirs.contains_key(c) {
+                if new_reps.contains(c) {
+                    cur = self.n_stages;
+                    self.n_stages += 1;
+                }
+                continue;
+            }
+            match self.stage.get(c) {
+                Some(&s) => cur = s,
+                None => {
+                    self.stage.insert(*c, cur);
+                }
+            }
+        }
+    }
+    /// True if a wire of this net at `p`, in stage `stage`, would touch (or
+    /// be) a committed tree cell of a different stage. Grid-prefiltered: the
+    /// stage map is consulted only for cells the grid says this net owns.
+    #[inline]
+    fn stage_conflict<G: GridView>(&self, grid: &G, net_id: NetId, p: Pos3, stage: u32) -> bool {
+        let differs = |q: Pos3| -> bool {
+            match grid.index(q) {
+                Some(i) if grid.net_at_index(i) == Some(net_id) => {
+                    matches!(self.stage.get(&q), Some(&s) if s != stage)
+                }
+                _ => false,
+            }
+        };
+        if differs(p) {
+            return true;
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            for dy in -1..=1 {
+                if differs(Pos3::new(p.x + dx, p.y + dy, p.z + dz)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    /// Whether the cross-stage test can fire for a state in `stage` at all:
+    /// a single-stage tree is compatible with every non-fresh state.
+    #[inline]
+    fn stage_check_needed(&self, stage: u32) -> bool {
+        !self.stage.is_empty() && (self.n_stages > 1 || stage == STAGE_FRESH)
+    }
+}
+
+/// Pop-time exact cross-branch check: walk `path` with its REAL repeater
+/// plan (each planned repeater starts a fresh segment) and report whether any
+/// cell touches a committed tree cell of another stage (ERC.LOOP.2).
+fn path_bypasses_tree<G: GridView>(
+    grid: &G,
+    net_id: NetId,
+    tree: &TreeReps,
+    path: &[Pos3],
+    reps: &[RepeaterPlacement],
+) -> bool {
+    if tree.stage.is_empty() || path.is_empty() {
+        return false;
+    }
+    let mut cur = tree.stage_of(&path[0]);
+    for c in path {
+        if reps.iter().any(|r| r.pos == *c) {
+            cur = STAGE_FRESH;
+            continue;
+        }
+        if tree.dirs.contains_key(c) {
+            continue;
+        }
+        if let Some(&s) = tree.stage.get(c) {
+            if s != cur {
+                return true;
+            }
+        }
+        if tree.stage_check_needed(cur) && tree.stage_conflict(grid, net_id, *c, cur) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RoutingStats {
     pub total_wire_blocks: usize,
@@ -1549,7 +1673,7 @@ fn guide_path<G: GridView>(
     sink: Pos3,
     target: Pos3,
     strength_at: &HashMap<Pos3, i32>,
-    tree_rep_dirs: &HashMap<Pos3, (i32, i32)>,
+    tree_rep_dirs: &TreeReps,
     limit: SearchWindow,
     budget: usize,
     via_cost: u32,
@@ -1938,6 +2062,13 @@ fn route_guarded(
 
     // resolve all net endpoints and sort by bounding-box (smallest first)
     let mut net_endpoints: Vec<NetEndpoints> = Vec::new();
+    // Top-level input ports whose net has no sinks (picorv32: irq, pcpi_*).
+    // The sim-mc harness still turns every input pad into a lever, so the
+    // pad gets the same reservation as a used port plus a one-cell own wire
+    // (exported as dust on a stone support, the block the lever replaces);
+    // otherwise foreign nets route over the pad and the lever cuts or drives
+    // them (DRC.OWN.2 / ERC.OPEN.1 / ERC.DRV.3 / DRC.SUP.1).
+    let mut pad_only: Vec<NetEndpoints> = Vec::new();
     for net in &netlist.nets {
         let source = match &net.driver {
             // top-level input port: a lever, modeled at PIN_STRENGTH
@@ -1976,6 +2107,15 @@ fn route_guarded(
         }
 
         if sinks.is_empty() {
+            if matches!(&net.driver, Some((cid, _)) if *cid == u32::MAX) {
+                pad_only.push(NetEndpoints {
+                    net_id: net.id,
+                    source,
+                    source_strength,
+                    sinks,
+                    half_perimeter: 0,
+                });
+            }
             continue;
         }
 
@@ -2031,6 +2171,10 @@ fn route_guarded(
             own_hazards(sink, &mut grid);
         }
     }
+    for ne in &pad_only {
+        claim_pin_access(&mut grid, ne, &top_level_ports);
+        grid.mark(ne.source, ne.net_id);
+    }
 
     // Structured spine pre-routing candidates (AGNI_CLOCK_SPINE=1): clock
     // nets (sink on a DFF "C" port) with >= AGNI_SPINE_MIN_SINKS sinks, and
@@ -2060,7 +2204,7 @@ fn route_guarded(
         }
     }
     let mut astar = AstarScratch::new(grid.len());
-    let (wires, repeaters, stats, violations) = route_with_negotiation(
+    let (mut wires, repeaters, stats, violations) = route_with_negotiation(
         &mut grid,
         &mut astar,
         &net_endpoints,
@@ -2068,6 +2212,7 @@ fn route_guarded(
         &spine_nets,
         config,
     );
+    wires.extend(pad_only.iter().map(|ne| Wire { net_id: ne.net_id, path: vec![ne.source] }));
 
     Ok(RoutingResult {
         wires,
@@ -2378,7 +2523,7 @@ fn route_net<G: GridView>(
     // conduction — any other entry/exit is electrically dead there (the
     // adder4 "net 4" break: one branch's repeater used as a corner by
     // another branch).
-    let mut tree_rep_dirs: HashMap<Pos3, (i32, i32)> = HashMap::new();
+    let mut tree_rep_dirs = TreeReps::new();
 
     for &(sink, sink_min) in &sinks {
         // Hard pass on large designs: skip provably-sealed sinks outright
@@ -2461,7 +2606,7 @@ fn commit_branch<G: GridView>(
     source_strength: i32,
     strength_at: &mut HashMap<Pos3, i32>,
     net_cells: &mut Vec<Pos3>,
-    tree_rep_dirs: &mut HashMap<Pos3, (i32, i32)>,
+    tree_rep_dirs: &mut TreeReps,
 ) {
     routed.start_strength = strength_at
         .get(&routed.cells[0])
@@ -2495,8 +2640,10 @@ fn commit_branch<G: GridView>(
             crate::celllib::Direction::South => (0, -1),
             _ => (0, 1),
         };
-        tree_rep_dirs.insert(r.pos, cd);
+        tree_rep_dirs.dirs.insert(r.pos, cd);
     }
+    let rep_cells: Vec<Pos3> = reps.iter().map(|r| r.pos).collect();
+    tree_rep_dirs.assign_stages(&routed.cells, &rep_cells);
     routed.repeaters = reps;
     let mut s = routed.start_strength;
     for (i, c) in routed.cells.iter().enumerate() {
@@ -4049,7 +4196,12 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
         };
         for i in 0..cells.len() {
             for j in (i + 2)..cells.len() {
-                if !conduct_adjacent(cells[i], cells[j]) {
+                // repeater cells do not conduct sideways (alu4 net 37 was a
+                // false positive here): only dust-to-dust contact counts
+                if !conduct_adjacent(cells[i], cells[j])
+                    || rep_idx.contains(&i)
+                    || rep_idx.contains(&j)
+                {
                     continue;
                 }
                 if rep_idx.iter().any(|&r| i < r && r <= j) {
@@ -4089,6 +4241,72 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
     v
 }
 
+/// Net-level repeater-loop check (ERC.LOOP.1/2, all branches at once): the
+/// net's non-repeater cells are split into conduction components (cardinal
+/// contact, |dy| <= 1, over every branch); a repeater whose input cell and
+/// output cell fall into the same component sits inside a feedback loop and
+/// latches the net. Subsumes [repeater-bypass] across branches (audit C1).
+fn net_repeater_loops(nid: NetId, paths: &[RoutedPath]) -> Vec<String> {
+    let mut reps: Vec<&RepeaterPlacement> = Vec::new();
+    for p in paths {
+        reps.extend(p.repeaters.iter());
+    }
+    if reps.is_empty() {
+        return Vec::new();
+    }
+    let rep_cells: HashSet<Pos3> = reps.iter().map(|r| r.pos).collect();
+    let mut id: HashMap<Pos3, usize> = HashMap::new();
+    for p in paths {
+        for c in &p.cells {
+            if !rep_cells.contains(c) {
+                let n = id.len();
+                id.entry(*c).or_insert(n);
+            }
+        }
+    }
+    let mut parent: Vec<usize> = (0..id.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for (c, &a) in &id {
+        for (dx, dz) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            for dy in -1..=1 {
+                if let Some(&b) = id.get(&Pos3::new(c.x + dx, c.y + dy, c.z + dz)) {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    if ra != rb {
+                        parent[ra] = rb;
+                    }
+                }
+            }
+        }
+    }
+    let mut v = Vec::new();
+    for r in reps {
+        let (dx, dz) = match r.facing {
+            crate::celllib::Direction::West => (1, 0),
+            crate::celllib::Direction::East => (-1, 0),
+            crate::celllib::Direction::North => (0, 1),
+            crate::celllib::Direction::South => (0, -1),
+            _ => (0, 1),
+        };
+        let inp = Pos3::new(r.pos.x - dx, r.pos.y, r.pos.z - dz);
+        let out = Pos3::new(r.pos.x + dx, r.pos.y, r.pos.z + dz);
+        if let (Some(&a), Some(&b)) = (id.get(&inp), id.get(&out)) {
+            if find(&mut parent, a) == find(&mut parent, b) {
+                v.push(format!(
+                    "net {nid}: repeater {:?} has its input and output in one conduction                      component — feedback loop / latch [repeater-loop]",
+                    r.pos
+                ));
+            }
+        }
+    }
+    v
+}
+
 /// Run the commit-time invariant checker over every path in a routed set.
 /// `grid` must be consistent with `routes` (see `check_path_invariants`).
 fn validate_routes(
@@ -4102,6 +4320,7 @@ fn validate_routes(
         for p in &routes[&nid] {
             all.extend(check_path_invariants(grid, nid, p));
         }
+        all.extend(net_repeater_loops(nid, &routes[&nid]));
         // cross-branch: a repeater is a one-way diode, so any OTHER branch
         // of the net passing through its cell must do so straight along the
         // conduction direction — entering from the side, bending, or
@@ -4202,6 +4421,10 @@ struct AstarNode {
     /// still buildable if 15 - sf_back >= sink_min (AGNI_SINK_BOOST): the
     /// sink-aware planner puts its last repeater there.
     sf_back: u8,
+    /// Repeater stage of the in-flight branch at `pos` (see `TreeReps`):
+    /// the seed's committed stage, or STAGE_FRESH once the search placed a
+    /// repeater. Own tree cells of another stage are off-limits (ERC.LOOP.2).
+    stage: u32,
 }
 
 impl Ord for AstarNode {
@@ -4451,7 +4674,7 @@ fn route_net_astar<G: GridView>(
     net_id: NetId,
     seeds: &[Pos3],
     strength_at: &HashMap<Pos3, i32>,
-    tree_rep_dirs: &HashMap<Pos3, (i32, i32)>,
+    tree_rep_dirs: &TreeReps,
     sink: Pos3,
     sink_min: i32,
     config: &RouterConfig,
@@ -4777,7 +5000,7 @@ fn route_net_astar_attempt<G: GridView>(
     net_id: NetId,
     seeds: &[Pos3],
     strength_at: &HashMap<Pos3, i32>,
-    tree_rep_dirs: &HashMap<Pos3, (i32, i32)>,
+    tree_rep_dirs: &TreeReps,
     nearest_seed: Pos3,
     sink: Pos3,
     sink_min: i32,
@@ -4810,7 +5033,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
     net_id: NetId,
     seeds: &[Pos3],
     strength_at: &HashMap<Pos3, i32>,
-    tree_rep_dirs: &HashMap<Pos3, (i32, i32)>,
+    tree_rep_dirs: &TreeReps,
     nearest_seed: Pos3,
     sink: Pos3,
     sink_min: i32,
@@ -4907,6 +5130,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     flat_run: RECENT_LOOKBACK as u16,
                     band: seed_band,
                     sf_back: u8::MAX,
+                    stage: tree_rep_dirs.stage_of(&seed),
                 });
             }
         }
@@ -5016,7 +5240,12 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     path.iter().copied().filter(|c| strength_at.contains_key(c)).collect();
                 let (reps, starved) = plan_repeaters_checked(&path, start, sink_min, &tree_cells);
                 let boosted = (current.signal_strength as i32) < sink_min;
-                if starved || (boosted && path_bypasses_repeater(&path, &reps)) {
+                // bypass checks run on EVERY arrival (audit C2): the search
+                // guarded only its own repeater sites, not the real plan
+                if starved
+                    || path_bypasses_repeater(&path, &reps)
+                    || path_bypasses_tree(grid, net_id, tree_rep_dirs, &path, &reps)
+                {
                     if starved {
                         prof::add(&prof::STARVE_REJ, 1);
                     } else {
@@ -5498,6 +5727,15 @@ fn route_net_astar_attempt_inner<G: GridView>(
             if tree_rep_dirs.contains_key(&next) {
                 continue;
             }
+            // cross-branch repeater bypass (ERC.LOOP.2, audit C1): `next`
+            // must not be, or touch, an own tree cell of another repeater
+            // stage — the contact would close a loop around a repeater
+            let next_stage = if place_repeater { STAGE_FRESH } else { current.stage };
+            if tree_rep_dirs.stage_check_needed(next_stage)
+                && tree_rep_dirs.stage_conflict(grid, net_id, next, next_stage)
+            {
+                continue;
+            }
 
             let new_cost = current.cost + move_cost + repeater_cost;
             let Some(next_idx) = grid.index(next) else {
@@ -5549,6 +5787,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     },
                     band: next_band,
                     sf_back: next_sf_back,
+                    stage: next_stage,
                 });
             }
         }
@@ -5614,11 +5853,16 @@ fn path_bypasses_repeater(path: &[Pos3], reps: &[RepeaterPlacement]) -> bool {
         reps_upto[i + 1] = reps_upto[i] + is_rep[i] as u32;
     }
     for (j, c) in path.iter().enumerate() {
+        // dust never connects to a repeater's side (only its back/front,
+        // which are its path neighbours), so repeater cells take no part
+        if is_rep[j] {
+            continue;
+        }
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             for dy in -1..=1 {
                 if let Some(&i) = index.get(&Pos3::new(c.x + dx, c.y + dy, c.z + dz)) {
-                    // a repeater r with i < r <= j
-                    if i + 2 <= j && reps_upto[j + 1] > reps_upto[i + 1] {
+                    // a repeater r with i < r < j (neither end a repeater)
+                    if i + 2 <= j && !is_rep[i] && reps_upto[j] > reps_upto[i + 1] {
                         return true;
                     }
                 }
@@ -5755,5 +5999,65 @@ mod lever_strong_power_tests {
         };
         let v = check_path_invariants(&grid, 2, &path);
         assert!(v.iter().any(|m| m.contains("[lever-strong-power]")), "{v:?}");
+    }
+}
+
+#[cfg(test)]
+mod cross_branch_loop_tests {
+    use super::*;
+
+    /// Audit C1 / ERC.LOOP.2 micro-shape: branch A runs x=1..7 with a
+    /// W-facing repeater at x=4 (conducting +x); branch B leaves A at x=6
+    /// (after the repeater) and runs back along z=1 to x=3, touching A's
+    /// pre-repeater cell (3,0,0): the repeater's output feeds its input.
+    #[test]
+    fn cross_branch_bypass_is_caught() {
+        let a: Vec<Pos3> = (1..=7).map(|x| Pos3::new(x, 0, 0)).collect();
+        let rep = RepeaterPlacement {
+            pos: Pos3::new(4, 0, 0),
+            facing: crate::celllib::Direction::West,
+            delay: 1,
+        };
+        let b = vec![
+            Pos3::new(6, 0, 0),
+            Pos3::new(6, 0, 1),
+            Pos3::new(5, 0, 1),
+            Pos3::new(4, 0, 1),
+            Pos3::new(3, 0, 1),
+        ];
+        let mk = |cells: Vec<Pos3>, repeaters: Vec<RepeaterPlacement>| RoutedPath {
+            cells,
+            claims: Vec::new(),
+            start_strength: 15,
+            sink_min: 1,
+            repeaters,
+        };
+        // checker: A alone is clean, A + B is a loop
+        assert!(net_repeater_loops(1, &[mk(a.clone(), vec![rep.clone()])]).is_empty());
+        let v = net_repeater_loops(1, &[mk(a.clone(), vec![rep.clone()]), mk(b.clone(), vec![])]);
+        assert!(v.iter().any(|m| m.contains("[repeater-loop]")), "{v:?}");
+
+        // router: stages after committing A
+        let mut grid = OccupancyGrid::new(GridBounds::new(0, 20, 0, 20, 8));
+        for c in &a {
+            grid.mark(*c, 1);
+        }
+        let mut tree = TreeReps::new();
+        tree.dirs.insert(rep.pos, (1, 0));
+        tree.assign_stages(&a, &[rep.pos]);
+        assert_eq!(tree.stage_of(&Pos3::new(3, 0, 0)), 0);
+        assert_eq!(tree.stage_of(&Pos3::new(6, 0, 0)), 1);
+        let s = tree.stage_of(&b[0]);
+        // B's cells beside the repeater / its output segment are fine ...
+        assert!(!tree.stage_conflict(&grid, 1, Pos3::new(5, 0, 1), s));
+        assert!(!tree.stage_conflict(&grid, 1, Pos3::new(4, 0, 1), s));
+        // ... the one touching the input segment is a bypass
+        assert!(tree.stage_conflict(&grid, 1, Pos3::new(3, 0, 1), s));
+        assert!(path_bypasses_tree(&grid, 1, &tree, &b, &[]));
+        assert!(!path_bypasses_tree(&grid, 1, &tree, &b[..4], &[]));
+        // a fresh (post-repeater) state may touch no committed cell at all
+        assert!(tree.stage_conflict(&grid, 1, Pos3::new(6, 0, 1), STAGE_FRESH));
+        // foreign nets are not this net's tree
+        assert!(!tree.stage_conflict(&grid, 2, Pos3::new(3, 0, 1), s));
     }
 }

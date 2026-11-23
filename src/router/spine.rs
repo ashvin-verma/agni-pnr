@@ -53,7 +53,7 @@ fn env_i32(k: &str, d: i32) -> i32 {
 struct Tree {
     strength_at: HashMap<Pos3, i32>,
     seeds: Vec<Pos3>,
-    rep_dirs: HashMap<Pos3, (i32, i32)>,
+    rep_dirs: TreeReps,
 }
 
 fn facing_for(d: (i32, i32)) -> crate::celllib::Direction {
@@ -129,8 +129,10 @@ fn commit_line(
             crate::celllib::Direction::North => (0, 1),
             _ => (0, -1),
         };
-        t.rep_dirs.insert(r.pos, d);
+        t.rep_dirs.dirs.insert(r.pos, d);
     }
+    let rep_cells: Vec<Pos3> = reps.iter().map(|r| r.pos).collect();
+    t.rep_dirs.assign_stages(&cells, &rep_cells);
     for (i, c) in cells.iter().enumerate() {
         if !t.strength_at.contains_key(c) {
             t.strength_at.insert(*c, strengths[i]);
@@ -297,11 +299,11 @@ fn prewire_inner(
     let mut t = Tree {
         strength_at: HashMap::new(),
         seeds: Vec::new(),
-        rep_dirs: HashMap::new(),
+        rep_dirs: TreeReps::new(),
     };
     t.strength_at.insert(src, ne.source_strength);
     let mut net_cells: Vec<Pos3> = vec![src];
-    let mut rep_dirs_a: HashMap<Pos3, (i32, i32)> = HashMap::new();
+    let mut rep_dirs_a = TreeReps::new();
     let mut strength_a = t.strength_at.clone();
     let fail = |grid: &mut OccupancyGrid, routes: &mut HashMap<NetId, Vec<RoutedPath>>, why: &str| {
         log::warn!("spine: net {} falling back to generic routing: {}", net, why);
@@ -607,6 +609,7 @@ fn prewire_inner(
     for p in paths {
         rep.violations.extend(check_path_invariants(grid, net, p));
     }
+    rep.violations.extend(net_repeater_loops(net, paths));
     // cross-branch repeater rule, linear-time
     let mut rep_at: HashMap<Pos3, (i32, i32)> = HashMap::new();
     for p in paths {

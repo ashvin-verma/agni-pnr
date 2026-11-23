@@ -317,10 +317,16 @@ Not better: depths 3/1 (38), 2/3 (38), 3/2 (40). Forced on small designs,
 depth 2 broke shift8 (6/8 in MCHPRS), hence the size gate. Dropping the y-1
 support claims (`AGNI_PIN_SUPPORT_CLAIMS=0`) is much worse (237).
 
-**Open correctness bugs** (independent checker, `docs/rule_deck.md`, run with
-`AGNI_DRC=1`): that route has 31 HARD violations: 4 cross-branch repeater loops
-(ERC.LOOP.2) and 27 from pads of sink-less input ports (OWN.2, DRV.3, OPEN.1).
-Both block an MCHPRS CPU run.
+**Correctness bugs the deck found, now fixed** (independent checker,
+`docs/rule_deck.md`, run with `AGNI_DRC=1`). That route had 31 HARD violations:
+- Cross-branch repeater loops (ERC.LOOP.2, 4): every tree cell carries a
+  repeater-stage id (`TreeReps`); a branch may not touch own cells of another
+  stage. Checker class `[repeater-loop]`.
+- Pads of sink-less input ports (OWN.2, DRV.3, OPEN.1, 27): now reserved and
+  exported like used pads (`pad_only`).
+- The bypass guard runs on every arrival and no longer treats repeaters as dust.
+
+After: **0 HARD**, 37 failed nets, 480s.
 
 ## Next up
 
