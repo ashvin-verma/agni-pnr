@@ -302,6 +302,26 @@ default) → `tmp/full_oneshot.log`. Cross-check benches in parallel
 abA = cm3+band0 (run 1), abB = cm1+band1 (run 2), abE = one-shot config
 → `tmp/ab{A,B,E}.log`. Baselines: run 1 2627 failed, run 2 2799.
 
+## Pin sealing and the DRC/ERC deck (2026-11-23)
+
+**Pin sealing was the small-net failure class.** A pin reserved only z-1 (its
+own stub). Isolation keeps foreign wires out of z-2 but not z-3, and a foreign
+wire at z-3 makes z-2 unusable, so the pin is sealed. Spreading the placement
+made it worse (13 -> 34 on the 1-in-3 sample). Fix: 2-deep stubs on input pins
+(north) and cell outputs (south), only above 2000 nets. Knobs:
+`AGNI_PIN_STUB_DEPTH`, `AGNI_SRC_STUB_DEPTH`.
+
+Full picorv32 (hard pass, pos1.json): 184 -> 43 (inputs only) -> **35** failed
+(inputs + outputs), 463s, 0 router violations with AGNI_CHECK=1.
+Not better: depths 3/1 (38), 2/3 (38), 3/2 (40). Forced on small designs,
+depth 2 broke shift8 (6/8 in MCHPRS), hence the size gate. Dropping the y-1
+support claims (`AGNI_PIN_SUPPORT_CLAIMS=0`) is much worse (237).
+
+**Open correctness bugs** (independent checker, `docs/rule_deck.md`, run with
+`AGNI_DRC=1`): that route has 31 HARD violations: 4 cross-branch repeater loops
+(ERC.LOOP.2) and 27 from pads of sink-less input ports (OWN.2, DRV.3, OPEN.1).
+Both block an MCHPRS CPU run.
+
 ## Next up
 
 - Read run 3 + A/B logs; if abE doesn't beat abA, the one-shot config is wrong — rerun full with the winner.

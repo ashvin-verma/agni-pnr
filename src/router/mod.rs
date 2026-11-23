@@ -183,6 +183,11 @@ struct OccupancyGrid {
     /// ladder's invariant: never perturb a design that already routes). See
     /// `pin_claim_cells`.
     corridor_sinks: HashSet<Pos3>,
+    /// Depth of every input pin's private north escape stub (z-1..z-N).
+    /// Set once before pin claims (see `pin_stub_depth`).
+    pin_stub_depth: i32,
+    /// Same for cell OUTPUT pins' south stub (z+1..z+N); see `src_stub_depth`.
+    src_stub_depth: i32,
     /// Owner net of each corridor sink. The corridor GATE (only-enter-z-1
     /// flat-from-due-north) exists so the OWNER's arrival is straight-flat
     /// enough to host a boost repeater; applying it to every other net's
@@ -213,6 +218,8 @@ impl OccupancyGrid {
             frozen: HashSet::new(),
             frozen_bm: Vec::new(),
             corridor_sinks: HashSet::new(),
+            pin_stub_depth: 1,
+            src_stub_depth: 1,
             corridor_owner: HashMap::new(),
             corridor_owned: std::env::var("AGNI_CORRIDOR_OWNED")
                 .map(|v| v != "0")
@@ -2000,6 +2007,8 @@ fn route_guarded(
     // additionally get a private L-shaped escape lane into the open
     // backfield (z < port row) so port nets can always leave the row.
     let top_level_ports: HashSet<Pos3> = placement.port_positions.values().copied().collect();
+    grid.pin_stub_depth = pin_stub_depth(net_endpoints.len());
+    grid.src_stub_depth = src_stub_depth(net_endpoints.len());
     for ne in &net_endpoints {
         claim_pin_access(&mut grid, ne, &top_level_ports);
 
@@ -2082,20 +2091,30 @@ fn pin_claim_cells(
     top_level_ports: &HashSet<Pos3>,
 ) -> Vec<(Pos3, ClaimKind)> {
     let mut out: Vec<(Pos3, ClaimKind)> = Vec::new();
+    // A/B knob (rule-gap audit R3): AGNI_PIN_SUPPORT_CLAIMS=0 drops the y-1
+    // Plain support reservations under pins and stubs. MEASURED WORSE on
+    // picorv32 (small-net fails 9 -> 157, full 43 -> 237): the y-1 claims
+    // are not redundant in practice. Kept only as a kill-switch.
+    let sup = pin_support_claims();
     let mut add = |pos: Pos3, out: &mut Vec<(Pos3, ClaimKind)>| {
         out.push((pos, ClaimKind::Plain));
-        out.push((Pos3::new(pos.x, pos.y - 1, pos.z), ClaimKind::Plain));
+        if sup {
+            out.push((Pos3::new(pos.x, pos.y - 1, pos.z), ClaimKind::Plain));
+        }
         // Private escape stub. Cell pins sit on a cell's north (inputs) or
         // south (outputs) edge, flanked E/W and on the interior side by
         // their own cell body — the ONLY way out is the one z-column into
-        // the open channel. Reserve a 2-deep stub (plus supports) on BOTH
-        // z-sides: the side pointing into the cell body is already a
+        // the open channel. Reserve a 1-deep stub (z±1, plus supports) on
+        // BOTH z-sides (input pins extend theirs north to z-N, see
+        // `pin_stub_depth`): the side pointing into the cell body is already a
         // blocker so those claims are no-ops, while the open side keeps
         // the pin from being isolation-sealed by a neighbor's wire. Marks
         // occ=net, so isolation forbids any foreign wire within cardinal 1.
         for dz in [-1i32, 1] {
             out.push((Pos3::new(pos.x, pos.y, pos.z + dz), ClaimKind::Plain));
-            out.push((Pos3::new(pos.x, pos.y - 1, pos.z + dz), ClaimKind::Plain));
+            if sup {
+                out.push((Pos3::new(pos.x, pos.y - 1, pos.z + dz), ClaimKind::Plain));
+            }
         }
         if top_level_ports.contains(&pos) {
             out.push((Pos3::new(pos.x, pos.y, pos.z - 1), ClaimKind::Plain));
@@ -2104,6 +2123,18 @@ fn pin_claim_cells(
         }
     };
     add(ne.source, &mut out);
+    // Cell OUTPUT pins: extend the south escape stub to z+N (rule-gap audit
+    // R2 — the mirror of the input-pin sealing; see `src_stub_depth`).
+    // Top-level ports have their own escape lane above.
+    if !top_level_ports.contains(&ne.source) {
+        let s = ne.source;
+        for dz in 2..=grid.src_stub_depth {
+            out.push((Pos3::new(s.x, s.y, s.z + dz), ClaimKind::Plain));
+            if sup {
+                out.push((Pos3::new(s.x, s.y - 1, s.z + dz), ClaimKind::Plain));
+            }
+        }
+    }
     for &(sink, sink_min) in &ne.sinks {
         add(sink, &mut out);
         // Input pins are tree LEAVES whose wire must stay a straight N-S
@@ -2130,15 +2161,16 @@ fn pin_claim_cells(
                 out.push((Pos3::new(sink.x + dx, sink.y, sink.z), ClaimKind::AirGuard));
                 out.push((Pos3::new(sink.x + dx, sink.y - 1, sink.z), ClaimKind::AirGuard));
             }
-            // Experiment (AGNI_PIN_STUB_DEPTH=N, default 1 = off): extend the
-            // input pin's north escape stub to z-N. With the default 1-deep
-            // stub, isolation keeps foreign wires off z-2 but not z-3, and a
-            // single foreign E-W wire at z-3 seals z-2 (and the y+1 cells
-            // above it) for the owner — 100% of small-net hard-pass failures
-            // on picorv32 show exactly that.
-            for dz in 2..=pin_stub_depth() {
+            // Extend the input pin's north escape stub to z-N (N =
+            // grid.pin_stub_depth, 2 on >2000-net designs, else 1; see
+            // `pin_stub_depth`). With a 1-deep stub, isolation keeps foreign
+            // wires off z-2 but not z-3, and a single foreign E-W wire at z-3
+            // seals z-2 (and the y+1 cells above it) for the owner.
+            for dz in 2..=grid.pin_stub_depth {
                 out.push((Pos3::new(sink.x, sink.y, sink.z - dz), ClaimKind::Plain));
-                out.push((Pos3::new(sink.x, sink.y - 1, sink.z - dz), ClaimKind::Plain));
+                if sup {
+                    out.push((Pos3::new(sink.x, sink.y - 1, sink.z - dz), ClaimKind::Plain));
+                }
             }
             // Reserved straight approach corridor for HIGH-MINIMUM input pins
             // (XOR≥3, MUX≥4, DFF C≥5). Such a pin only conducts if the signal
@@ -2189,14 +2221,37 @@ fn pin_claim_cells(
     out
 }
 
-fn pin_stub_depth() -> i32 {
-    static D: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *D.get_or_init(|| {
-        std::env::var("AGNI_PIN_STUB_DEPTH")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1)
-    })
+/// Input-pin escape-stub depth (AGNI_PIN_STUB_DEPTH overrides).
+///
+/// Pin sealing (picorv32, 2026-11): with a 1-deep stub isolation keeps
+/// foreign wires off z-2 but not z-3, and one foreign E-W wire at z-3 seals
+/// the pin — 100% of small-net hard-pass failures. Depth 2 cut small-net
+/// failures 86 -> 9 and full-run 184 -> 43 while making the hard pass ~45%
+/// faster. Size-gated like corridor_min: on the suite depth 2 re-timed
+/// shift8 in MCHPRS (8/8 -> 6/8), and the suite never seals a pin anyway.
+/// Depth 3/4 over-reserve small nets (small-net fails 15/20 vs 9; full 38).
+fn pin_stub_depth(n_nets: usize) -> i32 {
+    std::env::var("AGNI_PIN_STUB_DEPTH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if n_nets > 2000 { 2 } else { 1 })
+}
+
+/// Output-pin escape-stub depth (AGNI_SRC_STUB_DEPTH overrides). Same
+/// sealing geometry as inputs, mirrored south: a foreign wire at z+3 seals
+/// a 1-deep source stub and fails EVERY sink of the net. On picorv32 (with
+/// input depth 2) depth 2 cut full-run failures 43 -> 35, small-net 9 -> 4;
+/// depth 3 was worse (38 / 8). Size-gated with `pin_stub_depth`.
+fn src_stub_depth(n_nets: usize) -> i32 {
+    std::env::var("AGNI_SRC_STUB_DEPTH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if n_nets > 2000 { 2 } else { 1 })
+}
+
+fn pin_support_claims() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("AGNI_PIN_SUPPORT_CLAIMS").map(|v| v != "0").unwrap_or(true))
 }
 
 fn claim_pin_access(
