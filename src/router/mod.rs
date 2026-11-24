@@ -2222,6 +2222,72 @@ fn route_guarded(
     })
 }
 
+/// AGNI_ORDER=padfirst|padriver (experiment, default off): route pad-zone nets
+/// (a pad endpoint, or a pin in the cell row facing the pads) before the rest,
+/// because late-routed pad nets find their corridor sealed
+/// (docs/routing_policy.md 2.1, 3.1). Nets with more than
+/// AGNI_ORDER_MAX_SINKS (64) sinks keep their place, so the clock and other
+/// mega-trees do not go first. `padriver` nests bits by pad x: east-leaving
+/// nets from the east end, west-leaving from the west end.
+fn pad_first_order(
+    order: Vec<usize>,
+    nets: &[NetEndpoints],
+    ports: &HashSet<Pos3>,
+) -> Vec<usize> {
+    let river = match std::env::var("AGNI_ORDER").as_deref() {
+        Ok("padfirst") => false,
+        Ok("padriver") => true,
+        _ => return order,
+    };
+    let max_sinks = std::env::var("AGNI_ORDER_MAX_SINKS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(64);
+    let is_pad_net = |i: usize| {
+        let ne = &nets[i];
+        ne.sinks.len() <= max_sinks
+            && std::iter::once(ne.source)
+                .chain(ne.sinks.iter().map(|s| s.0))
+                .any(|p| p.z == 0 || ports.contains(&p))
+    };
+    // AGNI_ORDER_MIN_RANK: nets below this rank keep their place at the front;
+    // only the larger ones are reordered among themselves.
+    let min_rank = std::env::var("AGNI_ORDER_MIN_RANK")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let (mut head, order): (Vec<usize>, Vec<usize>) =
+        order.into_iter().partition(|&i| i < min_rank);
+    let (mut first, rest): (Vec<usize>, Vec<usize>) =
+        order.into_iter().partition(|&i| is_pad_net(i));
+    if river {
+        // hp-sorted row-pin nets (no pad) stay ahead; pad nets nest by x.
+        first.sort_by_key(|&i| {
+            let ne = &nets[i];
+            let pts: Vec<Pos3> = std::iter::once(ne.source)
+                .chain(ne.sinks.iter().map(|s| s.0))
+                .collect();
+            match pts.iter().find(|p| ports.contains(*p)) {
+                None => (0, 0),
+                Some(pad) => {
+                    let mean = pts.iter().map(|p| p.x as i64).sum::<i64>() / pts.len() as i64;
+                    let x = pad.x as i64;
+                    (1, if mean >= x { -x } else { x })
+                }
+            }
+        });
+    }
+    log::info!(
+        "AGNI_ORDER: {} pad-zone nets moved up (river={}), {} after",
+        first.len(),
+        river,
+        rest.len()
+    );
+    head.extend(first);
+    head.extend(rest);
+    head
+}
+
 /// Reserve routability for a net's pins: the pin cell, an escape cell
 /// below it, and (for top-level I/O ports) an L-shaped lane into the
 /// backfield. Claimed cells are flagged pin_reserved so no other net can
@@ -2934,6 +3000,7 @@ fn route_with_negotiation(
     let hard_order: Vec<usize> = (0..net_endpoints.len().min(if hard_fail_loaded.is_some() { 0 } else { route_first_n }))
         .filter(|&i| attempt[i] && !spine_done.contains(&i))
         .collect();
+    let hard_order = pad_first_order(hard_order, net_endpoints, top_level_ports);
     let par_threads = par::par_threads();
     let par_min_nets = env_usize("AGNI_PAR_MIN_NETS").unwrap_or(500);
     let use_par = par_threads > 1 && net_endpoints.len() >= par_min_nets;

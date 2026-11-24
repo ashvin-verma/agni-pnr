@@ -27,6 +27,14 @@ const TOP_LEVEL_PORT_CELL_ID: CellId = u32::MAX;
 /// other.
 pub const PORT_ROW_Z: i32 = -5;
 
+/// `PORT_ROW_Z`, or AGNI_PORT_ROW_Z (experiment: deeper I/O corridor).
+pub fn port_row_z() -> i32 {
+    std::env::var("AGNI_PORT_ROW_Z")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(PORT_ROW_Z)
+}
+
 #[derive(Debug, Clone)]
 pub struct Placement {
     pub cell_positions: HashMap<CellId, Pos3>,
@@ -174,7 +182,7 @@ pub fn place(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) ->
             // (z-1/z+1) can never adjoin a cell pin's stubs — at z=-2 the
             // two stub sets met in the single z=-1 row and either shorted
             // (pre-isolation-fix) or sealed every pin (post-fix).
-            port_positions.insert(endpoint_name, Pos3::new(port_x, 0, PORT_ROW_Z));
+            port_positions.insert(endpoint_name, Pos3::new(port_x, 0, port_row_z()));
             port_x += port_pitch();
         }
     }

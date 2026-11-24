@@ -96,7 +96,7 @@ pub fn export_problem(
         "row_pitch": row_pitch,
         "max_depth": max_depth,
         "num_rows": num_rows,
-        "port_row_z": PORT_ROW_Z,
+        "port_row_z": port_row_z(),
         "target_utilization": 0.3,
         "cell_area_fraction": cell_area as f64 / footprint_area.max(1) as f64,
         "cells": cells,
