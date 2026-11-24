@@ -386,3 +386,13 @@ below the true critical path produces genuinely wrong captures.
 - `examples/run_clocked_suite.sh` = validation (STA period passes, too-short fails). `examples/tinycpu.v`
   is a picorv32-interface toy for sim-cpu / sim-cpu-mc. Known flow limits seen: `--anneal` failed to
   route shift8e and tinycpu (1 net) - the row placer routes them.
+
+## Hold violations and the falling-edge-launch DFF (2026-11-24)
+
+picorv32 failed in MCHPRS at any period because of HOLD: clock arrival 10..449 rt,
+6.7k-8.8k of 47k flop pairs had negative hold slack (worst -54). `sim-cpu-mc` now
+prints a hold report (`src/sim/hold.rs`) and `--lockstep N` compares every cell pin
+each cycle from reset, dumping N divergent cycles with measured C/D ticks.
+`AGNI_DFF=fall`: `$_DFF_P_` captures on the rise, changes Q on the fall (same
+footprint and pins); hold slack grows by the clock high time. With it picorv32
+is CHECK PASS over 1100 cycles in MCHPRS, all pins equal to gate level.

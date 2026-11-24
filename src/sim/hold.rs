@@ -74,7 +74,9 @@ pub fn analyze(
                 }
             }
             if let Some(q) = conn("Q") {
-                flops.push((c.id, q, def.delay_ticks as i32));
+                // only `$_DFF_P_` has a falling-edge-launch variant
+                let off = if c.cell_type == "$_DFF_P_" { launch_offset } else { 0 };
+                flops.push((c.id, q, def.delay_ticks as i32 + off));
             }
             continue;
         }
@@ -96,7 +98,7 @@ pub fn analyze(
     }
     rep.endpoints = flops.len();
     for (fid, q, c2q) in &flops {
-        let launch = rep.clk_arr.get(fid).copied().unwrap_or(0) + c2q + launch_offset;
+        let launch = rep.clk_arr.get(fid).copied().unwrap_or(0) + c2q;
         let mut dist: HashMap<NetId, i32> = HashMap::new();
         let mut heap = BinaryHeap::new();
         dist.insert(*q, 0);
