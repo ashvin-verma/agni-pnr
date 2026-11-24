@@ -820,8 +820,7 @@ pub(super) fn run(
 fn enclosure(g: &OccupancyGrid, p: Pos3, net: NetId) -> String {
     let mut out = String::new();
     for y in (p.y - 2..=p.y + 2).rev() {
-        out.push_str(&format!("  y={y}
-"));
+        out.push_str(&format!("  y={y}\n"));
         for z in p.z - 7..=p.z + 4 {
             out.push_str(&format!("   z{z:>4} "));
             for x in p.x - 7..=p.x + 7 {
@@ -846,8 +845,7 @@ fn enclosure(g: &OccupancyGrid, p: Pos3, net: NetId) -> String {
                 };
                 out.push_str(&format!("{c:>7}"));
             }
-            out.push('
-');
+            out.push('\n');
         }
     }
     out
@@ -867,8 +865,7 @@ fn report_left(
         if !routes.contains_key(&ne.net_id) {
             // nothing routed at all: show what encloses the driver
             log::info!(
-                "REPAIR-DRIVER net {} at ({},{},{})
-{}",
+                "REPAIR-DRIVER net {} at ({},{},{})\n{}",
                 ne.net_id, ne.source.x, ne.source.y, ne.source.z,
                 enclosure(grid, ne.source, ne.net_id)
             );
