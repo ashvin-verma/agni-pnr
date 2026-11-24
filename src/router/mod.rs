@@ -7,6 +7,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 mod ckpt;
 mod par;
+mod repair;
 mod spine;
 
 const MAX_SIGNAL_STRENGTH: i32 = 15;
@@ -713,6 +714,28 @@ trait GridView {
     #[inline(always)]
     fn is_frozen(&self, n: NetId) -> bool {
         self.base().is_frozen(n)
+    }
+
+    /// Staircase headroom test for cell `hidx`: None = the diagonal would be
+    /// cut or shorted there, Some(extra) = usable at that extra search cost
+    /// (always 0 here; the repair search prices foreign headroom).
+    #[inline]
+    fn headroom(&self, hidx: usize, net_id: NetId, soft_penalty: Option<u32>) -> Option<u32> {
+        let occ = self.occ(hidx);
+        if occ == CELL_BLOCKER || occ == SUPPORT_BLOCKER {
+            return None;
+        }
+        match occ_to_net(occ) {
+            // own WIRE in headroom cuts the diagonal; own claim is fine
+            Some(o) if o == net_id && !self.claimed(hidx) => None,
+            Some(o)
+                if o != net_id
+                    && (soft_penalty.is_none() || self.pin_reserved(hidx) || self.is_frozen(o)) =>
+            {
+                None
+            }
+            _ => Some(0),
+        }
     }
 
     /// Can `net_id` place a WIRE at `pos`, and at what extra cost?
@@ -1677,6 +1700,7 @@ fn guide_path<G: GridView>(
     limit: SearchWindow,
     budget: usize,
     via_cost: u32,
+    soft_penalty: Option<u32>,
 ) -> Guide {
     let epoch = astar.begin_epoch();
     let mut open: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new(); // (f, g, idx)
@@ -1686,7 +1710,7 @@ fn guide_path<G: GridView>(
     };
     for dy in -1..=1 {
         let n = Pos3::new(sink.x, sink.y + dy, sink.z - 1);
-        if !limit.contains(n) || grid.passability(&n, net_id, 0, false, None).is_none() {
+        if !limit.contains(n) || grid.passability(&n, net_id, 0, false, soft_penalty).is_none() {
             continue;
         }
         if let Some(idx) = grid.index(n) {
@@ -1768,27 +1792,27 @@ fn guide_path<G: GridView>(
             if astar.is_closed(nidx, epoch) {
                 continue;
             }
-            let ng = g + 1 + if dy != 0 { via_cost } else { 0 };
+            let mut ng = g + 1 + if dy != 0 { via_cost } else { 0 };
             if ng >= astar.cost_at(nidx, epoch) {
                 continue;
             }
-            if grid.passability(&next, net_id, 0, false, None).is_none() {
+            let Some(cross) = grid.passability(&next, net_id, 0, false, soft_penalty) else {
                 continue;
-            }
+            };
+            let mut extra = cross;
             if dy != 0 {
                 let lower = if dy > 0 { p } else { next };
                 let head = Pos3::new(lower.x, lower.y + 1, lower.z);
-                match grid.index(head) {
-                    Some(hidx) => {
-                        if grid.occ(hidx) == CELL_BLOCKER
-                            || grid.occ(hidx) == SUPPORT_BLOCKER
-                            || grid.net_at_index(hidx).is_some_and(|o| o != net_id)
-                            || (grid.net_at_index(hidx) == Some(net_id) && !grid.claimed(hidx))
-                        {
-                            continue;
-                        }
-                    }
+                match grid.index(head).and_then(|h| grid.headroom(h, net_id, soft_penalty)) {
+                    Some(c) => extra += c,
                     None => continue,
+                }
+            }
+            // soft (repair) searches only: extra is 0 in the hard pass
+            if extra > 0 {
+                ng += extra;
+                if ng >= astar.cost_at(nidx, epoch) {
+                    continue;
                 }
             }
             astar.set(nidx, epoch, ng, idx as u32);
@@ -2631,7 +2655,22 @@ fn commit_branch<G: GridView>(
         sink_min,
         &tree_cells,
     );
-    for r in &reps {
+    routed.repeaters = reps;
+    absorb_branch(grid, routed, strength_at, net_cells, tree_rep_dirs);
+}
+
+/// Add one planned branch to the net's tree state: repeater directions,
+/// stage ids, per-cell strengths and the seed list for later branches. Also
+/// replayed over stored paths to rebuild a net's tree state (repair.rs).
+fn absorb_branch<G: GridView>(
+    grid: &G,
+    routed: &RoutedPath,
+    strength_at: &mut HashMap<Pos3, i32>,
+    net_cells: &mut Vec<Pos3>,
+    tree_rep_dirs: &mut TreeReps,
+) {
+    let reps = &routed.repeaters;
+    for r in reps {
         // facing = input side, so conduction is the opposite way
         let cd = match r.facing {
             crate::celllib::Direction::West => (1, 0),
@@ -2644,7 +2683,6 @@ fn commit_branch<G: GridView>(
     }
     let rep_cells: Vec<Pos3> = reps.iter().map(|r| r.pos).collect();
     tree_rep_dirs.assign_stages(&routed.cells, &rep_cells);
-    routed.repeaters = reps;
     let mut s = routed.start_strength;
     for (i, c) in routed.cells.iter().enumerate() {
         if i > 0 {
@@ -3045,6 +3083,22 @@ fn route_with_negotiation(
         };
         let (w, r, s) = finalize(net_endpoints, &routes, &fully_routed);
         return (w, r, s, violations);
+    }
+
+    // post-hard-pass transactional sink repair (AGNI_SINK_REPAIR=1)
+    if repair::enabled() {
+        repair::run(
+            grid,
+            astar,
+            net_endpoints,
+            &index_by_net,
+            top_level_ports,
+            config,
+            &mut routes,
+            &mut fully_routed,
+            bounded_fallback,
+        );
+        queue.retain(|&i| !fully_routed[i]);
     }
 
     // freeze mega-trees (clock/reset): evicting them thrashes the chip
@@ -4737,6 +4791,7 @@ fn route_net_astar<G: GridView>(
             limit,
             budget,
             config.via_penalty,
+            None,
         ) {
             Guide::Sealed => {
                 // no tree cell reaches the sink inside the largest window
@@ -5498,24 +5553,12 @@ fn route_net_astar_attempt_inner<G: GridView>(
 
             // staircase headroom must be routable-clear for the diagonal
             // connection to form (foreign wire there cuts/shorts it)
+            let mut head_cost = 0u32;
             if dy != 0 {
                 let lower = if dy > 0 { current.pos } else { next };
                 let head = Pos3::new(lower.x, lower.y + 1, lower.z);
-                match grid.index(head) {
-                    Some(hidx) => {
-                        let blocked = grid.occ(hidx) == CELL_BLOCKER
-                            || grid.occ(hidx) == SUPPORT_BLOCKER
-                            // own WIRE in headroom cuts the diagonal; own
-                            // claim (already headroom) is fine
-                            || matches!(grid.net_at_index(hidx), Some(o) if o == net_id
-                                && !grid.claimed(hidx))
-                            || matches!(grid.net_at_index(hidx), Some(o) if o != net_id
-                                && (soft_penalty.is_none() || grid.pin_reserved(hidx)
-                                    || grid.is_frozen(o)));
-                        if blocked {
-                            continue;
-                        }
-                    }
+                match grid.index(head).and_then(|h| grid.headroom(h, net_id, soft_penalty)) {
+                    Some(c) => head_cost = c,
                     None => continue,
                 }
             }
@@ -5623,7 +5666,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                 }
             }
 
-            let mut move_cost: u32 = 1 + cross_cost;
+            let mut move_cost: u32 = 1 + cross_cost + head_cost;
 
             if let Some(prev_d) = current.prev_dir {
                 if prev_d != dir_id {

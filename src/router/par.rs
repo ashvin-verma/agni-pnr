@@ -175,18 +175,18 @@ pub(super) fn net_retry() -> bool {
 /// Write-through view of the live grid that journals every cell word it
 /// changes, so a whole `route_net` can be rolled back exactly (support solids
 /// included, unlike `rip_net`). Reads go straight to the grid: full speed.
-struct JournalGrid<'a> {
-    g: &'a mut OccupancyGrid,
-    log: Vec<(usize, u32)>,
+pub(super) struct JournalGrid<'a> {
+    pub(super) g: &'a mut OccupancyGrid,
+    pub(super) log: Vec<(usize, u32)>,
 }
 
 impl JournalGrid<'_> {
-    fn save(&mut self, pos: Pos3) {
+    pub(super) fn save(&mut self, pos: Pos3) {
         if let Some(i) = self.g.bounds.index(pos) {
             self.log.push((i, self.g.cells[i]));
         }
     }
-    fn rollback(&mut self) {
+    pub(super) fn rollback(&mut self) {
         while let Some((i, w)) = self.log.pop() {
             self.g.cells[i] = w;
         }
