@@ -1,0 +1,406 @@
+//! Pin-level lockstep comparison of the routed CPU in MCHPRS against the
+//! gate-level model, every clock cycle from the start of reset.
+
+use super::clocked::{Engine, McCpuPort};
+use super::cpu_harness::{BusSample, CpuPort, GatePort};
+use super::mc::PASTE_ORIGIN;
+use super::redstone::PostPnrSim;
+use crate::celllib::{CellLibrary, PortDirection, Pos3};
+use crate::netlist::{NetId, Netlist};
+use crate::placer::Placement;
+use crate::router::RoutingResult;
+use anyhow::Result;
+use mchprs_blocks::blocks::Block;
+use mchprs_blocks::BlockPos;
+use mchprs_world::World;
+use std::collections::HashMap;
+
+/// One cell pin.
+pub struct PinRef {
+    pub port: String,
+    pub net: NetId,
+    pub pos: BlockPos,
+    /// grid position (same frame as the routed paths)
+    pub grid: Pos3,
+}
+
+/// What the design says about every cell pin.
+pub struct PinMap {
+    pub inputs: HashMap<u32, Vec<PinRef>>,
+    pub outputs: HashMap<u32, PinRef>,
+    /// cell id -> (name, type)
+    pub cells: HashMap<u32, (String, String)>,
+    pub net_names: HashMap<NetId, String>,
+    /// output ports: (name, net, pos)
+    pub ports: Vec<(String, NetId, BlockPos)>,
+    pub paths: HashMap<NetId, Vec<Vec<Pos3>>>,
+    pub origin: Pos3,
+}
+
+fn to_world(p: Pos3, origin: Pos3) -> BlockPos {
+    BlockPos::new(
+        p.x - origin.x + PASTE_ORIGIN.0,
+        p.y - origin.y + PASTE_ORIGIN.1,
+        p.z - origin.z + PASTE_ORIGIN.2,
+    )
+}
+
+impl PinMap {
+    pub fn build(
+        nl: &Netlist,
+        lib: &CellLibrary,
+        pl: &Placement,
+        routing: &RoutingResult,
+        origin: Pos3,
+    ) -> Self {
+        let mut m = PinMap {
+            inputs: HashMap::new(),
+            outputs: HashMap::new(),
+            cells: HashMap::new(),
+            net_names: HashMap::new(),
+            ports: Vec::new(),
+            paths: HashMap::new(),
+            origin,
+        };
+        for w in &routing.wires {
+            m.paths.entry(w.net_id).or_default().push(w.path.clone());
+        }
+        for n in &nl.nets {
+            if let Some(nm) = &n.name {
+                m.net_names.insert(n.id, nm.clone());
+            }
+            if !m.paths.contains_key(&n.id) {
+                continue;
+            }
+            for (cid, port) in &n.sinks {
+                if *cid == u32::MAX {
+                    if let Some(p) = pl.port_positions.get(port) {
+                        m.ports.push((port.clone(), n.id, to_world(*p, origin)));
+                    }
+                }
+            }
+        }
+        for c in &nl.cells {
+            let (Some(d), Some(at)) = (lib.get(&c.cell_type), pl.cell_positions.get(&c.id)) else {
+                continue;
+            };
+            m.cells.insert(c.id, (c.name.clone(), c.cell_type.clone()));
+            for p in &d.ports {
+                let Some(&net) = c.connections.get(&p.name).and_then(|v| v.first()) else { continue };
+                let grid = *at + p.position;
+                let r = PinRef { port: p.name.clone(), net, pos: to_world(grid, origin), grid };
+                match p.direction {
+                    PortDirection::Input => m.inputs.entry(c.id).or_default().push(r),
+                    PortDirection::Output => {
+                        m.outputs.insert(c.id, r);
+                    }
+                }
+            }
+        }
+        m
+    }
+    fn is_dff(&self, id: u32) -> bool {
+        self.cells[&id].1.contains("DFF")
+    }
+    fn name(&self, net: NetId) -> &str {
+        self.net_names.get(&net).map(|s| s.as_str()).unwrap_or("")
+    }
+}
+
+fn power(eng: &mut Engine, pos: BlockPos) -> u8 {
+    let on = eng.level_at(pos);
+    match eng.mc.world.get_block(pos) {
+        Block::RedstoneWire(w) => w.power,
+        _ => 15 * on as u8,
+    }
+}
+
+/// Measured tick behaviour of one flop around one rising clock edge,
+/// relative to the clock lever edge.
+#[derive(Default, Clone)]
+struct EdgeTrace {
+    c_rise: Option<u32>,
+    d_changes: Vec<u32>,
+}
+
+/// Drives `McCpuPort` and the gate-level model with the same inputs
+/// (MCHPRS closes the bus loop) and compares every pin before each edge.
+pub struct LockstepPort<'a> {
+    pub mc: McCpuPort<'a>,
+    pub gate: PostPnrSim,
+    pub pins: PinMap,
+    /// predicted clock arrival per flop (STA), for the measured check
+    pub clk_arr: HashMap<u32, i32>,
+    /// predicted worst hold slack of violating flops
+    pub hold_slack: HashMap<u32, i32>,
+    /// divergent cycles still to be dumped in full; ticks are traced
+    /// around every edge while this is non-zero
+    pub verbose_left: usize,
+    pub abs_cycle: usize,
+    pub first_wrong: Option<usize>,
+    pub wrong_cycles: usize,
+    prev_pin: HashMap<(u32, String), bool>,
+    prev_gate: HashMap<NetId, bool>,
+    trace: HashMap<u32, EdgeTrace>,
+    compared: bool,
+    checked_clk: bool,
+}
+
+impl<'a> LockstepPort<'a> {
+    pub fn new(
+        mc: McCpuPort<'a>,
+        gate: PostPnrSim,
+        pins: PinMap,
+        hold: &super::hold::HoldReport,
+        verbose: usize,
+    ) -> Self {
+        let mut hold_slack: HashMap<u32, i32> = HashMap::new();
+        for v in &hold.violating {
+            let e = hold_slack.entry(v.to).or_insert(v.slack);
+            *e = (*e).min(v.slack);
+        }
+        Self {
+            mc,
+            gate,
+            pins,
+            clk_arr: hold.clk_arr.clone(),
+            hold_slack,
+            verbose_left: verbose,
+            abs_cycle: 0,
+            first_wrong: None,
+            wrong_cycles: 0,
+            prev_pin: HashMap::new(),
+            prev_gate: HashMap::new(),
+            trace: HashMap::new(),
+            compared: false,
+            checked_clk: false,
+        }
+    }
+
+    fn compare(&mut self) -> Result<()> {
+        if self.compared {
+            return Ok(());
+        }
+        self.compared = true;
+        self.mc.to_sample()?;
+        let gate: HashMap<NetId, bool> = self.gate.net_values().into_iter().collect();
+        let gv_of = |n: NetId| gate.get(&n).copied().unwrap_or(false);
+        let mut pin: HashMap<(u32, String), bool> = HashMap::new();
+        let mut ids: Vec<u32> = self.pins.cells.keys().copied().collect();
+        ids.sort();
+        let pm = &self.pins;
+        let eng = &mut *self.mc.eng;
+        let mut flop_wrong = Vec::new();
+        let mut flop_total = 0;
+        let mut gate_root = Vec::new(); // inputs right, output wrong
+        let mut wire_root = Vec::new(); // driver right, sink pin wrong
+        let (mut outs_wrong, mut ins_wrong) = (0, 0);
+        for id in &ids {
+            let dff = pm.is_dff(*id);
+            let mut in_ok = true;
+            for p in pm.inputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let mv = eng.level_at(p.pos);
+                pin.insert((*id, p.port.clone()), mv);
+                // (the clock is low in the gate model at every sample)
+                let gv = gv_of(p.net);
+                if mv != gv {
+                    in_ok = false;
+                    ins_wrong += 1;
+                    let src = pm.paths.get(&p.net).and_then(|w| w.first()).and_then(|w| w.first());
+                    if src.map_or(false, |c| eng.level_at(to_world(*c, pm.origin)) == gv) {
+                        wire_root.push((*id, p.port.clone(), p.net, gv));
+                    }
+                }
+            }
+            let Some(o) = pm.outputs.get(id) else { continue };
+            let mv = eng.level_at(o.pos);
+            pin.insert((*id, o.port.clone()), mv);
+            let gv = gv_of(o.net);
+            if mv != gv {
+                outs_wrong += 1;
+                if dff {
+                    flop_total += 1;
+                    // root flops: those that did not just inherit a wrong D
+                    let d = pm.inputs[id].iter().find(|p| p.port == "D").unwrap();
+                    let d_ok = self.prev_pin.get(&(*id, "D".to_string()))
+                        == self.prev_gate.get(&d.net);
+                    if d_ok {
+                        flop_wrong.push((*id, o.net, gv));
+                    }
+                } else if in_ok {
+                    gate_root.push((*id, o.net, gv));
+                }
+            }
+        }
+        let ports_wrong: Vec<&str> = pm
+            .ports
+            .iter()
+            .filter(|(_, n, p)| eng.level_at(*p) != gv_of(*n))
+            .map(|(s, _, _)| s.as_str())
+            .collect();
+        let any = outs_wrong + ins_wrong + ports_wrong.len() > 0;
+        if any {
+            self.wrong_cycles += 1;
+        }
+        if self.verbose_left > 0 {
+            println!(
+                "lockstep cycle {}: outputs wrong {} (flops {}, with a right D before the edge: {}), input pins wrong {}, ports wrong {}; roots: gate {} wire {}",
+                self.abs_cycle, outs_wrong, flop_total, flop_wrong.len(), ins_wrong, ports_wrong.len(),
+                gate_root.len(), wire_root.len()
+            );
+        }
+        if any && self.first_wrong.is_none() {
+            self.first_wrong = Some(self.abs_cycle);
+        }
+        if any && self.verbose_left > 0 {
+            self.verbose_left -= 1;
+            let lim = 30;
+            let early = flop_wrong
+                .iter()
+                .filter(|(id, _, _)| {
+                    self.trace.get(id).map_or(false, |t| match t.c_rise {
+                        Some(c) => t.d_changes.iter().any(|&d| d <= c),
+                        None => true,
+                    })
+                })
+                .count();
+            println!(
+                "  root flops whose D pin changed at or before their own C rise: {} of {}",
+                early,
+                flop_wrong.len()
+            );
+            for (id, net, gv) in flop_wrong.iter().take(lim) {
+                let t = self.trace.get(id).cloned().unwrap_or_default();
+                let d = pm.inputs[id].iter().find(|p| p.port == "D").unwrap();
+                println!(
+                    "  flop {} net {} '{}' at {:?}: Q gate={} mc={} | D net {} '{}' before edge={:?} now={:?} | C rise +{:?} (sta {:?}), D changes +{:?}, predicted hold slack {:?}",
+                    id, net, pm.name(*net), pm.outputs[id].grid, *gv as u8, !*gv as u8,
+                    d.net, pm.name(d.net),
+                    self.prev_pin.get(&(*id, "D".into())), pin.get(&(*id, "D".into())),
+                    t.c_rise, self.clk_arr.get(id), t.d_changes, self.hold_slack.get(id)
+                );
+            }
+            for (id, net, gv) in gate_root.iter().take(lim) {
+                println!(
+                    "  gate-root {} {} net {} '{}' gate={} at {:?}; inputs (port, net, strength) {:?}",
+                    id, pm.cells[id].1, net, pm.name(*net), *gv as u8, pm.outputs[id].grid,
+                    pm.inputs[id].iter().map(|p| (p.port.as_str(), p.net, power(eng, p.pos))).collect::<Vec<_>>()
+                );
+            }
+            for (id, port, net, gv) in wire_root.iter().take(lim) {
+                let pr = pm.inputs[id].iter().find(|p| &p.port == port).unwrap();
+                print!(
+                    "  wire-root net {} '{}' gate={} sink {} {}.{} at {:?}:",
+                    net, pm.name(*net), *gv as u8, id, pm.cells[id].1, port, pr.grid
+                );
+                let mut at = pr.grid;
+                for _ in 0..12 {
+                    let Some(p) = pm.paths[net].iter().find(|p| p.last() == Some(&at)) else { break };
+                    let s: Vec<String> = p
+                        .iter()
+                        .rev()
+                        .map(|c| {
+                            let w = to_world(*c, pm.origin);
+                            let r = matches!(eng.mc.world.get_block(w), Block::Repeater(_));
+                            format!("{},{},{}={}{}", c.x, c.y, c.z, power(eng, w), if r { "R" } else { "" })
+                        })
+                        .collect();
+                    print!(" [{}]", s.join(" "));
+                    if p[0] == at {
+                        break;
+                    }
+                    at = p[0];
+                }
+                println!();
+            }
+        }
+        self.prev_pin = pin;
+        self.prev_gate = gate;
+        Ok(())
+    }
+
+    /// Step tick by tick from the rising edge to the point where inputs
+    /// change again, recording C rises and D changes.
+    fn trace_edge(&mut self) -> Result<()> {
+        let flops: Vec<(u32, BlockPos, BlockPos)> = self
+            .pins
+            .cells
+            .keys()
+            .filter(|id| self.pins.is_dff(**id))
+            .filter_map(|id| {
+                let v = &self.pins.inputs[id];
+                let f = |n: &str| v.iter().find(|p| p.port == n).map(|p| p.pos);
+                Some((*id, f("C")?, f("D")?))
+            })
+            .collect();
+        let edge = self.mc.next_edge();
+        let span = self.mc.apply_delay;
+        self.trace.clear();
+        let eng = &mut *self.mc.eng;
+        let mut last: HashMap<u32, (bool, bool)> = HashMap::new();
+        for (id, c, d) in &flops {
+            last.insert(*id, (eng.level_at(*c), eng.level_at(*d)));
+        }
+        for t in 0..=span {
+            eng.advance_to(edge + t)?;
+            for (id, c, d) in &flops {
+                let now = (eng.level_at(*c), eng.level_at(*d));
+                let l = last.get_mut(id).unwrap();
+                let e = self.trace.entry(*id).or_default();
+                if now.0 && !l.0 && e.c_rise.is_none() {
+                    e.c_rise = Some(t as u32);
+                }
+                if now.1 != l.1 {
+                    e.d_changes.push(t as u32);
+                }
+                *l = now;
+            }
+        }
+        if !self.checked_clk {
+            self.checked_clk = true;
+            let mut diff: HashMap<i32, usize> = HashMap::new();
+            let mut never = 0;
+            for (id, _, _) in &flops {
+                let sta = self.clk_arr.get(id).copied().unwrap_or(0);
+                match self.trace[id].c_rise {
+                    Some(c) => *diff.entry(c as i32 - sta).or_default() += 1,
+                    None => never += 1,
+                }
+            }
+            let mut v: Vec<_> = diff.into_iter().collect();
+            v.sort();
+            println!(
+                "clock arrival measured - STA (rt, flops): {:?}; never rose within {} rt: {}",
+                v, span, never
+            );
+        }
+        Ok(())
+    }
+}
+
+impl CpuPort for LockstepPort<'_> {
+    fn set_resetn(&mut self, level: bool) -> Result<()> {
+        GatePort(&mut self.gate).set_resetn(level)?;
+        self.mc.set_resetn(level)
+    }
+    fn drive(&mut self, ready: bool, rdata: u32) -> Result<()> {
+        self.compared = false;
+        GatePort(&mut self.gate).drive(ready, rdata)?;
+        self.mc.drive(ready, rdata)
+    }
+    fn sample(&mut self) -> Result<BusSample> {
+        let s = self.mc.sample()?;
+        self.compare()?;
+        Ok(s)
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        self.compare()?;
+        GatePort(&mut self.gate).clock_edge()?;
+        if self.verbose_left > 0 {
+            self.trace_edge()?;
+        }
+        self.mc.clock_edge()?;
+        self.abs_cycle += 1;
+        Ok(())
+    }
+}

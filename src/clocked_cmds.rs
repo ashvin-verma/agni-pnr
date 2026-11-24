@@ -76,6 +76,11 @@ pub struct CpuMcArgs {
     /// (default: STA clock-tree max arrival + 2)
     #[arg(long)]
     pub apply_delay_rt: Option<u32>,
+    /// Run the gate-level model in lockstep and compare every cell pin
+    /// before every clock edge (reset included); dump this many divergent
+    /// cycles in full
+    #[arg(long)]
+    pub lockstep: Option<usize>,
     #[arg(long)]
     pub anneal: bool,
 }
@@ -128,6 +133,27 @@ fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     })
 }
 
+/// Flops that launch on the falling edge add the clock high time to every
+/// launch; returns the high time to use.
+fn set_launch(st: &mut clocked::StaReport, prep: &McPrep, clk: &ClockArgs) -> Option<u32> {
+    if !prep.celllib.dff_fall {
+        return None;
+    }
+    let h = clk.high_rt.unwrap_or(st.min_high());
+    st.launch = h;
+    Some(h)
+}
+
+fn print_hold(prep: &McPrep, launch: Option<u32>) -> sim::hold::HoldReport {
+    let an = |d| {
+        sim::hold::analyze(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, d, launch.unwrap_or(0) as i32)
+    };
+    sim::hold::print(&an(Some(1)), "1 rt per gate");
+    let h = an(None);
+    sim::hold::print(&h, "library gate delays");
+    h
+}
+
 fn parse_backend(s: &str) -> Result<Backend> {
     match s {
         "redpiler" => Ok(Backend::Redpiler),
@@ -139,7 +165,7 @@ fn parse_backend(s: &str) -> Result<Backend> {
 pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     let prep = prepare_mc(&a.netlist, cli)?;
     let tb = sim::parse_test_vectors(&a.testbench)?;
-    let st = clocked::sta(
+    let mut st = clocked::sta(
         &prep.nl,
         &prep.celllib,
         &prep.placement,
@@ -157,13 +183,18 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         st.flops,
         st.suggested_period()
     );
+    print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
         (None, true) => (st.suggested_period() as f64 * a.clk.sta_margin).ceil() as u32,
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
     let in_lead = a.clk.in_lead_rt.unwrap_or(st.suggested_in_lead());
-    let high = a.clk.high_rt.unwrap_or((period / 2).max(1));
+    let high = a
+        .clk
+        .high_rt
+        .or((st.launch > 0).then_some(st.launch))
+        .unwrap_or((period / 2).max(1));
     let cfg = ClockCfg {
         period,
         high,
@@ -181,7 +212,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     for &sp in &a.sweep_rt {
         let scfg = ClockCfg {
             period: sp,
-            high: (sp / 2).max(1),
+            high: if st.launch > 0 { st.launch.min(sp - 1) } else { (sp / 2).max(1) },
             in_lead: a.clk.in_lead_rt.unwrap_or(st.suggested_in_lead()).min(sp.saturating_sub(1)),
         };
         let mut sgate = GateRef {
@@ -243,13 +274,14 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
 
 pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     let prep = prepare_mc(&a.netlist, cli)?;
-    let st = clocked::sta(
+    let mut st = clocked::sta(
         &prep.nl,
         &prep.celllib,
         &prep.placement,
         &prep.routing,
         Some("clk"),
     );
+    let hold = print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
     let apply = a
         .apply_delay_rt
         .unwrap_or((st.clk_arr_max + 2).max(2) as u32);
@@ -269,7 +301,11 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         (None, true) => (st.suggested_cpu_period(apply) as f64 * a.clk.sta_margin).ceil() as u32,
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
-    let high = a.clk.high_rt.unwrap_or((period / 2).max(1));
+    let high = a
+        .clk
+        .high_rt
+        .or((st.launch > 0).then_some(st.launch))
+        .unwrap_or((period / 2).max(1));
     let cfg = ClockCfg {
         period,
         high,
@@ -279,6 +315,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         "clock: period={} rt high={} rt apply_delay={} rt",
         period, high, apply
     );
+
 
     let gate_trace = if a.compare_gate_level {
         let mut g = sim::redstone::PostPnrSim::new(
@@ -299,7 +336,32 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     let (report, trace) = {
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
         port.const_outputs = const_outs;
-        cpu_harness::run_port(&mut port, a.reset_cycles, a.cycles)?
+        match a.lockstep {
+            Some(n) => {
+                let gate = sim::redstone::PostPnrSim::new(
+                    &prep.nl,
+                    &prep.celllib,
+                    &prep.placement,
+                    &prep.routing,
+                )?;
+                let pins = sim::lockstep::PinMap::build(
+                    &prep.nl,
+                    &prep.celllib,
+                    &prep.placement,
+                    &prep.routing,
+                    prep.origin,
+                );
+                let mut ls =
+                    sim::lockstep::LockstepPort::new(port, gate, pins, &hold, n);
+                let r = cpu_harness::run_port(&mut ls, a.reset_cycles, a.cycles)?;
+                println!(
+                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
+                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+                );
+                r
+            }
+            None => cpu_harness::run_port(&mut port, a.reset_cycles, a.cycles)?,
+        }
     };
     let secs = t0.elapsed().as_secs_f64();
     println!(

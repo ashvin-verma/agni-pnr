@@ -96,6 +96,8 @@ pub struct BlockPlacement {
 #[derive(Debug, Clone)]
 pub struct CellLibrary {
     pub cells: HashMap<String, CellDef>,
+    /// `$_DFF_P_` launches Q on the falling clock edge (`AGNI_DFF=fall`)
+    pub dff_fall: bool,
 }
 
 impl CellLibrary {
@@ -103,12 +105,19 @@ impl CellLibrary {
     /// (AGNI_CELL_XOR=cmp, AGNI_CELL_MUX=cmp), otherwise the classic cells.
     pub fn new() -> Self {
         let on = |k: &str| std::env::var(k).map(|v| v == "cmp").unwrap_or(false);
-        Self::with_alternates(on("AGNI_CELL_XOR"), on("AGNI_CELL_MUX"))
+        let mut lib = Self::with_alternates(on("AGNI_CELL_XOR"), on("AGNI_CELL_MUX"));
+        if std::env::var("AGNI_DFF").map_or(false, |v| v == "fall") {
+            lib.cells.insert("$_DFF_P_".into(), seq::dff_fall());
+            lib.dff_fall = true;
+            lib.compute_port_models();
+        }
+        lib
     }
 
     pub fn with_alternates(xor_cmp: bool, mux_cmp: bool) -> Self {
         let mut lib = Self {
             cells: HashMap::new(),
+            dff_fall: false,
         };
         lib.register_builtins();
         if xor_cmp {

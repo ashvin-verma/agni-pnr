@@ -101,3 +101,59 @@ mod tests;
 pub(super) fn register(cells: &mut HashMap<String, CellDef>) {
     cells.insert("$_DFFE_PP_".into(), dffe_pos());
 }
+
+/// Drop-in `$_DFF_P_` that captures D on the RISING edge but changes Q only
+/// on the FALLING edge (`AGNI_DFF=fall`). A third latch, locked while C is
+/// high, follows the slave, so a flop whose clock arrives late can never
+/// see the new Q of an early flop: hold slack grows by the clock high time
+/// and any skew < high is safe. Footprint and pins equal `dff_pos`, so a
+/// placement fits both; routes do not carry over, because the y=1 wire and
+/// the torch forbid wires at y=2 that `dff_pos` allows.
+///
+/// Lane x1: master z1 (locked by C), slave z3 (locked by NOT C), output
+/// latch z5 (locked by C through the rail repeater (5,4)). After C rises
+/// the output latch locks at +2; the slave's new value appears at +4.
+/// NOT C: a staircase wire on top of the solid (4,0,3) drives its torch.
+pub(super) fn dff_fall() -> CellDef {
+    let blocks = vec![
+        wire_at(1, 0, 0),
+        data_rep(1, 1),
+        wire_at(1, 0, 2),
+        data_rep(1, 3),
+        wire_at(1, 0, 4),
+        data_rep(1, 5),
+        wire_at(1, 0, 6),
+        // clock rail
+        wire_at(5, 0, 0),
+        wire_at(5, 0, 1),
+        wire_at(5, 0, 2),
+        wire_at(5, 0, 3),
+        repeater_south_at(5, 0, 4),
+        wire_at(5, 0, 5),
+        // C -> master lock
+        wire_at(4, 0, 1),
+        wire_at(3, 0, 1),
+        lock_rep_from_east(2, 1),
+        // NOT C -> slave lock
+        solid_at(4, 0, 3),
+        wire_at(4, 1, 3),
+        BlockPlacement {
+            pos: Pos3::new(3, 0, 3),
+            block: "minecraft:redstone_wall_torch[facing=west,lit=true]".into(),
+        },
+        lock_rep_from_east(2, 3),
+        // C -> output latch lock
+        wire_at(4, 0, 5),
+        wire_at(3, 0, 5),
+        lock_rep_from_east(2, 5),
+    ];
+    CellDef {
+        name: "$_DFF_P_".into(),
+        width: 6,
+        height: 2,
+        depth: 7,
+        delay_ticks: 4,
+        ports: vec![in_port("D", 1, 0), in_port("C", 5, 0), out_port("Q", 1, 6)],
+        blocks,
+    }
+}

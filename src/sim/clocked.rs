@@ -574,9 +574,17 @@ pub struct StaReport {
     pub clk_arr_min: i32,
     pub clk_arr_max: i32,
     pub flops: usize,
+    /// rt after the rising edge at which flops launch Q (the clock high
+    /// time when they launch on the falling edge, else 0)
+    pub launch: u32,
 }
 
 impl StaReport {
+    /// Shortest clock high time that keeps falling-edge launch clear of
+    /// every capture in the presence of the clock skew.
+    pub fn min_high(&self) -> u32 {
+        (self.clk_arr_max - self.clk_arr_min + 8).max(8) as u32
+    }
     /// Input lead for the generic clocked harness (>= setup, +1 margin).
     pub fn suggested_in_lead(&self) -> u32 {
         (self.in2reg.max(SETUP) + 1).max(3) as u32
@@ -584,8 +592,8 @@ impl StaReport {
     /// Raw (no margin) minimum period for `run_clocked_vectors`.
     pub fn suggested_period(&self) -> u32 {
         let lead = self.suggested_in_lead() as i32;
-        self.reg2reg
-            .max(self.clk2out + lead)
+        (self.reg2reg + self.launch as i32)
+            .max(self.clk2out + self.launch as i32 + lead)
             .max(self.in2out)
             .max(6)
             .max(lead + 1) as u32
@@ -593,12 +601,47 @@ impl StaReport {
     /// Raw minimum period for the CPU bus model (inputs applied `delay`
     /// rt after the previous rising edge, outputs sampled 1 rt before).
     pub fn suggested_cpu_period(&self, apply_delay: u32) -> u32 {
-        self.reg2reg
-            .max(self.clk2out + 1)
+        (self.reg2reg + self.launch as i32)
+            .max(self.clk2out + self.launch as i32 + 1)
             .max(self.in2reg + apply_delay as i32)
             .max(6)
             .max(apply_delay as i32 + 1) as u32
     }
+}
+
+/// Per net: repeater delay from the driver pin to every routed cell.
+pub fn net_cell_arrivals(rt: &RoutingResult) -> HashMap<NetId, HashMap<Pos3, i32>> {
+    let rep: HashMap<Pos3, i32> = rt.repeaters.iter().map(|r| (r.pos, r.delay as i32)).collect();
+    let mut by_net: HashMap<NetId, Vec<&crate::router::Wire>> = HashMap::new();
+    for w in &rt.wires {
+        by_net.entry(w.net_id).or_default().push(w);
+    }
+    let mut cell_arr: HashMap<NetId, HashMap<Pos3, i32>> = HashMap::new();
+    for (net, wires) in &by_net {
+        let mut m: HashMap<Pos3, i32> = HashMap::new();
+        // branches may precede their parents: repeat to a fixpoint
+        for _ in 0..=wires.len() {
+            let mut changed = false;
+            for w in wires {
+                let mut t = w.path.first().and_then(|p| m.get(p)).copied().unwrap_or(0);
+                for (i, c) in w.path.iter().enumerate() {
+                    if i > 0 {
+                        t += rep.get(c).copied().unwrap_or(0);
+                    }
+                    let e = m.entry(*c).or_insert(-1);
+                    if *e < t {
+                        *e = t;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        cell_arr.insert(*net, m);
+    }
+    cell_arr
 }
 
 /// Repeater-aware static timing: cell delays from the cell library
@@ -612,31 +655,7 @@ pub fn sta(
     rt: &RoutingResult,
     clock: Option<&str>,
 ) -> StaReport {
-    let rep: HashMap<Pos3, i32> = rt.repeaters.iter().map(|r| (r.pos, r.delay as i32)).collect();
-    // per-net: arrival-at-cell map (relative to the net's driver pin)
-    let mut by_net: HashMap<NetId, Vec<&crate::router::Wire>> = HashMap::new();
-    for w in &rt.wires {
-        by_net.entry(w.net_id).or_default().push(w);
-    }
-    let mut cell_arr: HashMap<NetId, HashMap<Pos3, i32>> = HashMap::new();
-    for (net, wires) in &by_net {
-        let mut m: HashMap<Pos3, i32> = HashMap::new();
-        for _ in 0..4 {
-            for w in wires {
-                let mut t = w.path.first().and_then(|p| m.get(p)).copied().unwrap_or(0);
-                for (i, c) in w.path.iter().enumerate() {
-                    if i > 0 {
-                        t += rep.get(c).copied().unwrap_or(0);
-                    }
-                    let e = m.entry(*c).or_insert(t);
-                    if *e < t {
-                        *e = t;
-                    }
-                }
-            }
-        }
-        cell_arr.insert(*net, m);
-    }
+    let cell_arr = net_cell_arrivals(rt);
     let cells: HashMap<u32, &crate::netlist::Cell> = nl.cells.iter().map(|c| (c.id, c)).collect();
     let nets: HashMap<NetId, &crate::netlist::Net> = nl.nets.iter().map(|n| (n.id, n)).collect();
     let pin = |cid: u32, port: &str| -> Option<Pos3> {
@@ -747,6 +766,7 @@ pub fn sta(
         clk_arr_min: clk_arr.values().copied().min().unwrap_or(0),
         clk_arr_max: clk_arr.values().copied().max().unwrap_or(0),
         flops: clk_arr.len(),
+        launch: 0,
     };
     let wd = &wire_delay;
     let pn = &pin;
@@ -822,6 +842,15 @@ impl<'a> McCpuPort<'a> {
             eng,
         })
     }
+    /// Rising edge that ends the current cycle.
+    pub fn next_edge(&self) -> u64 {
+        self.edge(self.cycle)
+    }
+    /// Advance to the output sample point of the current cycle.
+    pub fn to_sample(&mut self) -> Result<()> {
+        let t = self.next_edge() - self.sample_lead;
+        self.eng.advance_to(t)
+    }
     fn edge(&self, k: u64) -> u64 {
         self.period * (k + 1)
     }
@@ -861,8 +890,7 @@ impl CpuPort for McCpuPort<'_> {
         self.set_bus("mem_rdata", 32, rdata)
     }
     fn sample(&mut self) -> Result<BusSample> {
-        let t = self.edge(self.cycle) - self.sample_lead;
-        self.eng.advance_to(t)?;
+        self.to_sample()?;
         Ok(BusSample {
             valid: self.get_bus("mem_valid", 1)? != 0,
             addr: self.get_bus("mem_addr", 32)?,

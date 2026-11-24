@@ -1,4 +1,6 @@
 pub mod clocked;
+pub mod hold;
+pub mod lockstep;
 pub mod cpu_harness;
 pub mod mc;
 #[cfg(test)]
