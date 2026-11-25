@@ -19,9 +19,11 @@ module tb;
 	reg [31:0] mem [0:65535];
 	reg [1023:0] hex, out;
 	integer words, waits, randmax, seed, max, f, i, cycle, left, trapped;
-	reg alias, isrand, busy, armed, pending, done, was_ready, mmio;
+	reg wrap, isrand, busy, armed, pending, done, was_ready, mmio;
 	reg [31:0] rng, paddr, pdata, m;
 	reg [3:0] pstrb;
+	reg nready;
+	reg [31:0] nrdata;
 
 	function [31:0] mask(input [3:0] s);
 		mask = {{8{s[3]}}, {8{s[2]}}, {8{s[1]}}, {8{s[0]}}};
@@ -43,7 +45,7 @@ module tb;
 		isrand = $value$plusargs("randmax=%d", randmax);
 		if (!$value$plusargs("seed=%d", seed)) seed = 1;
 		if (!$value$plusargs("max=%d", max)) max = 200000;
-		alias = $test$plusargs("alias");
+		wrap = $test$plusargs("alias");
 		if (!$value$plusargs("hex=%s", hex) || !$value$plusargs("out=%s", out)) $finish;
 		$readmemh(hex, mem);
 		f = $fopen(out, "w");
@@ -62,8 +64,6 @@ module tb;
 		$finish;
 	end
 
-	reg nready;
-	reg [31:0] nrdata;
 	task step;
 		begin
 			nready = 0;
@@ -114,7 +114,7 @@ module tb;
 					nready = 1;
 					mmio = mem_addr == 32'h10000000 || mem_addr == 32'h20000000 || mem_addr == 32'h24000000;
 					if (mmio) nrdata = 0;
-					else if (mem_addr[31:2] >= words && !alias) fin("BadAccess");
+					else if (mem_addr[31:2] >= words && !wrap) fin("BadAccess");
 					else begin
 						i = mem_addr[31:2] % words;
 						nrdata = mem[i];

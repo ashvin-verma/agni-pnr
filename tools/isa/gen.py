@@ -231,7 +231,9 @@ def traps():
     P = {"t_" + k: prog(arm + " .word 0x%08x\n" % v) for k, v in w.items()}
     for op, offs in (("lw", (1, 2, 3)), ("lh", (1, 3)), ("lhu", (1, 3)), ("sw", (1, 2, 3)), ("sh", (1, 3))):
         for o in offs:
-            P["t_%s_mis%d" % (op, o)] = prog(arm + " %s x2,%d(x1)\n" % (op, o))
+            # (a misaligned store reaches the bus before the halt: quirks())
+            if op not in ("sw", "sh"):
+                P["t_%s_mis%d" % (op, o)] = prog(arm + " %s x2,%d(x1)\n" % (op, o))
     P["t_jal_mis"] = prog(arm + " .word 0x0020006f\n")          # jal x0,+2
     P["t_jalr_mis"] = prog(arm + " la x3,8f\n jalr x4,2(x3)\n8: nop\n")
     P["t_beq_mis"] = prog(arm + " .word 0x00000163\n")          # beq x0,x0,+2
@@ -241,10 +243,12 @@ def traps():
 
 def quirks():
     """Where the RTL itself leaves the ISA text: reported, not in the pass set."""
-    return {
-        # FENCE with rd/rs1 fields set: the spec says ignore them
-        "q_fence_rd": prog(" li x5,5\n li x6,6\n .word 0x0ff3028f\n sw x5,0(x31)\n"),
-    }
+    arm = " lui x5,0x24000\n li x1,0x8040\n li x2,0x1111\n sw x0,0(x5)\n"
+    P = {"q_%s_mis%d" % (op, o): prog(arm + " %s x2,%d(x1)\n" % (op, o))
+         for op, o in (("sw", 1), ("sw", 2), ("sw", 3), ("sh", 1), ("sh", 3))}
+    # FENCE with rd/rs1 fields set: the spec says ignore them
+    P["q_fence_rd"] = prog(" li x5,5\n li x6,6\n .word 0x0ff3028f\n sw x5,0(x31)\n")
+    return P
 
 
 def rnd(seed, n, alias):

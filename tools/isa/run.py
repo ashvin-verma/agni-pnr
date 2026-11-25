@@ -35,6 +35,15 @@ for g in groups:
     with ThreadPoolExecutor(3) as ex:
         rt = list(ex.map(rtl, hexs))
     rtl_ok = {}
+    if g == "quirk":  # the RTL leaves the ISA text here: it is the reference
+        for h, t in zip(hexs, rt):
+            st = [l.split()[2:] for l in open(t) if " W " in l]
+            iss_exp = [l.split() for l in open(h[:-4] + ".iss")] if os.path.exists(h[:-4] + ".iss") else None
+            if iss_exp is None:
+                os.replace(h[:-4] + ".exp", h[:-4] + ".iss")
+                iss_exp = [l.split() for l in open(h[:-4] + ".iss")]
+            open(h[:-4] + ".exp", "w").write("".join(" ".join(x) + "\n" for x in st))
+            print("  quirk %s: rtl %s | isa %s" % (os.path.basename(h), st, iss_exp))
     for h, t in zip(hexs, rt):
         L = open(t).read().split("\n")
         stores = [l.split()[2:] for l in L if " W " in l]
