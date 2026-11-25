@@ -98,6 +98,13 @@ pub struct BlockPlacement {
 /// search windows and sink repair.
 pub const LARGE_DESIGN_NETS: usize = 2000;
 
+/// Does a design with `n_nets` nets get the large-design defaults?
+/// AGNI_LARGE_NETS moves the threshold (experiments only).
+pub fn is_large(n_nets: usize) -> bool {
+    let t = std::env::var("AGNI_LARGE_NETS").ok().and_then(|s| s.parse().ok());
+    n_nets > t.unwrap_or(LARGE_DESIGN_NETS)
+}
+
 #[derive(Debug, Clone)]
 pub struct CellLibrary {
     pub cells: HashMap<String, CellDef>,
@@ -124,7 +131,7 @@ impl CellLibrary {
     /// hold is checked at sign-off either way.
     pub fn for_netlist(nl: &crate::netlist::Netlist) -> Self {
         let mut lib = Self::new();
-        if std::env::var("AGNI_DFF").is_err() && nl.nets.len() > LARGE_DESIGN_NETS {
+        if std::env::var("AGNI_DFF").is_err() && is_large(nl.nets.len()) {
             lib.use_dff_fall();
         }
         lib

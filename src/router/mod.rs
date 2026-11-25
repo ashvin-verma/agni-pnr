@@ -1948,7 +1948,7 @@ pub fn route(
     placement: &Placement,
     config: &RouterConfig,
 ) -> Result<RoutingResult> {
-    if netlist.nets.len() > 2000 {
+    if crate::celllib::is_large(netlist.nets.len()) {
         return route_guarded(netlist, celllib, placement, config, true);
     }
     let lenient = route_guarded(netlist, celllib, placement, config, false)?;
@@ -2197,7 +2197,7 @@ fn route_guarded(
     // AGNI_STRICT_HAZARD=0/1 forces it (A/B)
     grid.strict_hazard = std::env::var("AGNI_STRICT_HAZARD")
         .map(|v| v == "1")
-        .unwrap_or(net_endpoints.len() > crate::celllib::LARGE_DESIGN_NETS);
+        .unwrap_or(crate::celllib::is_large(net_endpoints.len()));
     for ne in &net_endpoints {
         claim_pin_access(&mut grid, ne, &top_level_ports);
 
@@ -2431,7 +2431,7 @@ fn pin_stub_depth(n_nets: usize) -> i32 {
     std::env::var("AGNI_PIN_STUB_DEPTH")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(if n_nets > 2000 { 2 } else { 1 })
+        .unwrap_or(if crate::celllib::is_large(n_nets) { 2 } else { 1 })
 }
 
 /// Output-pin escape-stub depth (AGNI_SRC_STUB_DEPTH overrides). Same
@@ -2443,7 +2443,7 @@ fn src_stub_depth(n_nets: usize) -> i32 {
     std::env::var("AGNI_SRC_STUB_DEPTH")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(if n_nets > 2000 { 2 } else { 1 })
+        .unwrap_or(if crate::celllib::is_large(n_nets) { 2 } else { 1 })
 }
 
 fn pin_support_claims() -> bool {
@@ -2954,7 +2954,7 @@ fn route_with_negotiation(
     let hard_start = std::time::Instant::now();
     // Large designs get a bounded XL window instead of the full-grid
     // fallback flood (see WINDOW_MARGIN_XL); same threshold as do_check.
-    let bounded_fallback = net_endpoints.len() > crate::celllib::LARGE_DESIGN_NETS;
+    let bounded_fallback = crate::celllib::is_large(net_endpoints.len());
     let mut done = 0usize;
     let mut next_mark = 500usize;
     // AGNI_CKPT_SAVE / AGNI_CKPT_LOAD: hard-pass checkpoint (see ckpt.rs).
@@ -3160,7 +3160,7 @@ fn route_with_negotiation(
     // failed it stays on the ≥3 threshold).
     let corridor_min = env_usize("AGNI_CORRIDOR_MIN")
         .map(|v| v as i32)
-        .unwrap_or(if net_endpoints.len() > 2000 { 1 } else { 3 });
+        .unwrap_or(if bounded_fallback { 1 } else { 3 });
     for (idx, ne) in net_endpoints.iter().enumerate() {
         if fully_routed[idx] {
             continue;
@@ -3208,7 +3208,7 @@ fn route_with_negotiation(
     {
         if !queue.is_empty() {
             log::info!(
-                "negotiation skipped: {} nets > 2000 (AGNI_NEG=1 enables it)",
+                "negotiation skipped: {} nets, large design (AGNI_NEG=1 enables it)",
                 net_endpoints.len()
             );
         }

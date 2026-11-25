@@ -499,7 +499,7 @@ fn drc_enabled(nl: &netlist::Netlist, cli: &Cli) -> bool {
     cli.drc
         || std::env::var("AGNI_DRC")
             .map(|v| v == "1")
-            .unwrap_or(nl.nets.len() > celllib::LARGE_DESIGN_NETS)
+            .unwrap_or(celllib::is_large(nl.nets.len()))
 }
 
 /// Independent sign-off check of the final layout; returns the HARD count.
