@@ -134,6 +134,7 @@ pub const RULES: &[RuleInfo] = &[
     rule!("ERC.OPEN.UNROUTED", Erc, Info, "sink the router itself left unrouted"),
     rule!("ERC.STR.2", Erc, Hard, "arrival strength at a sink below the pin's min_strength"),
     rule!("ERC.LOOP.1", Erc, Hard, "repeater inside a same-net feedback loop within its own branch (self-latch)"),
+    rule!("ERC.LOOP.3", Erc, Hard, "repeater inside a feedback loop closed through a cell's own wires behind the net's pin"),
     rule!("ERC.LOOP.2", Erc, Hard, "repeater inside a same-net feedback loop closed by another branch (cross-branch bypass)"),
 ];
 
@@ -1262,11 +1263,27 @@ fn check_nets(lay: &Layout, rep: &mut Report) {
             routed_ends.insert(*f, *net);
         }
     }
+    // cell-internal wires that are part of a net's node (behind its pins):
+    // used by the loop check only, they carry no strength to a pin
+    let mut inner: FxMap<u32, Vec<Pos3>> = FxMap::default();
+    for (p, c) in &lay.cells {
+        if c.key != KEY_NONE
+            && c.key & KEY_INTERNAL == 0
+            && c.origin >= 2
+            && c.blk == Blk::Wire
+            && !lay.pins.get(p).map_or(false, |pin| pin.net == c.key)
+        {
+            inner.entry(c.key).or_default().push(*p);
+        }
+    }
     let empty = Vec::new();
     let mut idx: FxMap<Pos3, u32> = FxMap::default();
     let mut adj: Vec<Vec<(u32, Edge)>> = Vec::new();
     for spec in &lay.nets {
-        let mem = members.get(&spec.net).unwrap_or(&empty);
+        let routed = members.get(&spec.net).unwrap_or(&empty);
+        let n_routed = routed.len();
+        let mem: Vec<Pos3> =
+            routed.iter().chain(inner.get(&spec.net).unwrap_or(&empty)).copied().collect();
         idx.clear();
         for (i, p) in mem.iter().enumerate() {
             idx.insert(*p, i as u32);
@@ -1298,6 +1315,9 @@ fn check_nets(lay: &Layout, rep: &mut Report) {
             }
             let src = lay.blk(mem[i as usize]);
             for &(j, kind) in &adj[i as usize] {
+                if j as usize >= n_routed {
+                    continue;
+                }
                 let nv = match (src, kind) {
                     (Blk::Wire, Edge::Flat | Edge::Diag | Edge::Stack) => v - 1,
                     (Blk::Wire, Edge::WireToDiode | Edge::WeakRelay) => {
@@ -1352,7 +1372,12 @@ fn check_nets(lay: &Layout, rep: &mut Report) {
                     let cross = mem.iter().enumerate().any(|(j, q)| {
                         comp[j] == comp[i] && !own.contains(q) && !lay.pins.contains_key(q)
                     });
-                    let rule = if cross { "ERC.LOOP.2" } else { "ERC.LOOP.1" };
+                    let thru_cell = comp[n_routed..].contains(&comp[i]);
+                    let rule = match (thru_cell, cross) {
+                        (true, _) => "ERC.LOOP.3",
+                        (_, true) => "ERC.LOOP.2",
+                        _ => "ERC.LOOP.1",
+                    };
                     if std::env::var("AGNI_DRC_LOOP_DUMP").is_ok() {
                         let cells: Vec<String> = mem
                             .iter()

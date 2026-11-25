@@ -486,23 +486,28 @@ fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
     clocked_cmds::hold_signoff(&nl, &placement, &routing)
 }
 
-fn drc_enabled(cli: &Cli) -> bool {
-    cli.drc || std::env::var("AGNI_DRC").map(|v| v == "1").unwrap_or(false)
+/// On for large designs, `--drc` or AGNI_DRC=1; AGNI_DRC=0 turns it off.
+fn drc_enabled(nl: &netlist::Netlist, cli: &Cli) -> bool {
+    cli.drc
+        || std::env::var("AGNI_DRC")
+            .map(|v| v == "1")
+            .unwrap_or(nl.nets.len() > celllib::LARGE_DESIGN_NETS)
 }
 
-/// `--drc` / AGNI_DRC=1: independent sign-off check of the final layout.
+/// Independent sign-off check of the final layout; returns the HARD count.
 pub(crate) fn maybe_drc(
     nl: &netlist::Netlist,
     placement: &placer::Placement,
     routing: &router::RoutingResult,
     cli: &Cli,
-) {
-    if !drc_enabled(cli) {
-        return;
+) -> usize {
+    if !drc_enabled(nl, cli) {
+        return 0;
     }
     let celllib = celllib::CellLibrary::for_netlist(nl);
     let rep = drc::run_flow(nl, &celllib, placement, routing);
     print!("{}", rep.summary());
+    rep.hard()
 }
 
 fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli) -> Result<()> {

@@ -260,6 +260,7 @@ impl GridView for SoftGrid<'_> {
                 if self.cell_wire_hazard(ni)
                     && owner != Some(net_id)
                     && self.hazard_owner(ni) != net_to_occ(net_id)
+                    && !(is_endpoint && self.g.strict_hazard)
                 {
                     return None;
                 }

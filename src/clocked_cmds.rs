@@ -120,6 +120,15 @@ fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     if routing.stats.failed_nets > 0 {
         anyhow::bail!("{} nets failed to route", routing.stats.failed_nets);
     }
+    let hard = crate::maybe_drc(&nl, &placement, &routing, cli);
+    println!("router violations: {}", routing.violations.len());
+    if hard > 0 || !routing.violations.is_empty() {
+        anyhow::bail!(
+            "SIGN-OFF FAIL: DRC: {} HARD violations, {} router violations",
+            hard,
+            routing.violations.len()
+        );
+    }
     let origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
     let mc = sim::mc::McSim::load(&schem_path)?;
     let v = sim::mc::verify_physical(&mc, &routing, origin);

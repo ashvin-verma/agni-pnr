@@ -273,6 +273,11 @@ struct OccupancyGrid {
     cells: Vec<u32>,
     /// owner (occ-encoded) of hazard cells; sparse, read only when F_WIRE_HAZARD
     hazard_owner_map: HashMap<u32, u32>,
+    /// large designs: a net owns only its pin's own column of cell blocks,
+    /// not the cell wires beside and behind the pin. A wire of the net that
+    /// touches those (a DFF clock rail on the cell edge) joins the pin from
+    /// behind; past a repeater that closes a loop that latches (ERC.LOOP.3).
+    strict_hazard: bool,
     /// occ-encoded owner of each corridor sink; sparse, read only when F_CORRIDOR
     corridor_owner_map: HashMap<u32, u32>,
     /// cells reserved for pin access — never soft-crossable by other nets
@@ -339,6 +344,7 @@ impl OccupancyGrid {
             bounds,
             cells: vec![0; len],
             hazard_owner_map: HashMap::new(),
+            strict_hazard: false,
             corridor_owner_map: HashMap::new(),
             frozen: HashSet::new(),
             frozen_bm: Vec::new(),
@@ -883,6 +889,7 @@ trait GridView {
                     if self.cell_wire_hazard(nidx)
                         && owner != Some(net_id)
                         && self.hazard_owner(nidx) != net_to_occ(net_id)
+                        && !(is_endpoint && self.base().strict_hazard)
                     {
                         return None; // cannot evict a cell's internals
                     }
@@ -2174,6 +2181,10 @@ fn route_guarded(
     let top_level_ports: HashSet<Pos3> = placement.port_positions.values().copied().collect();
     grid.pin_stub_depth = pin_stub_depth(net_endpoints.len());
     grid.src_stub_depth = src_stub_depth(net_endpoints.len());
+    // AGNI_STRICT_HAZARD=0/1 forces it (A/B)
+    grid.strict_hazard = std::env::var("AGNI_STRICT_HAZARD")
+        .map(|v| v == "1")
+        .unwrap_or(net_endpoints.len() > crate::celllib::LARGE_DESIGN_NETS);
     for ne in &net_endpoints {
         claim_pin_access(&mut grid, ne, &top_level_ports);
 
@@ -2181,6 +2192,9 @@ fn route_guarded(
         // pin's own node (its feed wire/torch) — permit that net there
         let mut own_hazards = |pin: Pos3, grid: &mut OccupancyGrid| {
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (0, 0)] {
+                if grid.strict_hazard && (dx, dz) != (0, 0) {
+                    continue;
+                }
                 for dy in -1..=1 {
                     let n = Pos3::new(pin.x + dx, pin.y + dy, pin.z + dz);
                     if let Some(idx) = grid.index(n) {
@@ -2871,12 +2885,11 @@ fn route_with_negotiation(
 ) -> (Vec<Wire>, Vec<RepeaterPlacement>, RoutingStats, Vec<String>) {
     use std::collections::VecDeque;
 
-    // The commit-time invariant checker re-validates every committed path;
-    // for very large designs (picorv32-scale) that is too costly to run at
-    // each checkpoint, so auto-suppress it above a size threshold.
-    let do_check = config.check_invariants
-        && (net_endpoints.len() <= 2000
-            || std::env::var("AGNI_CHECK").map(|v| v == "1").unwrap_or(false));
+    // The commit-time invariant checker re-validates every committed path
+    // (AGNI_CHECK=0 turns it off).
+    // Large designs skip negotiation, so they are checked once (~2 s).
+    let do_check =
+        config.check_invariants && std::env::var("AGNI_CHECK").map(|v| v != "0").unwrap_or(true);
 
     // --- Fast experiment loop knobs (env-gated, never set in normal runs) ---
     // AGNI_ROUTE_FIRST_N: attempt to route only the first N nets (by the
@@ -4170,6 +4183,8 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                 if grid.cell_wire_hazard(nidx)
                     && owner != Some(net_id)
                     && grid.hazard_owner(nidx) != net_to_occ(net_id)
+                    // pins touch their own cell; the search exempts them too
+                    && !(grid.strict_hazard && (cells.first() == Some(c) || cells.last() == Some(c)))
                 {
                     v.push(format!(
                         "net {net_id}: cell {c:?} abuts foreign cell-internal hazard at {n:?} \
