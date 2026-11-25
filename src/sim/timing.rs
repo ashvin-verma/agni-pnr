@@ -23,6 +23,7 @@ enum WireModel {
 
 struct Arc {
     net: NetId,
+    sink: Option<Pos3>,
     routed: i32,
     dist: i32,
 }
@@ -56,9 +57,19 @@ pub struct Path {
     pub nets: Vec<(NetId, i32, i32)>,
 }
 
+fn setup(cell: u32) -> i32 {
+    if cell == u32::MAX { 1 } else { SETUP }
+}
+
 impl Path {
     fn setup(&self) -> i32 {
-        if self.to == u32::MAX { 1 } else { SETUP }
+        setup(self.to)
+    }
+}
+
+impl End {
+    fn setup(&self) -> i32 {
+        setup(self.cell)
     }
 }
 
@@ -94,7 +105,7 @@ impl Graph {
                 (Some(a), Some(b)) => (a.x - b.x).abs() + (a.z - b.z).abs(),
                 _ => 0,
             };
-            Arc { net, routed: routed.unwrap_or(0), dist }
+            Arc { net, sink: at, routed: routed.unwrap_or(0), dist }
         };
         let (mut nodes, mut ends, mut flops) = (Vec::new(), Vec::new(), Vec::new());
         for c in &nl.cells {
@@ -222,6 +233,61 @@ impl Graph {
         }
         out.sort_by_key(|p| (-p.total, p.to, p.from));
         out
+    }
+
+    /// Replace the wire delays of one (non-clock) net after a re-route.
+    pub fn set_net(&mut self, net: NetId, arr: &HashMap<Pos3, i32>) {
+        let arcs = self.nodes.iter_mut().flat_map(|n| n.ins.iter_mut());
+        for a in arcs.chain(self.ends.iter_mut().map(|e| &mut e.arc)) {
+            if a.net == net {
+                if let Some(v) = a.sink.and_then(|p| arr.get(&p)) {
+                    a.routed = *v;
+                }
+            }
+        }
+    }
+
+    /// Worst total, the sum of squared endpoint totals above `floor`, and
+    /// every register-launched (net, sink pin) arc as (slack against the
+    /// worst total, wire delay, distance).
+    pub fn eval(&self, floor: i32) -> (i32, f64, HashMap<(NetId, Pos3), (i32, i32, i32)>) {
+        let mut at: HashMap<NetId, i32> = HashMap::new();
+        for (_, q, c2q, clk) in &self.flops {
+            at.insert(*q, c2q + clk);
+        }
+        for n in &self.nodes {
+            if let Some(b) = n.ins.iter().filter_map(|a| at.get(&a.net).map(|v| v + a.routed)).max() {
+                at.insert(n.out, b + n.delay);
+            }
+        }
+        let (mut worst, mut cost) = (0, 0.0);
+        for e in &self.ends {
+            let Some(v) = at.get(&e.arc.net) else { continue };
+            let t = v + e.arc.routed + e.setup() - e.clk;
+            worst = worst.max(t);
+            cost += (t - floor).max(0) as f64 * (t - floor).max(0) as f64;
+        }
+        let mut req: HashMap<NetId, i32> = HashMap::new();
+        let mut out = HashMap::new();
+        let mut arc = |a: &Arc, r: i32, req: &mut HashMap<NetId, i32>| {
+            let Some(v) = at.get(&a.net) else { return };
+            let m = req.entry(a.net).or_insert(i32::MAX);
+            *m = (*m).min(r - a.routed);
+            if let Some(p) = a.sink {
+                out.insert((a.net, p), (r - a.routed - v, a.routed, a.dist));
+            }
+        };
+        for e in &self.ends {
+            arc(&e.arc, worst + e.clk - e.setup(), &mut req);
+        }
+        for n in self.nodes.iter().rev() {
+            if let Some(&r) = req.get(&n.out) {
+                for a in &n.ins {
+                    arc(a, r - n.delay, &mut req);
+                }
+            }
+        }
+        (worst, cost, out)
     }
 
     pub fn report(&self, high: i32, n: usize) {
