@@ -575,6 +575,10 @@ pub struct StaReport {
     pub in2reg: i32,
     pub clk2out: i32,
     pub in2out: i32,
+    /// latest register-launched arrival at any pin, after the rising edge at
+    /// the clock lever. May exceed the period: a flop with a late clock may
+    /// legally be fed after the next edge.
+    pub settle: i32,
     pub clk_arr_min: i32,
     pub clk_arr_max: i32,
     pub flops: usize,
@@ -591,6 +595,11 @@ impl StaReport {
     /// Input lead for the generic clocked harness (>= setup, +1 margin).
     pub fn suggested_in_lead(&self) -> u32 {
         (self.in2reg.max(SETUP) + 1).max(3) as u32
+    }
+    /// Period from which every pin has settled before the next edge: needed
+    /// to COMPARE every pin at one instant (lockstep), not to work.
+    pub fn observe_period(&self) -> u32 {
+        (self.settle + self.launch as i32 + 2).max(0) as u32
     }
     /// Raw (no margin) minimum period for `run_clocked_vectors`.
     pub fn suggested_period(&self) -> u32 {
@@ -768,6 +777,7 @@ pub fn sta(
         in2reg: 0,
         clk2out: 0,
         in2out: 0,
+        settle: 0,
         clk_arr_min: clk_arr.values().copied().min().unwrap_or(0),
         clk_arr_max: clk_arr.values().copied().max().unwrap_or(0),
         flops: clk_arr.len(),
@@ -794,6 +804,10 @@ pub fn sta(
     }
     for n in &nl.nets {
         for (cid, port) in &n.sinks {
+            let d = drv(&mut cx, n.id, wd, pn);
+            if d.0 > NEG / 2 {
+                r.settle = r.settle.max(d.0 + wire_delay(n.id, sink_pos(*cid, port)));
+            }
             if *cid != u32::MAX || clock == Some(port.as_str()) {
                 continue;
             }

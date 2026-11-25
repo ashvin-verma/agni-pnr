@@ -431,3 +431,20 @@ arms "must end in trap"; a sibling `.exp` file (from the ISS) is the exact expec
 - Period on s11 (route 630255c4b951ef3e): STA raw 1294 rt is not lockstep clean. At 1300 and 1340 rt
   one MUX.B pin (net 10356, a 1031-block wire) is late in d_bltu, though programs still pass.
   1400 rt is clean on all 105 dir+alias+trap programs. The STA bound is about 4-8% optimistic.
+
+## Clock speed (2026-11-25)
+
+Period = (reg2reg + clock high) x 1.25. Both parts were cut on picorv32:
+
+- **High time from hold analysis** (`sim/hold.rs`, `hold_plan` in `clocked_cmds.rs`): the smallest
+  high with min-path hold slack >= `--hold-margin-rt` (16) at 1 rt per gate: 65-89 rt instead of
+  skew + 8 = ~450. The input delay is bounded the same way. The report prints the true worst slack.
+- **Timing-driven placement** (`tools/gpl/gpl.py --timing-w 1 --timing-span 0.2`, default; 0 = off):
+  placement STA every 10 iterations, critical driver->sink distances added to the objective.
+  reg2reg 840 -> ~520 at +0-1% HPWL. Two chip-spanning register-select nets were the whole problem.
+- **Timing re-route** (`AGNI_TIMING_ROUTE=1`, off; +4-6 min): after a complete route, nets on the
+  worst paths are ripped and re-routed critical sinks first (`repair.rs timing_pass`); transactional.
+- `AGNI_TIMING=N` prints the N worst endpoints split into skew / gates / wire, and period floors.
+- After this, zero skew would make the period LONGER (placement uses the skew); wire is near dist/16.
+- `--lockstep` compares every pin 1 rt before the edge, so it also needs every pin settled by then
+  (`observe_period`); late-clocked flops may legally be fed after the next edge.
