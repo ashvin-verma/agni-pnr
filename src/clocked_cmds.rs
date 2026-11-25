@@ -375,6 +375,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     let const_outs = clocked::const_output_bits(&prep.nl);
     let mut eng = Engine::new(prep.mc, backend)?;
     let t0 = std::time::Instant::now();
+    let mut diverged = false;
     let (report, trace) = {
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
         port.const_outputs = const_outs;
@@ -400,6 +401,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                     "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
                     ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
                 );
+                diverged |= ls.wrong_cycles > 0;
                 r
             }
             None => cpu_harness::run_port(&mut port, a.reset_cycles, a.cycles)?,
@@ -416,7 +418,6 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         report.writes_to_3fc.len(),
         report.trap
     );
-    let mut diverged = false;
     if let Some(gt) = gate_trace {
         let n = gt.len().min(trace.len());
         match (0..n).find(|&i| gt[i] != trace[i]) {

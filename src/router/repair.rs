@@ -12,8 +12,12 @@
 //! restored exactly. Tree state (strengths, stage ids, repeater directions)
 //! is always rebuilt from the stored paths, so it needs no restoring.
 //!
-//! Never ripped: frozen nets (AGNI_REPAIR_FREEZE cells, default 2000), pin /
-//! pad reservations, and the branches this transaction itself routed.
+//! Escalation (`TIERS`): protected big nets and pin stubs first, then
+//! branch-wise ripping of big nets with a full-state search, then unused stub
+//! tips, then rebuilding the failed net's own branches round the sink. Most
+//! sinks left by tier 0 were not blocked at all: the one-state-per-cell search
+//! had pruned the legal path. Never ripped: spines, pin cores, and the branches
+//! the transaction itself routed.
 use super::*;
 use par::JournalGrid;
 use std::collections::{BTreeMap, VecDeque};
@@ -1264,6 +1268,64 @@ mod tests {
         let mut w = world(true);
         let (r, _) = one(&mut w, HashSet::from([1]));
         assert_eq!(r, Err(Reject::NoSoftPath));
+    }
+
+    /// The work budget is counted in pops and exhausting it is a rejection.
+    #[test]
+    fn pop_budget_rejects() {
+        let mut w = world(true);
+        let cells = w.grid.cells.clone();
+        let config = RouterConfig::default();
+        let cx = Ctx {
+            nets: &w.nets,
+            index_by_net: &w.index,
+            ports: &w.ports,
+            config: &config,
+            cfg: cfg(),
+            frozen: HashSet::new(),
+            hard_frozen: HashSet::new(),
+            core: HashSet::new(),
+            bounded: false,
+        };
+        let mut astar = AstarScratch::new(w.grid.len());
+        let sink = w.nets[1].sinks[0];
+        let mut t = Txn::new(&mut w.grid, &mut w.routes);
+        let r = attempt(&cx, &mut t, &mut astar, 1, sink, &HashMap::new(), &T0, 1);
+        assert_eq!(r, Err(Reject::Budget));
+        t.rollback();
+        assert!(w.grid.cells == cells, "grid words differ");
+    }
+
+    /// The failed net's own tree is ripped round the sink and every one of
+    /// its sinks is routed again in the same transaction.
+    #[test]
+    fn own_tree_rebuild_keeps_all_sinks() {
+        let mut w = world(true);
+        // net 1 gets a second sink; its first branch is already there
+        w.nets[0].sinks.push((Pos3::new(2, 0, 20), 1));
+        let config = RouterConfig::default();
+        let core = pin_core(&w.grid, &w.nets, &w.ports);
+        let cx = Ctx {
+            nets: &w.nets,
+            index_by_net: &w.index,
+            ports: &w.ports,
+            config: &config,
+            cfg: cfg(),
+            frozen: HashSet::new(),
+            hard_frozen: HashSet::new(),
+            core,
+            bounded: false,
+        };
+        let mut astar = AstarScratch::new(w.grid.len());
+        let sink = w.nets[0].sinks[1];
+        let tier = TIERS[5];
+        let mut t = Txn::new(&mut w.grid, &mut w.routes);
+        let r = attempt(&cx, &mut t, &mut astar, 0, sink, &HashMap::new(), &tier, u64::MAX);
+        assert_eq!(r, Ok(()));
+        drop(t);
+        assert!(missing_sinks(&w.nets[0], &w.routes).is_empty());
+        let v = validate_routes(&w.grid, &w.routes);
+        assert!(v.is_empty(), "{v:?}");
     }
 
     /// A ripped trunk takes along exactly the later branches hanging off it.
