@@ -396,3 +396,20 @@ each cycle from reset, dumping N divergent cycles with measured C/D ticks.
 `AGNI_DFF=fall`: `$_DFF_P_` captures on the rise, changes Q on the fall (same
 footprint and pins); hold slack grows by the clock high time. With it picorv32
 is CHECK PASS over 1100 cycles in MCHPRS, all pins equal to gate level.
+
+## Reliable large-design flow (2026-11-25)
+
+Above `celllib::LARGE_DESIGN_NETS` (2000 nets) these are defaults, no env needed:
+falling-edge-launch DFF (`CellLibrary::for_netlist`, `AGNI_DFF=classic|fall` forces),
+tiered sink repair (`AGNI_SINK_REPAIR`, `src/router/repair.rs` `TIERS`), strict own-cell
+contact rule (`AGNI_STRICT_HAZARD`), router invariant check (`AGNI_CHECK=0` off) and DRC
+(`AGNI_DRC=0` off). HARD DRC, router violations, hold violations and any lockstep mismatch
+make sim-cpu-mc fail with exit 1. (`$_DFFE_PP_` has no falling-launch variant: large designs
+using it will usually fail hold sign-off.)
+
+- Most sinks that "had no path" were not blocked: the one-state-per-cell search had pruned
+  the legal path. Full-state retry plus branch-wise ripping of big nets fixes nearly all;
+  the rest are own-tree walls (a net's own trunk over its own pin) -> own tree rebuilt locally.
+- Repair budgets are search pops, not seconds; `route state hash` in the log identifies a route.
+- ERC.LOOP.3: a routed wire may not touch the cell dust behind its own pin (latched clock pin;
+  CHECK PASS on the bus hid it, only lockstep showed it).

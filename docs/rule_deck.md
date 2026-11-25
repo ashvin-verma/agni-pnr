@@ -126,6 +126,7 @@ MCHPRS ground truth (18 micro-tests):
 | ERC.STR.2 | HARD | Arrival strength at each sink is ≥ `CellPort::min_strength`. Driver strength is `drive_strength`; a lever gives 15. | min 1..5, drive 10..15 | Internal fan-out starves (XOR≥3, MUX≥4, DFF C≥5). | A* prune 5427-5433, pop-time plan 4955-4975; **not in CK** (audit C4) | **verified** `gt_strength_xor`: arrival 2 gives XOR=0, arrival 3 gives 15 |
 | ERC.LOOP.1 | HARD | No repeater inside a same-net feedback loop within its own branch. | – | Diode bypass self-latch (mult4 net 3). | A* `rep_dist` 5294-5340 (A*'s own sites, audit C2); CK `[repeater-bypass]` 3980-4009 | **verified** `gt_latch_bypass`: stays 12 after release vs 0 |
 | ERC.LOOP.2 | HARD | No repeater inside a feedback loop closed by **another branch** of the same net. | – | Audit C1. | **none (A* or CK)** | **verified** `gt_latch_cross_branch`: stays 13 after release vs 0 |
+| ERC.LOOP.3 | HARD | No repeater inside a feedback loop closed through a cell's own dust behind the net's pin (staircase contact with e.g. a DFF clock rail on the cell edge). | - | picorv32 seed 14: 1 latched clock pin, every cycle wrong in lockstep while the bus trace still matched. | `strict_hazard` (large designs): own routed wire may not touch cell dust behind a pin | `gt_latch_through_cell` |
 
 Rules from the audit taxonomy that have no final-layout check: SP.3 (covered by
 SUP.1 + SHORT.3), SP.5 (claim halos are router-internal), EN.1, SUP.2/3, HR.2
