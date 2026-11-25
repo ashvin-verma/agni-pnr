@@ -3994,8 +3994,11 @@ fn finalize(
     let mut repeaters = Vec::new();
     let mut stats = RoutingStats::default();
 
-    for (net_id, paths) in routes {
-        for routed in paths {
+    // net order, not hash order: the result is a pure function of the input
+    let mut ids: Vec<NetId> = routes.keys().copied().collect();
+    ids.sort_unstable();
+    for net_id in &ids {
+        for routed in &routes[net_id] {
             stats.total_wire_blocks += routed.cells.len();
             repeaters.extend(routed.repeaters.iter().cloned());
             wires.push(Wire {

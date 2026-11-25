@@ -677,7 +677,7 @@ impl<'a> Txn<'a> {
         sink_min: i32,
         mut tree: Tree,
         marked: bool,
-    ) {
+    ) -> Tree {
         self.touch(ne.net_id);
         if !marked {
             for c in &path.cells {
@@ -703,6 +703,7 @@ impl<'a> Txn<'a> {
             self.locked.extend(self.j.g.index(Pos3::new(c.x, c.y - 1, c.z)));
         }
         self.routes.entry(ne.net_id).or_default().push(path);
+        tree
     }
 }
 
@@ -736,11 +737,15 @@ fn attempt(
         if idxs.is_empty() {
             return Err(Reject::NoSoftPath);
         }
-        if idxs.len() > cx.cfg.rips * tier.rip_mult {
-            return Err(Reject::RipCap);
-        }
+        log::debug!("net {}: own rip of {} branches", ne.net_id, idxs.len());
         own = t.rip(cx, ne, &idxs);
+        // the net's own branches are not victims: only the pop budget and
+        // the all-or-nothing commit bound them
+        t.ripped = 0;
     }
+    // trees of the nets in work: rebuilding a 1600-branch clock tree from its
+    // paths for every sink would dominate
+    let mut trees: HashMap<NetId, Tree> = HashMap::new();
     let mut work: VecDeque<(usize, (Pos3, i32), usize)> = VecDeque::from([(root, sink, 0)]);
     work.extend(own.into_iter().map(|s| (root, s, 1)));
     while let Some((ni, (s, smin), level)) = work.pop_front() {
@@ -749,7 +754,8 @@ fn attempt(
         }
         let ne = &cx.nets[ni];
         let net = ne.net_id;
-        let tree = Tree::build(t.j.g, ne, t.paths(net));
+        let tree =
+            trees.remove(&net).unwrap_or_else(|| Tree::build(t.j.g, ne, t.paths(net)));
         if level > 0 {
             // hard rules first: most victims just detour
             let sealed = cx.bounded && sink_pocket_sealed(&mut t.j, astar, net, s);
@@ -758,7 +764,7 @@ fn attempt(
                     &mut t.j, astar, net, &tree.seeds, &tree.strength_at, &tree.reps, s, smin,
                     cx.config, None, cx.bounded,
                 ) {
-                    t.commit(ne, p, smin, tree, true);
+                    trees.insert(net, t.commit(ne, p, smin, tree, true));
                     continue;
                 }
             }
@@ -799,6 +805,7 @@ fn attempt(
             return Err(Reject::RipCap);
         }
         for (vi, idxs) in &rips {
+            trees.remove(&cx.nets[*vi].net_id);
             for v in t.rip(cx, &cx.nets[*vi], idxs) {
                 work.push_back((*vi, v, level + 1));
             }
@@ -809,7 +816,7 @@ fn attempt(
         if !path_legal(t.j.g, &path, net, s) {
             return Err(Reject::Illegal);
         }
-        t.commit(ne, path, smin, tree, false);
+        trees.insert(net, t.commit(ne, path, smin, tree, false));
     }
     Ok(())
 }
@@ -992,6 +999,7 @@ pub(super) fn run(
         before.0, after.0, before.1, after.1, accepted, ripped_ok, rejects, verified,
         start.elapsed().as_secs_f64()
     );
+    log::info!("route state hash {:016x}", state_hash(grid, routes));
     report_left(&cx, grid, astar, routes, fully_routed, &logs);
 }
 
