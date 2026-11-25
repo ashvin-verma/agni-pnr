@@ -102,6 +102,41 @@ pub(super) fn register(cells: &mut HashMap<String, CellDef>) {
     cells.insert("$_DFFE_PP_".into(), dffe_pos());
 }
 
+/// `$_DFFE_PP_` that captures D and E on the RISING edge and changes Q on
+/// the FALLING edge, the enable counterpart of `dff_fall`. `dffe_pos` plus a
+/// third latch on Q, one row deeper, same pin columns.
+///
+/// The output latch must be closed exactly while the slave can open, which
+/// is when the slave lock line L = NAND(C, E_m) is low. So its lock is
+/// NOT L, taken from the lock row by the torch at (2,8); no clock wire has
+/// to cross the lock row. L low at t: slave opens t+1 and moves at t+3 or
+/// later; the output latch is locked at t+2.
+pub(super) fn dffe_fall() -> CellDef {
+    let mut def = dffe_pos();
+    def.depth = 10;
+    def.delay_ticks = 5;
+    def.blocks.pop(); // the wire at (4,8)
+    def.blocks.extend([
+        data_rep(4, 8),
+        wire_at(4, 0, 9),
+        // tap off the lock row, NOT L, lock rep
+        wire_at(1, 0, 7),
+        solid_at(1, 0, 8),
+        BlockPlacement {
+            pos: Pos3::new(2, 0, 8),
+            block: "minecraft:redstone_wall_torch[facing=east,lit=true]".into(),
+        },
+        lock_rep_from_west(3, 8),
+    ]);
+    def.ports = vec![
+        in_port("D", 4, 0),
+        in_port("C", 2, 0),
+        in_port("E", 0, 0),
+        out_port("Q", 4, 9),
+    ];
+    def
+}
+
 /// Drop-in `$_DFF_P_` that captures D on the RISING edge but changes Q only
 /// on the FALLING edge (`AGNI_DFF=fall`). A third latch, locked while C is
 /// high, follows the slave, so a flop whose clock arrives late can never

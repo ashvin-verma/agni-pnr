@@ -7,6 +7,7 @@ mod netlist;
 mod placer;
 mod router;
 mod sim;
+mod vec_lockstep;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -143,6 +144,9 @@ enum Commands {
     /// Clocked MCHPRS run (real clock, in-flight sampling, optional
     /// gate-level cycle compare)
     SimMcClocked(clocked_cmds::ClockedArgs),
+    /// Clocked vectors in MCHPRS, every cell pin compared with the
+    /// gate-level model each cycle
+    SimMcLockstep(vec_lockstep::LockstepArgs),
     /// picorv32 bus model driving the routed design inside MCHPRS
     SimCpuMc(clocked_cmds::CpuMcArgs),
     /// Route-only benchmark: parse + place + route, print routing stats, no
@@ -240,6 +244,10 @@ fn main() -> Result<()> {
         Some(Commands::SimMcClocked(a)) => {
             let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
             clocked_cmds::run_sim_mc_clocked(&a, &cli)
+        }
+        Some(Commands::SimMcLockstep(a)) => {
+            let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
+            vec_lockstep::run(&a, &cli)
         }
         Some(Commands::SimCpuMc(a)) => {
             let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };

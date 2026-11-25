@@ -101,7 +101,7 @@ pub const LARGE_DESIGN_NETS: usize = 2000;
 #[derive(Debug, Clone)]
 pub struct CellLibrary {
     pub cells: HashMap<String, CellDef>,
-    /// `$_DFF_P_` launches Q on the falling clock edge (`AGNI_DFF=fall`)
+    /// `$_DFF_P_` and `$_DFFE_PP_` launch Q on the falling clock edge
     pub dff_fall: bool,
 }
 
@@ -119,7 +119,7 @@ impl CellLibrary {
 
     /// Library for one design: above `LARGE_DESIGN_NETS` nets the clock tree
     /// skew (10..460 rt on picorv32) exceeds every flop-to-flop path, so
-    /// `$_DFF_P_` becomes the falling-edge-launch cell. `AGNI_DFF=classic` /
+    /// the flops become the falling-edge-launch cells. `AGNI_DFF=classic` /
     /// `AGNI_DFF=fall` force either. Smaller designs keep the classic flop;
     /// hold is checked at sign-off either way.
     pub fn for_netlist(nl: &crate::netlist::Netlist) -> Self {
@@ -132,6 +132,7 @@ impl CellLibrary {
 
     fn use_dff_fall(&mut self) {
         self.cells.insert("$_DFF_P_".into(), seq::dff_fall());
+        self.cells.insert("$_DFFE_PP_".into(), seq::dffe_fall());
         self.dff_fall = true;
         self.compute_port_models();
     }

@@ -74,9 +74,7 @@ pub fn analyze(
                 }
             }
             if let Some(q) = conn("Q") {
-                // only `$_DFF_P_` has a falling-edge-launch variant
-                let off = if c.cell_type == "$_DFF_P_" { launch_offset } else { 0 };
-                flops.push((c.id, q, def.delay_ticks as i32 + off));
+                flops.push((c.id, q, def.delay_ticks as i32 + launch_offset));
             }
             continue;
         }

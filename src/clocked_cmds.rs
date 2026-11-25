@@ -85,17 +85,17 @@ pub struct CpuMcArgs {
     pub anneal: bool,
 }
 
-struct McPrep {
-    nl: netlist::Netlist,
-    celllib: celllib::CellLibrary,
-    placement: placer::Placement,
-    routing: router::RoutingResult,
-    origin: celllib::Pos3,
-    mc: sim::mc::McSim,
-    schem: PathBuf,
+pub(crate) struct McPrep {
+    pub nl: netlist::Netlist,
+    pub celllib: celllib::CellLibrary,
+    pub placement: placer::Placement,
+    pub routing: router::RoutingResult,
+    pub origin: celllib::Pos3,
+    pub mc: sim::mc::McSim,
+    pub schem: PathBuf,
 }
 
-fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
+pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
     let celllib = if cli.fabric == "lattice" {
@@ -148,7 +148,7 @@ fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
 
 /// Flops that launch on the falling edge add the clock high time to every
 /// launch; returns the high time to use.
-fn set_launch(st: &mut clocked::StaReport, prep: &McPrep, clk: &ClockArgs) -> Option<u32> {
+pub(crate) fn set_launch(st: &mut clocked::StaReport, prep: &McPrep, clk: &ClockArgs) -> Option<u32> {
     if !prep.celllib.dff_fall {
         return None;
     }
@@ -157,7 +157,7 @@ fn set_launch(st: &mut clocked::StaReport, prep: &McPrep, clk: &ClockArgs) -> Op
     Some(h)
 }
 
-fn print_hold(prep: &McPrep, launch: Option<u32>) -> sim::hold::HoldReport {
+pub(crate) fn print_hold(prep: &McPrep, launch: Option<u32>) -> sim::hold::HoldReport {
     let an = |d| {
         sim::hold::analyze(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, d, launch.unwrap_or(0) as i32)
     };
@@ -182,30 +182,23 @@ pub fn hold_signoff(
         if lib.dff_fall { clocked::sta(nl, &lib, pl, rt, None).min_high() as i32 } else { 0 };
     let h = sim::hold::analyze(nl, &lib, pl, rt, None, launch);
     sim::hold::print(&h, "sign-off");
-    hold_verdict(nl, &h)
+    hold_verdict(&h)
 }
 
 /// Hold violations fail sign-off: no clock period can fix them.
-fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> {
+pub(crate) fn hold_verdict(h: &sim::hold::HoldReport) -> Result<()> {
     if h.violating.is_empty() {
         return Ok(());
     }
-    let ids: std::collections::HashSet<u32> = h.violating.iter().map(|v| v.from).collect();
-    let dffe = nl
-        .cells
-        .iter()
-        .filter(|c| ids.contains(&c.id) && c.cell_type.contains("DFFE"))
-        .count();
     anyhow::bail!(
-        "SIGN-OFF FAIL: HOLD: {} flop pairs violate at {} flops (worst slack {} rt); {} of the launching flops are enable flops, which have no falling-edge-launch variant",
+        "SIGN-OFF FAIL: HOLD: {} flop pairs violate at {} flops (worst slack {} rt)",
         h.violating.len(),
         h.violating_endpoints,
-        h.violating[0].slack,
-        dffe
+        h.violating[0].slack
     )
 }
 
-fn parse_backend(s: &str) -> Result<Backend> {
+pub(crate) fn parse_backend(s: &str) -> Result<Backend> {
     match s {
         "redpiler" => Ok(Backend::Redpiler),
         "interp" => Ok(Backend::Interp),
@@ -320,7 +313,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     if rep.passed < rep.total || rep.first_div.is_some() {
         std::process::exit(1);
     }
-    hold_verdict(&prep.nl, &hold)
+    hold_verdict(&hold)
 }
 
 pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
@@ -448,7 +441,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         }
     }
     if report.pass() && !diverged {
-        hold_verdict(&prep.nl, &hold)?;
+        hold_verdict(&hold)?;
         println!("CHECK PASS: incrementing write sequence verified");
         Ok(())
     } else {

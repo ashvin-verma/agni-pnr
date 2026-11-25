@@ -80,7 +80,9 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
     // HashMap whose iteration order is randomized per process, which would
     // otherwise randomize cell ids -> placement -> the entire routing
     // result run-to-run. Sort by cell name for a stable, reproducible flow.
-    let mut ordered_cells: Vec<(&String, &YosysCell)> = module.cells.iter().collect();
+    // `$scopeinfo` is yosys bookkeeping left by `flatten`, not hardware.
+    let mut ordered_cells: Vec<(&String, &YosysCell)> =
+        module.cells.iter().filter(|(_, c)| c.cell_type != "$scopeinfo").collect();
     ordered_cells.sort_by(|a, b| a.0.cmp(b.0));
     for (cell_name, yosys_cell) in ordered_cells {
         let cell_id = cells.len() as CellId;
