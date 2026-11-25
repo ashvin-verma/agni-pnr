@@ -16,6 +16,8 @@ global_asm!(
     "li x17,0; li x18,0; li x19,0; li x20,0; li x21,0; li x22,0; li x23,0; li x24,0",
     "li x25,0; li x26,0; li x27,0; li x28,0; li x29,0; li x30,0; li x31,0",
     "li sp,0x10000",
+    "rdcycle tp",
+    "rdinstret gp",
     "call main",
     "1: j 1b"
 );
@@ -27,6 +29,18 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 fn done(v: u32) -> ! {
     unsafe { write_volatile(0x2000_0000 as *mut u32, v) };
     loop {}
+}
+/// Retired instructions since _start (gp holds the start count): fixed by
+/// the ISA. tp holds the start cycle; cycles must exceed instructions.
+/// gp/tp are never touched by the compiler, so no counter value is spilled.
+fn counters() -> (u32, u32) {
+    let (n, ok): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "rdinstret {n}", "sub {n},{n},gp", "rdcycle {c}", "sub {c},{c},tp", "sltu {c},{n},{c}",
+            n = out(reg) n, c = out(reg) ok)
+    };
+    (n, ok)
 }
 fn emit(v: u32) {
     unsafe { write_volatile(0x8000 as *mut u32, v) };
@@ -204,5 +218,8 @@ extern "C" fn main() -> ! {
     sieve_test();
     #[cfg(sha)]
     sha_test();
+    let (n, ok) = counters();
+    emit(n);
+    check(ok == 1, 99);
     done(123456789)
 }

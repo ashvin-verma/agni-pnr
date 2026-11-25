@@ -145,6 +145,19 @@ def directed():
         s += "8: sw x7,0(x31)\n auipc x8,0xfffff\n sw x8,0(x31)\n jal x9,8f\n .word 0\n8: sw x9,0(x31)\n"
         s += " beq x0,x0,8f\n .word 0\n8: auipc x8,0\n sw x8,0(x31)\n"
     P["a_pchigh"] = prog(s)
+    # the pc+4 carry chain and the jal adder across every bit: a stub at
+    # image address 0xfff8 is entered at high aliases and runs over the end
+    # of memory into _start, which jumps to the saved resume address
+    s = " lui x31,0x8\n"
+    for hi in (0x0000, 0xFFFF, 0x7FFF, 0x00FF, 0x07FF, 0x5555, 0xAAAA):
+        s += " la x20,8f\n sw x20,0x7c0(x0)\n" + li("x5", hi << 16 | 0xFFF8) + " jalr x7,0(x5)\n .word 0\n"
+        s += "8: sw x8,0(x31)\n sw x0,0x7c0(x0)\n"
+    for hi in (0x0000, 0x4000, 0x8000, 0xC000, 0xFFFF):
+        for lo in (0x4000, 0xC000):
+            s += li("x5", hi << 16 | lo) + " jalr x7,0(x5)\n sw x7,0(x31)\n sw x8,0(x31)\n"
+    P["a_pcwrap"] = (HEAD + " lw x20,0x7c0(x0)\n beq x20,x0,1f\n jalr x0,0(x20)\n.org 0x7c0\n .word 0\n1:\n" + s + PASS
+                     + ".org 0x4000\n auipc x8,0\n jalr x0,0(x7)\n.org 0xc000\n auipc x8,0x5\n jalr x0,0(x7)\n"
+                     + ".org 0xfff8\n auipc x8,0\n nop\n")
     # loads / stores
     s = " la x5,tab\n"
     for op, n in (("lb", 1), ("lbu", 1), ("lh", 2), ("lhu", 2), ("lw", 4)):
@@ -234,6 +247,8 @@ def traps():
             # (a misaligned store reaches the bus before the halt: quirks())
             if op not in ("sw", "sh"):
                 P["t_%s_mis%d" % (op, o)] = prog(arm + " %s x2,%d(x1)\n" % (op, o))
+    P["t_bge_mis"] = prog(arm + " .word 0x0011d163\n")           # bge x3,x1,+2 (x3 = 0x7fffffff)
+    P["t_bge_mis"] = P["t_bge_mis"].replace(" lui x5,0x24000", " li x3,0x7fffffff\n lui x5,0x24000")
     P["t_jal_mis"] = prog(arm + " .word 0x0020006f\n")          # jal x0,+2
     P["t_jalr_mis"] = prog(arm + " la x3,8f\n jalr x4,2(x3)\n8: nop\n")
     P["t_beq_mis"] = prog(arm + " .word 0x00000163\n")          # beq x0,x0,+2
@@ -246,6 +261,8 @@ def quirks():
     arm = " lui x5,0x24000\n li x1,0x8040\n li x2,0x1111\n sw x0,0(x5)\n"
     P = {"q_%s_mis%d" % (op, o): prog(arm + " %s x2,%d(x1)\n" % (op, o))
          for op, o in (("sw", 1), ("sw", 2), ("sw", 3), ("sh", 1), ("sh", 3))}
+    # absolute retired-instruction count seen by the first instruction
+    P["q_instret"] = HEAD + " rdinstret x5\n sw x5,0x400(x0)\n" + PASS
     # FENCE with rd/rs1 fields set: the spec says ignore them
     P["q_fence_rd"] = prog(" li x5,5\n li x6,6\n .word 0x0ff3028f\n sw x5,0(x31)\n")
     return P
