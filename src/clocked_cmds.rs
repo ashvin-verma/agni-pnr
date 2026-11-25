@@ -81,6 +81,18 @@ pub struct CpuMcArgs {
     /// cycles in full
     #[arg(long)]
     pub lockstep: Option<usize>,
+    #[command(flatten)]
+    pub prog: sim::cpu_program::ProgArgs,
+    /// Fault injection: remove the middle block of this net's longest wire
+    #[arg(long)]
+    pub break_net: Option<u32>,
+    /// Fault injection: remove one torch of this cell
+    #[arg(long)]
+    pub break_cell: Option<u32>,
+    /// Run the programs at each of these periods (rt), each on a fresh
+    /// world, instead of the chosen one
+    #[arg(long, value_delimiter = ',')]
+    pub sweep_rt: Vec<u32>,
     #[arg(long)]
     pub anneal: bool,
 }
@@ -368,6 +380,10 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     );
 
 
+    let progs = a.prog.load()?;
+    if !progs.is_empty() {
+        return run_cpu_programs(a, prep, cfg, apply, &hold, &progs);
+    }
     let gate_trace = if a.compare_gate_level {
         let mut g = sim::redstone::PostPnrSim::new(
             &prep.nl,
@@ -450,6 +466,148 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     if report.pass() && !diverged {
         hold_verdict(&prep.nl, &hold)?;
         println!("CHECK PASS: incrementing write sequence verified");
+        Ok(())
+    } else {
+        println!("CHECK FAIL");
+        std::process::exit(1);
+    }
+}
+
+/// Deliberate physical defects (--break-net / --break-cell).
+fn break_positions(
+    a: &CpuMcArgs,
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    routing: &router::RoutingResult,
+) -> Result<Vec<celllib::Pos3>> {
+    let mut hit = Vec::new();
+    if let Some(n) = a.break_net {
+        let w = routing
+            .wires
+            .iter()
+            .filter(|w| w.net_id == n)
+            .max_by_key(|w| w.path.len())
+            .ok_or_else(|| anyhow::anyhow!("net {} has no wire", n))?;
+        hit.push(w.path[w.path.len() / 2]);
+    }
+    if let Some(id) = a.break_cell {
+        let c = nl.cells.iter().find(|c| c.id == id);
+        let c = c.ok_or_else(|| anyhow::anyhow!("no cell {}", id))?;
+        let p0 = pl.cell_positions[&id];
+        let d = lib.get(&c.cell_type).unwrap();
+        let t = d.blocks.iter().find(|b| b.block.contains("torch"));
+        let t = t.ok_or_else(|| anyhow::anyhow!("cell {} ({}) has no torch", id, c.cell_type))?;
+        println!("FAULT INJECTED: cell {} {} {}", id, c.cell_type, c.name);
+        hit.push(p0 + t.pos);
+    }
+    Ok(hit)
+}
+
+/// Loaded programs inside MCHPRS: every program must reach its verdict, and
+/// the bus trace (and with --lockstep every pin) must equal gate level.
+fn run_cpu_programs(
+    a: &CpuMcArgs,
+    prep: McPrep,
+    cfg: ClockCfg,
+    apply: u32,
+    hold: &sim::hold::HoldReport,
+    progs: &[sim::cpu_program::Program],
+) -> Result<()> {
+    use mchprs_world::World;
+    let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
+    let mut first = Some(mc);
+    let new_gate =
+        || sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing);
+    let breaks = break_positions(a, &nl, &celllib, &placement, &routing)?;
+    let gate_reports = if a.compare_gate_level {
+        let mut g = new_gate()?;
+        println!("-- gate level");
+        Some(a.prog.run_all(&mut cpu_harness::GatePort(&mut g), progs, a.reset_cycles)?)
+    } else {
+        None
+    };
+    let mut periods = a.sweep_rt.clone();
+    if periods.is_empty() {
+        periods.push(cfg.period);
+    }
+    let mut ok_all = true;
+    for period in periods {
+        let high = cfg.high.min(period - 1);
+        let cfg = ClockCfg { period, high, in_lead: period.saturating_sub(apply) };
+        println!("-- mchprs, period {} rt high {} rt", period, high);
+        let mut mc = match first.take() {
+            Some(m) => m,
+            None => sim::mc::McSim::load(&schem)?,
+        };
+        for p in &breaks {
+            let o = sim::mc::PASTE_ORIGIN;
+            let at = mchprs_blocks::BlockPos::new(
+                p.x - origin.x + o.0,
+                p.y - origin.y + o.1,
+                p.z - origin.z + o.2,
+            );
+            println!("FAULT INJECTED: removed {:?} at {:?}", mc.world.get_block(at), p);
+            mc.world.set_block(at, mchprs_blocks::blocks::Block::Air);
+        }
+        let mut eng = Engine::new(mc, parse_backend(&a.clk.backend)?)?;
+        let t0 = std::time::Instant::now();
+        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
+        port.const_outputs = clocked::const_output_bits(&nl);
+        let mut ok = true;
+        let reports = match a.lockstep {
+            Some(n) => {
+                let pins =
+                    sim::lockstep::PinMap::build(&nl, &celllib, &placement, &routing, origin);
+                let mut ls = sim::lockstep::LockstepPort::new(port, new_gate()?, pins, hold, n);
+                let r = a.prog.run_all(&mut ls, progs, a.reset_cycles)?;
+                println!(
+                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
+                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+                );
+                ls.toggle_report(a.prog.toggle_out.as_deref())?;
+                ok &= ls.wrong_cycles == 0;
+                r
+            }
+            None => a.prog.run_all(&mut port, progs, a.reset_cycles)?,
+        };
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "ran {} programs, {} cycles ({} rt) in {:.1}s = {:.0} rt/s",
+            reports.len(),
+            reports.iter().map(|r| r.cycles).sum::<u32>(),
+            eng.now,
+            secs,
+            eng.now as f64 / secs.max(1e-9)
+        );
+        if let Some(gr) = &gate_reports {
+            let mut same = 0;
+            for ((g, m), p) in gr.iter().zip(&reports).zip(progs) {
+                if g.trace == m.trace && g.verdict == m.verdict {
+                    same += 1;
+                } else {
+                    let n = g.trace.iter().zip(&m.trace).position(|(x, y)| x != y);
+                    println!("gate-level compare: {} FIRST DIVERGENCE at cycle {:?}", p.name, n);
+                    ok = false;
+                }
+            }
+            println!("gate-level compare: {} of {} bus traces equal", same, progs.len());
+        }
+        let pass =
+            reports.iter().filter(|r| r.verdict == sim::cpu_program::Verdict::Pass).count();
+        ok &= pass == progs.len();
+        println!(
+            "PERIOD {} rt: {} of {} programs pass; {}",
+            period,
+            pass,
+            progs.len(),
+            if ok { "OK" } else { "FAIL" }
+        );
+        ok_all &= ok;
+    }
+    if ok_all {
+        hold_verdict(&nl, hold)?;
+        println!("CHECK PASS: {} programs", progs.len());
         Ok(())
     } else {
         println!("CHECK FAIL");

@@ -102,6 +102,7 @@ impl CpuPort for GatePort<'_> {
         Ok(())
     }
     fn sample(&mut self) -> Result<BusSample> {
+        self.0.note_toggles();
         Ok(BusSample {
             valid: read_bus(self.0, "mem_valid", 1) != 0,
             addr: read_bus(self.0, "mem_addr", 32),

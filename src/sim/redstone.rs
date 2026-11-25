@@ -15,27 +15,29 @@ use std::collections::{HashMap, HashSet};
 ///   failures visibly break the circuit under test.
 pub struct PostPnrSim {
     /// dense net values (driver side)
-    values: Vec<bool>,
+    pub(super) values: Vec<bool>,
     /// per dense net: all routes present (false floors reads to 0)
-    delivered_ok: Vec<bool>,
+    pub(super) delivered_ok: Vec<bool>,
     /// combinational cells in topological order
-    comb: Vec<CombCell>,
-    dffs: Vec<Dff>,
-    net_index: HashMap<NetId, usize>,
-    input_ports: HashMap<String, usize>,
-    output_ports: HashMap<String, usize>,
+    pub(super) comb: Vec<CombCell>,
+    pub(super) dffs: Vec<Dff>,
+    pub(super) net_index: HashMap<NetId, usize>,
+    pub(super) input_ports: HashMap<String, usize>,
+    pub(super) output_ports: HashMap<String, usize>,
     failed_nets: Vec<NetId>,
+    /// per dense net: bit 0 = seen low, bit 1 = seen high (when enabled)
+    toggles: Option<Vec<u8>>,
 }
 
-struct CombCell {
-    op: GateOp,
-    inputs: [usize; 4],
-    n_inputs: usize,
-    output: usize,
+pub(super) struct CombCell {
+    pub(super) op: GateOp,
+    pub(super) inputs: [usize; 4],
+    pub(super) n_inputs: usize,
+    pub(super) output: usize,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum GateOp {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum GateOp {
     Not,
     And,
     Nand,
@@ -55,12 +57,12 @@ enum GateOp {
     OrN { inv: bool },
 }
 
-struct Dff {
-    d: usize,
-    c: usize,
+pub(super) struct Dff {
+    pub(super) d: usize,
+    pub(super) c: usize,
     /// optional synchronous enable (`$_DFFE_PP_`): Q holds when E is low
-    e: Option<usize>,
-    q: usize,
+    pub(super) e: Option<usize>,
+    pub(super) q: usize,
     last_c: bool,
 }
 
@@ -306,6 +308,7 @@ impl PostPnrSim {
             input_ports,
             output_ports,
             failed_nets,
+            toggles: None,
         };
         sim.eval_comb();
         for i in 0..sim.dffs.len() {
@@ -419,6 +422,37 @@ impl PostPnrSim {
             .iter()
             .map(|(&nid, &idx)| (nid, self.values[idx] && self.delivered_ok[idx]))
             .collect()
+    }
+
+    /// Start recording which values every net takes at sample points.
+    pub fn track_toggles(&mut self) {
+        self.toggles = Some(vec![0; self.values.len()]);
+    }
+
+    /// Record the current net values (no-op unless tracking).
+    pub fn note_toggles(&mut self) {
+        if let Some(t) = &mut self.toggles {
+            for (s, &v) in t.iter_mut().zip(&self.values) {
+                *s |= 1 << v as u8;
+            }
+        }
+    }
+
+    /// Recorded values of a net (bit 0 = low seen, bit 1 = high seen).
+    pub fn toggles_of(&self, net: NetId) -> u8 {
+        match (&self.toggles, self.net_index.get(&net)) {
+            (Some(t), Some(&i)) => t[i],
+            _ => 0,
+        }
+    }
+
+    pub fn dense_net(&self, net: NetId) -> Option<usize> {
+        self.net_index.get(&net).copied()
+    }
+
+    /// Value of a dense net as its readers see it.
+    pub fn value_at(&self, dense: usize) -> bool {
+        self.read_net(dense)
     }
 
     pub fn routing_failures(&self) -> Vec<NetId> {

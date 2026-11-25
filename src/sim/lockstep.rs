@@ -144,6 +144,27 @@ pub struct LockstepPort<'a> {
     trace: HashMap<u32, EdgeTrace>,
     compared: bool,
     checked_clk: bool,
+    fast: Vec<PinCheck>,
+}
+
+/// One pin of the non-verbose comparison.
+struct PinCheck {
+    pos: BlockPos,
+    /// dense gate-level net
+    dense: Option<usize>,
+    kind: PinKind,
+    cell: u32,
+    net: NetId,
+    /// in-world values seen (bit 0 low, bit 1 high)
+    seen: u8,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PinKind {
+    Input,
+    Output,
+    Flop,
+    Port,
 }
 
 impl<'a> LockstepPort<'a> {
@@ -174,7 +195,70 @@ impl<'a> LockstepPort<'a> {
             trace: HashMap::new(),
             compared: false,
             checked_clk: false,
+            fast: Vec::new(),
         }
+    }
+
+    fn build_fast(&mut self) {
+        let pm = &self.pins;
+        let mut ids: Vec<u32> = pm.cells.keys().copied().collect();
+        ids.sort();
+        let mut v = Vec::new();
+        let mut add = |pos, net, kind, cell| {
+            v.push(PinCheck { pos, dense: self.gate.dense_net(net), kind, cell, net, seen: 0 })
+        };
+        for id in ids {
+            for p in pm.inputs.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                add(p.pos, p.net, PinKind::Input, id);
+            }
+            if let Some(o) = pm.outputs.get(&id) {
+                add(o.pos, o.net, if pm.is_dff(id) { PinKind::Flop } else { PinKind::Output }, id);
+            }
+        }
+        for (_, n, p) in &pm.ports {
+            add(*p, *n, PinKind::Port, u32::MAX);
+        }
+        self.fast = v;
+    }
+
+    /// Same check as the verbose path, without the diagnosis.
+    fn compare_fast(&mut self) {
+        if self.fast.is_empty() {
+            self.build_fast();
+        }
+        let eng = &mut *self.mc.eng;
+        let mut any = false;
+        for p in &mut self.fast {
+            let mv = eng.level_at(p.pos);
+            p.seen |= 1 << mv as u8;
+            any |= mv != p.dense.map_or(false, |d| self.gate.value_at(d));
+        }
+        if any {
+            self.wrong_cycles += 1;
+            self.first_wrong.get_or_insert(self.abs_cycle);
+        }
+    }
+
+    /// In-world toggle coverage at the sample points (non-verbose cycles).
+    pub fn toggle_report(&self, out: Option<&std::path::Path>) -> Result<()> {
+        for (kind, k) in [
+            ("flop outputs", PinKind::Flop),
+            ("gate outputs", PinKind::Output),
+            ("input pins", PinKind::Input),
+            ("output ports", PinKind::Port),
+        ] {
+            let l: Vec<(String, u8)> = self
+                .fast
+                .iter()
+                .filter(|p| p.kind == k)
+                .map(|p| {
+                    let c = self.pins.cells.get(&p.cell).map_or("port", |c| c.0.as_str());
+                    (format!("{} net {} {}", c, p.net, self.pins.name(p.net)), p.seen)
+                })
+                .collect();
+            super::cpu_program::toggle_summary(kind, &l, out)?;
+        }
+        Ok(())
     }
 
     fn compare(&mut self) -> Result<()> {
@@ -183,6 +267,10 @@ impl<'a> LockstepPort<'a> {
         }
         self.compared = true;
         self.mc.to_sample()?;
+        if self.verbose_left == 0 {
+            self.compare_fast();
+            return Ok(());
+        }
         let gate: HashMap<NetId, bool> = self.gate.net_values().into_iter().collect();
         let gv_of = |n: NetId| gate.get(&n).copied().unwrap_or(false);
         let mut pin: HashMap<(u32, String), bool> = HashMap::new();
