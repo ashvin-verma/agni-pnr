@@ -26,6 +26,9 @@ pub struct ClockArgs {
     /// Multiplier applied to the STA period
     #[arg(long, default_value = "1.25")]
     pub sta_margin: f64,
+    /// Hold slack (rt) the chosen clock high time and input delay must leave
+    #[arg(long, default_value_t = sim::hold::MARGIN)]
+    pub hold_margin_rt: i32,
     /// Engine: "redpiler" (compiled direct backend) or "interp"
     #[arg(long, default_value = "redpiler")]
     pub backend: String,
@@ -73,7 +76,7 @@ pub struct CpuMcArgs {
     #[arg(long)]
     pub compare_gate_level: bool,
     /// rt after a rising edge at which mem_ready/mem_rdata change
-    /// (default: STA clock-tree max arrival + 2)
+    /// (default: from the hold analysis of the input paths)
     #[arg(long)]
     pub apply_delay_rt: Option<u32>,
     /// Run the gate-level model in lockstep and compare every cell pin
@@ -158,29 +161,58 @@ fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     })
 }
 
-/// Flops that launch on the falling edge add the clock high time to every
-/// launch; returns the high time to use.
-fn set_launch(st: &mut clocked::StaReport, prep: &McPrep, clk: &ClockArgs) -> Option<u32> {
-    if !prep.celllib.dff_fall {
-        return None;
-    }
-    let h = clk.high_rt.unwrap_or(st.min_high());
-    st.launch = h;
-    Some(h)
+/// Clock high time and input delay from the min-delay (hold) analysis, plus
+/// the hold report at the high time in use.
+struct HoldPlan {
+    /// smallest high with slack >= margin (falling-edge launch only)
+    high: Option<u32>,
+    apply: u32,
+    report: sim::hold::HoldReport,
 }
 
-fn print_hold(prep: &McPrep, launch: Option<u32>) -> sim::hold::HoldReport {
-    let an = |d| {
-        sim::hold::analyze(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, d, launch.unwrap_or(0) as i32)
-    };
-    sim::hold::print(&an(Some(1)), "1 rt per gate");
-    let h = an(None);
-    sim::hold::print(&h, "library gate delays");
-    h
+fn hold_plan(
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    rt: &router::RoutingResult,
+    margin: i32,
+    high_override: Option<u32>,
+    label: &str,
+) -> HoldPlan {
+    let an = |gate, launch| sim::hold::analyze(nl, lib, pl, rt, gate, launch);
+    let zero = an(Some(1), 0);
+    let high = lib.dff_fall.then(|| high_override.unwrap_or(zero.high_for(margin) as u32));
+    let h = high.unwrap_or(0) as i32;
+    let lower = if h == 0 { zero.clone() } else { an(Some(1), h) };
+    let nominal = an(None, h);
+    sim::hold::print(&lower, &format!("{}1 rt per gate, high {}", label, h));
+    sim::hold::print(&nominal, &format!("{}library gate delays, high {}", label, h));
+    println!(
+        "HOLD plan: margin {} -> high >= {} (worst slack at high 0: {:?} falling-launch, {:?} rising-launch), input delay >= {} (bound {})",
+        margin,
+        if lib.dff_fall { zero.high_for(margin) } else { 0 },
+        zero.worst_fall,
+        zero.worst_rise,
+        zero.apply_for(margin),
+        zero.in_need
+    );
+    if let Some(n) = std::env::var("AGNI_TIMING").ok().and_then(|v| v.parse().ok()) {
+        let g = sim::timing::Graph::build(nl, lib, pl, rt);
+        g.report(h, n);
+        println!("TIMING reg2reg {} (sta {})", g.reg2reg(), clocked::sta(nl, lib, pl, rt, Some("clk")).reg2reg);
+    }
+    // the planned high is only as good as the bound it came from: sign off
+    // on that bound; rising-launch designs keep the library delays
+    let report = if lib.dff_fall { lower } else { nominal };
+    HoldPlan { high, apply: zero.apply_for(margin) as u32, report }
+}
+
+fn prep_hold(prep: &McPrep, clk: &ClockArgs) -> HoldPlan {
+    hold_plan(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, clk.hold_margin_rt, clk.high_rt, "")
 }
 
 /// Hold sign-off outside the clocked harness (build, route-bench): the same
-/// analysis at the minimum safe clock high time. An error, never a warning.
+/// analysis at the planned clock high time. An error, never a warning.
 pub fn hold_signoff(
     nl: &netlist::Netlist,
     pl: &placer::Placement,
@@ -190,11 +222,8 @@ pub fn hold_signoff(
         return Ok(());
     }
     let lib = celllib::CellLibrary::for_netlist(nl);
-    let launch =
-        if lib.dff_fall { clocked::sta(nl, &lib, pl, rt, None).min_high() as i32 } else { 0 };
-    let h = sim::hold::analyze(nl, &lib, pl, rt, None, launch);
-    sim::hold::print(&h, "sign-off");
-    hold_verdict(nl, &h)
+    let p = hold_plan(nl, &lib, pl, rt, sim::hold::MARGIN, None, "sign-off, ");
+    hold_verdict(nl, &p.report)
 }
 
 /// Hold violations fail sign-off: no clock period can fix them.
@@ -246,7 +275,9 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         st.flops,
         st.suggested_period()
     );
-    let hold = print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
+    let plan = prep_hold(&prep, &a.clk);
+    st.launch = plan.high.unwrap_or(0);
+    let hold = plan.report;
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
         (None, true) => (st.suggested_period() as f64 * a.clk.sta_margin).ceil() as u32,
@@ -344,10 +375,10 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         &prep.routing,
         Some("clk"),
     );
-    let hold = print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
-    let apply = a
-        .apply_delay_rt
-        .unwrap_or((st.clk_arr_max + 2).max(2) as u32);
+    let plan = prep_hold(&prep, &a.clk);
+    st.launch = plan.high.unwrap_or(0);
+    let hold = plan.report;
+    let apply = a.apply_delay_rt.unwrap_or(plan.apply);
     println!(
         "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw cpu period {} rt (apply-delay {})",
         st.reg2reg,

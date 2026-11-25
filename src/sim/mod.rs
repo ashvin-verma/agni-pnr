@@ -1,5 +1,6 @@
 pub mod clocked;
 pub mod hold;
+pub mod timing;
 pub mod lockstep;
 pub mod cpu_harness;
 pub mod cpu_program;

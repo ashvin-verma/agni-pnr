@@ -33,6 +33,32 @@ pub struct HoldReport {
     pub violating: Vec<HoldPair>,
     pub endpoints: usize,
     pub violating_endpoints: usize,
+    /// pair with the smallest slack, violating or not
+    pub worst: Option<HoldPair>,
+    /// pairs by slack: <0, <8, <16, <32, <64, rest
+    pub near: [usize; 6],
+    /// worst slack of the pairs launched on the falling / rising edge
+    pub worst_fall: Option<i32>,
+    pub worst_rise: Option<i32>,
+    /// earliest safe input change after the clock lever rises: max over
+    /// input-port paths of (capture arrival + HOLD - min path)
+    pub in_need: i32,
+}
+
+/// Guard on top of the hold bound when choosing the clock high time and the
+/// input delay. The bound (1 rt per gate, exact repeater counts) is already
+/// a lower bound on every data delay.
+pub const MARGIN: i32 = 16;
+
+impl HoldReport {
+    /// Smallest clock high time that leaves `margin` hold slack on every
+    /// pair it can help. `self` must be an analysis at launch_offset 0.
+    pub fn high_for(&self, margin: i32) -> i32 {
+        self.worst_fall.map_or(0, |s| margin - s).max(super::clocked::MIN_HIGH)
+    }
+    pub fn apply_for(&self, margin: i32) -> i32 {
+        (self.in_need + margin).max(2)
+    }
 }
 
 /// `gate_delay`: None = `delay_ticks` from the cell library; Some(n) = n
@@ -58,13 +84,15 @@ pub fn analyze(
     let mut rep = HoldReport::default();
     // net -> [(next net, delay)], net -> [(flop, port, wire delay)]
     let mut fwd: HashMap<NetId, Vec<(NetId, i32)>> = HashMap::new();
-    let mut ends: HashMap<NetId, Vec<(u32, &'static str, i32)>> = HashMap::new();
-    let mut flops: Vec<(u32, NetId, i32)> = Vec::new();
+    let mut ends: Ends = HashMap::new();
+    let mut flops: Vec<(u32, NetId, i32, bool)> = Vec::new();
+    let mut clocks: HashSet<NetId> = HashSet::new();
     for c in &nl.cells {
         let Some(def) = lib.get(&c.cell_type) else { continue };
         let conn = |p: &str| c.connections.get(p).and_then(|v| v.first()).copied();
         if c.cell_type.contains("DFF") {
             if let Some(n) = conn("C") {
+                clocks.insert(n);
                 rep.clk_arr.insert(c.id, wd(n, pin(c.id, &c.cell_type, "C")));
             }
             for port in ["D", "E"] {
@@ -75,8 +103,9 @@ pub fn analyze(
             }
             if let Some(q) = conn("Q") {
                 // only `$_DFF_P_` has a falling-edge-launch variant
-                let off = if c.cell_type == "$_DFF_P_" { launch_offset } else { 0 };
-                flops.push((c.id, q, def.delay_ticks as i32 + off));
+                let fall = lib.dff_fall && c.cell_type == "$_DFF_P_";
+                let off = if fall { launch_offset } else { 0 };
+                flops.push((c.id, q, def.delay_ticks as i32 + off, fall));
             }
             continue;
         }
@@ -97,42 +126,69 @@ pub fn analyze(
         }
     }
     rep.endpoints = flops.len();
-    for (fid, q, c2q) in &flops {
+    for (fid, q, c2q, fall) in &flops {
         let launch = rep.clk_arr.get(fid).copied().unwrap_or(0) + c2q;
-        let mut dist: HashMap<NetId, i32> = HashMap::new();
-        let mut heap = BinaryHeap::new();
-        dist.insert(*q, 0);
-        heap.push(Reverse((0i32, 0u32, *q)));
-        let mut best: HashMap<(u32, &'static str), (i32, u32)> = HashMap::new();
-        while let Some(Reverse((t, g, n))) = heap.pop() {
-            if dist[&n] < t {
-                continue;
-            }
-            for (to, port, w) in ends.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let e = best.entry((*to, *port)).or_insert((i32::MAX, 0));
-                if t + w < e.0 {
-                    *e = (t + w, g);
-                }
-            }
-            for (m, d) in fwd.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let nt = t + d;
-                if dist.get(m).map_or(true, |x| nt < *x) {
-                    dist.insert(*m, nt);
-                    heap.push(Reverse((nt, g + 1, *m)));
-                }
-            }
-        }
+        let best = min_paths(std::iter::once(*q), &fwd, &ends);
         rep.pairs += best.len();
         for ((to, port), (t, g)) in best {
             let slack = launch + t - rep.clk_arr.get(&to).copied().unwrap_or(0) - HOLD;
+            let pair = HoldPair { from: *fid, to, port, slack, data_delay: t, gates: g };
+            rep.near[[0, 8, 16, 32, 64].iter().position(|&b| slack < b).unwrap_or(5)] += 1;
+            let w = if *fall { &mut rep.worst_fall } else { &mut rep.worst_rise };
+            *w = Some(w.map_or(slack, |x| x.min(slack)));
+            if rep.worst.as_ref().map_or(true, |x| (slack, *fid, to) < (x.slack, x.from, x.to)) {
+                rep.worst = Some(pair.clone());
+            }
             if slack < 0 {
-                rep.violating.push(HoldPair { from: *fid, to, port, slack, data_delay: t, gates: g });
+                rep.violating.push(pair);
             }
         }
+    }
+    let ports = nl.nets.iter().filter(|n| {
+        n.driver.as_ref().map_or(false, |d| d.0 == u32::MAX) && !clocks.contains(&n.id)
+    });
+    for ((to, _), (t, _)) in min_paths(ports.map(|n| n.id), &fwd, &ends) {
+        rep.in_need = rep.in_need.max(rep.clk_arr.get(&to).copied().unwrap_or(0) + HOLD - t);
     }
     rep.violating_endpoints = rep.violating.iter().map(|v| v.to).collect::<HashSet<_>>().len();
     rep.violating.sort_by_key(|p| (p.slack, p.from, p.to));
     rep
+}
+
+type Ends = HashMap<NetId, Vec<(u32, &'static str, i32)>>;
+
+/// Shortest path from any source net to every flop D/E pin: (delay, gates).
+fn min_paths(
+    src: impl Iterator<Item = NetId>,
+    fwd: &HashMap<NetId, Vec<(NetId, i32)>>,
+    ends: &Ends,
+) -> HashMap<(u32, &'static str), (i32, u32)> {
+    let mut dist: HashMap<NetId, i32> = HashMap::new();
+    let mut heap = BinaryHeap::new();
+    for q in src {
+        dist.insert(q, 0);
+        heap.push(Reverse((0i32, 0u32, q)));
+    }
+    let mut best: HashMap<(u32, &'static str), (i32, u32)> = HashMap::new();
+    while let Some(Reverse((t, g, n))) = heap.pop() {
+        if dist[&n] < t {
+            continue;
+        }
+        for (to, port, w) in ends.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let e = best.entry((*to, *port)).or_insert((i32::MAX, 0));
+            if t + w < e.0 {
+                *e = (t + w, g);
+            }
+        }
+        for (m, d) in fwd.get(&n).map(|v| v.as_slice()).unwrap_or(&[]) {
+            let nt = t + d;
+            if dist.get(m).map_or(true, |x| nt < *x) {
+                dist.insert(*m, nt);
+                heap.push(Reverse((nt, g + 1, *m)));
+            }
+        }
+    }
+    best
 }
 
 pub fn print(r: &HoldReport, label: &str) {
@@ -141,13 +197,24 @@ pub fn print(r: &HoldReport, label: &str) {
         h[[-10, -50, -100, -200, -300].iter().position(|&b| v.slack >= b).unwrap_or(5)] += 1;
     }
     println!(
-        "HOLD ({}): {} of {} flop pairs violate; {} of {} capturing flops; worst slack {}; pairs by slack 0..-10/-50/-100/-200/-300/worse: {:?}",
+        "HOLD ({}): {} of {} flop pairs violate; {} of {} capturing flops; worst slack {}; violating by slack 0..-10/-50/-100/-200/-300/worse: {:?}; all by slack <0/8/16/32/64/more: {:?}; worst pair {}",
         label,
         r.violating.len(),
         r.pairs,
         r.violating_endpoints,
         r.endpoints,
-        r.violating.first().map_or(0, |v| v.slack),
-        h
+        r.worst.as_ref().map_or("n/a".into(), |v| v.slack.to_string()),
+        h,
+        r.near,
+        r.worst.as_ref().map_or(String::new(), |v| format!(
+            "{}->{}.{} path {} rt ({} gates), clk {}->{}",
+            v.from,
+            v.to,
+            v.port,
+            v.data_delay,
+            v.gates,
+            r.clk_arr.get(&v.from).copied().unwrap_or(0),
+            r.clk_arr.get(&v.to).copied().unwrap_or(0)
+        ))
     );
 }

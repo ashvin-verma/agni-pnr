@@ -561,7 +561,11 @@ pub fn print_divergence(d: &Divergence, max: usize) {
 
 // ------------------------------------------------------------------ STA
 
-const SETUP: i32 = 2;
+pub const SETUP: i32 = 2;
+/// Shortest clock high / low time at a falling-launch flop's C pin that
+/// still captures and launches (MCHPRS: `fall_min_pulse_widths`).
+pub const MIN_HIGH: i32 = 5;
+pub const MIN_LOW: i32 = 12;
 const NEG: i32 = i32::MIN / 4;
 
 #[derive(Debug, Clone, Default)]
@@ -580,10 +584,9 @@ pub struct StaReport {
 }
 
 impl StaReport {
-    /// Shortest clock high time that keeps falling-edge launch clear of
-    /// every capture in the presence of the clock skew.
-    pub fn min_high(&self) -> u32 {
-        (self.clk_arr_max - self.clk_arr_min + 8).max(8) as u32
+    /// Period floor from the clock pulse widths (falling-launch flops).
+    fn pulse_floor(&self) -> i32 {
+        if self.launch > 0 { self.launch as i32 + MIN_LOW } else { 0 }
     }
     /// Input lead for the generic clocked harness (>= setup, +1 margin).
     pub fn suggested_in_lead(&self) -> u32 {
@@ -595,6 +598,7 @@ impl StaReport {
         (self.reg2reg + self.launch as i32)
             .max(self.clk2out + self.launch as i32 + lead)
             .max(self.in2out)
+            .max(self.pulse_floor())
             .max(6)
             .max(lead + 1) as u32
     }
@@ -604,8 +608,9 @@ impl StaReport {
         (self.reg2reg + self.launch as i32)
             .max(self.clk2out + self.launch as i32 + 1)
             .max(self.in2reg + apply_delay as i32)
+            .max(self.pulse_floor())
             .max(6)
-            .max(apply_delay as i32 + 1) as u32
+            .max(apply_delay as i32 + 2) as u32
     }
 }
 
