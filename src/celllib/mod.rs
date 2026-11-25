@@ -93,6 +93,11 @@ pub struct BlockPlacement {
     pub block: String, // e.g. "minecraft:redstone_wire", "minecraft:repeater[facing=north,delay=1]"
 }
 
+/// Designs with more nets than this get the large-design defaults: the
+/// falling-edge-launch flop and, in the router, 2-deep pin stubs, bounded
+/// search windows and sink repair.
+pub const LARGE_DESIGN_NETS: usize = 2000;
+
 #[derive(Debug, Clone)]
 pub struct CellLibrary {
     pub cells: HashMap<String, CellDef>,
@@ -107,11 +112,28 @@ impl CellLibrary {
         let on = |k: &str| std::env::var(k).map(|v| v == "cmp").unwrap_or(false);
         let mut lib = Self::with_alternates(on("AGNI_CELL_XOR"), on("AGNI_CELL_MUX"));
         if std::env::var("AGNI_DFF").map_or(false, |v| v == "fall") {
-            lib.cells.insert("$_DFF_P_".into(), seq::dff_fall());
-            lib.dff_fall = true;
-            lib.compute_port_models();
+            lib.use_dff_fall();
         }
         lib
+    }
+
+    /// Library for one design: above `LARGE_DESIGN_NETS` nets the clock tree
+    /// skew (10..460 rt on picorv32) exceeds every flop-to-flop path, so
+    /// `$_DFF_P_` becomes the falling-edge-launch cell. `AGNI_DFF=classic` /
+    /// `AGNI_DFF=fall` force either. Smaller designs keep the classic flop;
+    /// hold is checked at sign-off either way.
+    pub fn for_netlist(nl: &crate::netlist::Netlist) -> Self {
+        let mut lib = Self::new();
+        if std::env::var("AGNI_DFF").is_err() && nl.nets.len() > LARGE_DESIGN_NETS {
+            lib.use_dff_fall();
+        }
+        lib
+    }
+
+    fn use_dff_fall(&mut self) {
+        self.cells.insert("$_DFF_P_".into(), seq::dff_fall());
+        self.dff_fall = true;
+        self.compute_port_models();
     }
 
     pub fn with_alternates(xor_cmp: bool, mux_cmp: bool) -> Self {

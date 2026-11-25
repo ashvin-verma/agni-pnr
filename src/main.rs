@@ -280,7 +280,7 @@ fn main() -> Result<()> {
         }
         Some(Commands::PlaceExport { netlist, out }) => {
             let nl = netlist::parse_yosys_json(&std::fs::read_to_string(&netlist)?)?;
-            let lib = celllib::CellLibrary::new();
+            let lib = celllib::CellLibrary::for_netlist(&nl);
             let mut config = placer::PlacerConfig {
                 max_chunks_x: cli.max_chunks_x,
                 max_chunks_z: cli.max_chunks_z,
@@ -422,7 +422,7 @@ pub(crate) fn do_pnr(
     netlist: &netlist::Netlist,
     cli: &Cli,
 ) -> Result<(placer::Placement, router::RoutingResult)> {
-    let celllib = celllib::CellLibrary::new();
+    let celllib = celllib::CellLibrary::for_netlist(netlist);
     // Diagnostic overrides for the capacity fast loop (never set in normal
     // runs). AGNI_VIA_PENALTY tunes the A* staircase cost — lowering it lets
     // routes spread into the empty upper layers instead of jamming y=0.
@@ -483,7 +483,7 @@ fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
         println!("VIOLATIONS: {}", routing.violations.len());
     }
     maybe_drc(&nl, &placement, &routing, cli);
-    Ok(())
+    clocked_cmds::hold_signoff(&nl, &placement, &routing)
 }
 
 fn drc_enabled(cli: &Cli) -> bool {
@@ -500,7 +500,7 @@ pub(crate) fn maybe_drc(
     if !drc_enabled(cli) {
         return;
     }
-    let celllib = celllib::CellLibrary::new();
+    let celllib = celllib::CellLibrary::for_netlist(nl);
     let rep = drc::run_flow(nl, &celllib, placement, routing);
     print!("{}", rep.summary());
 }
@@ -516,9 +516,9 @@ fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli
         nl.ports.len()
     );
 
-    let celllib = celllib::CellLibrary::new();
+    let celllib = celllib::CellLibrary::for_netlist(&nl);
     if cli.fabric == "lattice" {
-        let r = lattice_pnr(&nl, &celllib, cli)?;
+        let r = lattice_pnr(&nl, &celllib::CellLibrary::new(), cli)?;
         anyhow::ensure!(r.pf.converged, "lattice routing did not converge");
         r.export(output)?;
         println!("wrote {}", output.display());
@@ -537,7 +537,7 @@ fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli
         }
     }
 
-    Ok(())
+    clocked_cmds::hold_signoff(&nl, &placement, &routing)
 }
 
 fn run_post_pnr_sim(
@@ -549,7 +549,7 @@ fn run_post_pnr_sim(
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
-    let celllib = celllib::CellLibrary::new();
+    let celllib = celllib::CellLibrary::for_netlist(&nl);
 
     // negotiation stays enabled unless the caller crippled the iteration
     // budget on purpose (used by tests that force routing failures)
@@ -597,7 +597,7 @@ fn run_sim_cpu(
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
-    let celllib = celllib::CellLibrary::new();
+    let celllib = celllib::CellLibrary::for_netlist(&nl);
     println!(
         "netlist '{}': {} cells, {} nets",
         nl.top_module,
@@ -647,14 +647,14 @@ fn run_sim_mc(
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
-    let celllib = celllib::CellLibrary::new();
+    let celllib = celllib::CellLibrary::for_netlist(&nl);
     let schem_path = std::env::temp_dir().join(format!(
         "{}_{}_simmc.schem",
         nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_"),
         cli.fabric
     ));
     let mut mc = if cli.fabric == "lattice" {
-        let r = lattice_pnr(&nl, &celllib, cli)?;
+        let r = lattice_pnr(&nl, &celllib::CellLibrary::new(), cli)?;
         if !r.pf.converged {
             anyhow::bail!("lattice routing did not converge, refusing to simulate a broken schematic");
         }
@@ -877,7 +877,7 @@ fn run_full_test(
     let nl = netlist::parse_yosys_json(&json_str)?;
     println!("netlist: {} cells, {} nets", nl.cells.len(), nl.nets.len());
 
-    let celllib = celllib::CellLibrary::new();
+    let celllib = celllib::CellLibrary::for_netlist(&nl);
     let (placement, routing) = do_pnr(&nl, cli)?;
     println!(
         "placed {} cells, routed {} wires ({} failed)",

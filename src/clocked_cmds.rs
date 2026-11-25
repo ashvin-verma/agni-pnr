@@ -98,7 +98,11 @@ struct McPrep {
 fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
-    let celllib = celllib::CellLibrary::new();
+    let celllib = if cli.fabric == "lattice" {
+        celllib::CellLibrary::new()
+    } else {
+        celllib::CellLibrary::for_netlist(&nl)
+    };
     let schem_path = std::env::temp_dir().join(format!(
         "{}_{}_clocked.schem",
         nl.top_module.replace(|c: char| !c.is_alphanumeric(), "_"),
@@ -154,6 +158,44 @@ fn print_hold(prep: &McPrep, launch: Option<u32>) -> sim::hold::HoldReport {
     h
 }
 
+/// Hold sign-off outside the clocked harness (build, route-bench): the same
+/// analysis at the minimum safe clock high time. An error, never a warning.
+pub fn hold_signoff(
+    nl: &netlist::Netlist,
+    pl: &placer::Placement,
+    rt: &router::RoutingResult,
+) -> Result<()> {
+    if rt.stats.failed_nets > 0 || !nl.cells.iter().any(|c| c.cell_type.contains("DFF")) {
+        return Ok(());
+    }
+    let lib = celllib::CellLibrary::for_netlist(nl);
+    let launch =
+        if lib.dff_fall { clocked::sta(nl, &lib, pl, rt, None).min_high() as i32 } else { 0 };
+    let h = sim::hold::analyze(nl, &lib, pl, rt, None, launch);
+    sim::hold::print(&h, "sign-off");
+    hold_verdict(nl, &h)
+}
+
+/// Hold violations fail sign-off: no clock period can fix them.
+fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> {
+    if h.violating.is_empty() {
+        return Ok(());
+    }
+    let ids: std::collections::HashSet<u32> = h.violating.iter().map(|v| v.from).collect();
+    let dffe = nl
+        .cells
+        .iter()
+        .filter(|c| ids.contains(&c.id) && c.cell_type.contains("DFFE"))
+        .count();
+    anyhow::bail!(
+        "SIGN-OFF FAIL: HOLD: {} flop pairs violate at {} flops (worst slack {} rt); {} of the launching flops are enable flops, which have no falling-edge-launch variant",
+        h.violating.len(),
+        h.violating_endpoints,
+        h.violating[0].slack,
+        dffe
+    )
+}
+
 fn parse_backend(s: &str) -> Result<Backend> {
     match s {
         "redpiler" => Ok(Backend::Redpiler),
@@ -183,7 +225,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         st.flops,
         st.suggested_period()
     );
-    print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
+    let hold = print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
         (None, true) => (st.suggested_period() as f64 * a.clk.sta_margin).ceil() as u32,
@@ -269,7 +311,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     if rep.passed < rep.total || rep.first_div.is_some() {
         std::process::exit(1);
     }
-    Ok(())
+    hold_verdict(&prep.nl, &hold)
 }
 
 pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
@@ -396,6 +438,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         }
     }
     if report.pass() && !diverged {
+        hold_verdict(&prep.nl, &hold)?;
         println!("CHECK PASS: incrementing write sequence verified");
         Ok(())
     } else {

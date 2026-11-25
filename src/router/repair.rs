@@ -1,4 +1,5 @@
-//! Post-hard-pass targeted sink repair (AGNI_SINK_REPAIR=1, off by default).
+//! Post-hard-pass targeted sink repair (on by default for
+//! large designs; AGNI_SINK_REPAIR overrides).
 //!
 //! For each failed sink, a soft search (foreign ordinary wires passable at a
 //! cost) finds the cheapest path; the branches it crosses are the victims.
@@ -16,33 +17,36 @@
 use super::*;
 use par::JournalGrid;
 use std::collections::{BTreeMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Unused soft penalty value: `SoftGrid` prices crossings itself, but the
 /// search must run in soft mode (`Some`).
 const SOFT: Option<u32> = Some(1);
 
-pub(super) fn enabled() -> bool {
-    std::env::var("AGNI_SINK_REPAIR").map(|v| v == "1").unwrap_or(false)
+/// On by default for large designs; AGNI_SINK_REPAIR=0/1 forces it.
+pub(super) fn enabled(large: bool) -> bool {
+    std::env::var("AGNI_SINK_REPAIR").map(|v| v == "1").unwrap_or(large)
 }
 
+/// Work budgets are counted in search pops (A* + guide), never in seconds:
+/// the same input gives the same repair on any machine under any load.
 #[derive(Clone)]
 struct Cfg {
-    /// wall-clock budget, whole stage / one sink
-    secs: f64,
-    sink_secs: f64,
+    /// pop budget, whole stage / one sink
+    stage_pops: u64,
+    sink_pops: u64,
     /// alternatives tried per sink (victim costs rise after each failure)
     tries: usize,
-    /// victims of victims: how deep a ripped branch may rip others
-    depth: usize,
-    /// branches ripped per transaction
-    rips: usize,
     /// search cost per foreign cell conflict
     penalty: u32,
-    /// nets with more path cells than this are never ripped
+    /// tier 0 only: nets with more path cells than this are never ripped
     freeze: usize,
-    /// passes over the remaining failed sinks
+    /// branches ripped per transaction (scaled by `Tier::rip_mult`)
+    rips: usize,
+    /// passes over the remaining failed sinks, all tiers together
     passes: usize,
+    /// highest tier used
+    max_tier: usize,
     /// hash the full state around every attempt and assert exact restore
     verify: bool,
 }
@@ -53,46 +57,88 @@ impl Cfg {
             std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
         }
         Self {
-            secs: g("AGNI_REPAIR_SECS", 600.0),
-            sink_secs: g("AGNI_REPAIR_SINK_SECS", 45.0),
+            stage_pops: g("AGNI_REPAIR_POPS", 4_000_000_000),
+            sink_pops: g("AGNI_REPAIR_SINK_POPS", 80_000_000),
             tries: g("AGNI_REPAIR_TRIES", 6),
-            depth: g("AGNI_REPAIR_DEPTH", 3),
-            rips: g("AGNI_REPAIR_RIPS", 24),
             penalty: g("AGNI_REPAIR_PENALTY", 60),
             freeze: g("AGNI_REPAIR_FREEZE", 2000),
-            passes: g("AGNI_REPAIR_PASSES", 3),
+            rips: g("AGNI_REPAIR_RIPS", 24),
+            passes: g("AGNI_REPAIR_PASSES", 16),
+            max_tier: g("AGNI_REPAIR_TIER", TIERS.len() - 1),
             verify: g("AGNI_REPAIR_VERIFY", 0u8) == 1,
         }
     }
 }
 
-/// What the soft search may cross (diagnosis of unrepaired sinks uses the
-/// wider levels; a transaction always uses `Ordinary`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Relax {
-    Ordinary,
-    Frozen,
-    Pins,
+/// One escalation level. A sink gets to a higher tier only after a whole pass
+/// at the lower tier recovered nothing, so cheap and least invasive repairs
+/// always come first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tier {
+    /// big trees are protected (nets over `freeze` cells)
+    frozen: bool,
+    /// only the irreducible pin cells are protected, not the whole stub
+    core_pins: bool,
+    /// retry a failed soft search with one state per (strength, direction)
+    full_state: bool,
+    /// guide pops per unit distance, + flat part
+    guide: (usize, usize),
+    /// victims of victims
+    depth: usize,
+    rip_mult: usize,
+    /// rip the failed net's own branches within this x/z radius of the sink
+    /// before routing it (`i32::MAX` = the whole tree)
+    own_radius: Option<i32>,
+}
+
+const NARROW: (usize, usize) = (256, 200_000);
+const WIDE: (usize, usize) = (4096, 4_000_000);
+const T0: Tier = Tier {
+    frozen: true,
+    core_pins: false,
+    full_state: false,
+    guide: NARROW,
+    depth: 3,
+    rip_mult: 1,
+    own_radius: None,
+};
+const T1: Tier = Tier { frozen: false, guide: WIDE, full_state: true, rip_mult: 4, ..T0 };
+const T2: Tier = Tier { core_pins: true, depth: 4, ..T1 };
+const TIERS: [Tier; 6] = [
+    T0,
+    T1,
+    T2,
+    Tier { own_radius: Some(12), ..T2 },
+    Tier { own_radius: Some(64), rip_mult: 8, ..T2 },
+    Tier { own_radius: Some(i32::MAX), rip_mult: 40, ..T2 },
+];
+
+/// What the soft search may cross beyond ordinary foreign wires.
+#[derive(Clone, Copy)]
+struct Relax<'a> {
+    frozen: &'a HashSet<NetId>,
+    /// None: every pin reservation is a wall; Some: only these cells are
+    core: Option<&'a HashSet<usize>>,
 }
 
 /// Read-only search view: foreign ordinary wires, their headroom claims and
 /// their supports are passable at a price. Marks are dropped.
 struct SoftGrid<'a> {
     g: &'a OccupancyGrid,
-    frozen: &'a HashSet<NetId>,
     locked: &'a HashSet<usize>,
     hist: &'a HashMap<NetId, u32>,
     penalty: u32,
-    relax: Relax,
+    relax: Relax<'a>,
 }
 
 impl SoftGrid<'_> {
     /// Cost of evicting the foreign net `o` from cell `i`.
     fn cross(&self, i: usize, o: NetId) -> Option<u32> {
-        if (self.relax < Relax::Pins && self.g.pin_reserved(i))
-            || (self.relax < Relax::Frozen && self.frozen.contains(&o))
-            || self.locked.contains(&i)
-        {
+        let walled = match self.relax.core {
+            None => self.g.pin_reserved(i),
+            Some(core) => core.contains(&i),
+        };
+        if walled || self.relax.frozen.contains(&o) || self.locked.contains(&i) {
             return None;
         }
         Some(self.penalty * (1 + self.hist.get(&o).copied().unwrap_or(0)))
@@ -228,12 +274,17 @@ impl GridView for SoftGrid<'_> {
 /// that must go (a support solid maps to the wire standing on it).
 fn conflicts(g: &OccupancyGrid, path: &RoutedPath, net_id: NetId) -> Vec<(Pos3, NetId)> {
     let mut out: BTreeMap<(i32, i32, i32), NetId> = BTreeMap::new();
+    let owner = |p: Pos3| g.index(p).and_then(|i| g.net_at_index(i));
     let mut add = |p: Pos3, o: NetId| {
         if o != net_id {
-            out.insert((p.x, p.y, p.z), o);
+            // a pin reservation under a wire is that wire's support solid
+            let wire = g.index(p).is_some_and(|i| g.is_wire(i));
+            match (wire, wire_on_support(g, p)) {
+                (false, Some((_, w))) if w == o => out.insert((p.x, p.y + 1, p.z), o),
+                _ => out.insert((p.x, p.y, p.z), o),
+            };
         }
     };
-    let owner = |p: Pos3| g.index(p).and_then(|i| g.net_at_index(i));
     let support = |p: Pos3| -> Option<NetId> {
         let i = g.index(p)?;
         (g.occ(i) == SUPPORT_BLOCKER && !g.cell_ports(i))
@@ -335,7 +386,8 @@ enum Reject {
     /// a ripped branch could not be re-routed (net, sink, depth)
     VictimStuck(NetId, (i32, i32, i32), usize),
     RipCap,
-    Timeout,
+    /// pop budget of the sink used up
+    Budget,
     /// the ripped grid still refuses the soft path (model mismatch)
     Illegal,
 }
@@ -346,7 +398,7 @@ impl Reject {
             Reject::NoSoftPath => "no-soft-path",
             Reject::VictimStuck(..) => "victim-stuck",
             Reject::RipCap => "rip-cap",
-            Reject::Timeout => "timeout",
+            Reject::Budget => "budget",
             Reject::Illegal => "illegal",
         }
     }
@@ -359,8 +411,54 @@ struct Ctx<'a> {
     ports: &'a HashSet<Pos3>,
     config: &'a RouterConfig,
     cfg: Cfg,
+    /// nets over `cfg.freeze` cells + the grid's frozen nets (tier 0)
     frozen: HashSet<NetId>,
+    /// the grid's frozen nets only (spines): never ripped at any tier
+    hard_frozen: HashSet<NetId>,
+    /// irreducible pin cells, see `pin_core`
+    core: HashSet<usize>,
     bounded: bool,
+}
+
+impl Ctx<'_> {
+    fn relax(&self, t: &Tier) -> Relax<'_> {
+        Relax {
+            frozen: if t.frozen { &self.frozen } else { &self.hard_frozen },
+            core: t.core_pins.then_some(&self.core),
+        }
+    }
+}
+
+/// Cells no other net may ever take: every pin, the one cell it is entered /
+/// left through, their supports, and the air guards. The rest of a pin's
+/// reservation (stub tips, unused lanes) only exists to keep access open and
+/// may be taken in a transaction that proves every net still routes.
+fn pin_core(
+    g: &OccupancyGrid,
+    nets: &[NetEndpoints],
+    ports: &HashSet<Pos3>,
+) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    let mut add = |p: Pos3| out.extend(g.index(p));
+    for ne in nets {
+        for p in std::iter::once(ne.source).chain(ne.sinks.iter().map(|s| s.0)) {
+            let sink = p != ne.source;
+            for dz in [-1, 0, 1] {
+                // the interior side of a cell pin is a blocker anyway
+                if dz == 0 || ports.contains(&p) || dz == if sink { -1 } else { 1 } {
+                    add(Pos3::new(p.x, p.y, p.z + dz));
+                    add(Pos3::new(p.x, p.y - 1, p.z + dz));
+                }
+            }
+            if sink {
+                for dx in [-1, 1] {
+                    add(Pos3::new(p.x + dx, p.y, p.z));
+                    add(Pos3::new(p.x + dx, p.y - 1, p.z));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,9 +472,10 @@ fn soft_route(
     sink_min: i32,
     locked: &HashSet<usize>,
     hist: &HashMap<NetId, u32>,
-    relax: Relax,
+    tier: &Tier,
 ) -> Option<RoutedPath> {
-    let mut sg = SoftGrid { g, frozen: &cx.frozen, locked, hist, penalty: cx.cfg.penalty, relax };
+    let relax = cx.relax(tier);
+    let mut sg = SoftGrid { g, locked, hist, penalty: cx.cfg.penalty, relax };
     let nearest = tree.seeds.iter().copied().min_by_key(|s| manhattan(s, &sink))?;
     let bounds = g.bounds;
     let tc = tube_cfg();
@@ -400,11 +499,15 @@ fn soft_route(
                 return Some(p);
             }
         }
-        return None;
+        if !tier.full_state {
+            return None;
+        }
+        let w = SearchWindow::between(nearest, sink, WINDOW_MARGIN_SMALL, bounds);
+        return with_full_state(|| search(&mut sg, astar, nearest, w, None));
     }
     // long connection: soft guide, then a tube around it (as in the hard pass)
     let limit = SearchWindow::between(nearest, sink, WINDOW_MARGIN_LARGE, bounds);
-    let budget = 256 * dist as usize + 200_000;
+    let budget = tier.guide.0 * dist as usize + tier.guide.1;
     let guide = guide_path(
         &mut sg, astar, net_id, sink, nearest, &tree.strength_at, &tree.reps, limit, budget,
         cx.config.via_penalty, SOFT,
@@ -431,8 +534,22 @@ fn soft_route(
         if let Some(p) = search(&mut sg, astar, gpath[0], window, Some(&mask)) {
             return Some(p);
         }
+        if tier.full_state {
+            let r = with_full_state(|| search(&mut sg, astar, gpath[0], window, Some(&mask)));
+            if r.is_some() {
+                return r;
+            }
+        }
     }
     None
+}
+
+/// Run a search with one state per (cell, strength, arrival direction).
+fn with_full_state<T>(f: impl FnOnce() -> T) -> T {
+    FULL_STATE.with(|c| c.set(true));
+    let r = f();
+    FULL_STATE.with(|c| c.set(false));
+    r
 }
 
 /// One transaction over the live grid and route store.
@@ -539,6 +656,19 @@ impl<'a> Txn<'a> {
         gone.iter().filter_map(|p| p.cells.last().map(|c| (*c, p.sink_min))).collect()
     }
 
+    /// Free the unused, non-core reservation cells in the way of `path`.
+    fn release(&mut self, cx: &Ctx, path: &RoutedPath, net: NetId) {
+        for (c, _) in conflicts(self.j.g, path, net) {
+            let free = self.j.g.index(c).is_some_and(|i| {
+                let g = &*self.j.g;
+                g.pin_reserved(i) && !g.is_wire(i) && !g.claimed(i) && !cx.core.contains(&i)
+            }) && wire_on_support(self.j.g, c).is_none();
+            if free {
+                self.edit(c, |g, i| g.set_occ(i, 0));
+            }
+        }
+    }
+
     /// Lay a found path (already marked when `marked`) and lock its cells.
     fn commit(
         &mut self,
@@ -585,12 +715,37 @@ fn attempt(
     root: usize,
     sink: (Pos3, i32),
     hist: &HashMap<NetId, u32>,
-    deadline: Instant,
+    tier: &Tier,
+    max_pops: u64,
 ) -> Result<(), Reject> {
+    let pops0 = search_pops();
+    let mut own = Vec::new();
+    if let Some(r) = tier.own_radius {
+        // the net's own tree may be the wall (isolation, support and
+        // repeater-stage rules all apply to own wires): rebuild it round the
+        // sink, the failed sink first
+        let ne = &cx.nets[root];
+        let near: HashSet<Pos3> = t
+            .paths(ne.net_id)
+            .iter()
+            .flat_map(|p| &p.cells)
+            .filter(|c| (c.x - sink.0.x).abs() <= r && (c.z - sink.0.z).abs() <= r)
+            .copied()
+            .collect();
+        let idxs = rip_closure(t.paths(ne.net_id), &near);
+        if idxs.is_empty() {
+            return Err(Reject::NoSoftPath);
+        }
+        if idxs.len() > cx.cfg.rips * tier.rip_mult {
+            return Err(Reject::RipCap);
+        }
+        own = t.rip(cx, ne, &idxs);
+    }
     let mut work: VecDeque<(usize, (Pos3, i32), usize)> = VecDeque::from([(root, sink, 0)]);
+    work.extend(own.into_iter().map(|s| (root, s, 1)));
     while let Some((ni, (s, smin), level)) = work.pop_front() {
-        if Instant::now() >= deadline {
-            return Err(Reject::Timeout);
+        if search_pops() - pops0 >= max_pops {
+            return Err(Reject::Budget);
         }
         let ne = &cx.nets[ni];
         let net = ne.net_id;
@@ -613,11 +768,11 @@ fn attempt(
         } else {
             Reject::VictimStuck(net, (s.x, s.y, s.z), level)
         };
-        if level > cx.cfg.depth {
+        if level > tier.depth {
             return Err(stuck);
         }
         let Some(path) =
-            soft_route(cx, t.j.g, astar, net, &tree, s, smin, &t.locked, hist, Relax::Ordinary)
+            soft_route(cx, t.j.g, astar, net, &tree, s, smin, &t.locked, hist, tier)
         else {
             return Err(stuck);
         };
@@ -630,19 +785,26 @@ fn attempt(
             let idxs = rip_closure(t.paths(*o), cells);
             match cx.index_by_net.get(o) {
                 Some(&vi) if !idxs.is_empty() => rips.push((vi, idxs)),
+                // only unused reservation cells are in the way
+                Some(_) if tier.core_pins => {}
                 _ => return Err(Reject::Illegal),
             }
         }
         if level == 0 {
             t.first_victims = by_net.keys().copied().collect();
         }
-        if t.ripped + rips.iter().map(|r| r.1.len()).sum::<usize>() > cx.cfg.rips {
+        if t.ripped + rips.iter().map(|r| r.1.len()).sum::<usize>()
+            > cx.cfg.rips * tier.rip_mult
+        {
             return Err(Reject::RipCap);
         }
         for (vi, idxs) in &rips {
             for v in t.rip(cx, &cx.nets[*vi], idxs) {
                 work.push_back((*vi, v, level + 1));
             }
+        }
+        if tier.core_pins {
+            t.release(cx, &path, net);
         }
         if !path_legal(t.j.g, &path, net, s) {
             return Err(Reject::Illegal);
@@ -703,12 +865,14 @@ pub(super) fn run(
 ) {
     let cfg = Cfg::from_env();
     let mut frozen = grid.frozen.clone();
+    let hard_frozen = frozen.clone();
     frozen.extend(routes.iter().filter_map(|(n, ps)| {
         (ps.iter().map(|p| p.cells.len()).sum::<usize>() > cfg.freeze).then_some(*n)
     }));
-    let cx = Ctx { nets, index_by_net, ports, config, cfg, frozen, bounded };
+    let core = pin_core(grid, nets, ports);
+    let cx = Ctx { nets, index_by_net, ports, config, cfg, frozen, hard_frozen, core, bounded };
     let start = Instant::now();
-    let stage_end = start + Duration::from_secs_f64(cx.cfg.secs);
+    let stage_pops0 = search_pops();
     let count = |routes: &HashMap<NetId, Vec<RoutedPath>>, fr: &[bool]| -> (usize, usize) {
         let failed: Vec<usize> = (0..nets.len()).filter(|&i| !fr[i]).collect();
         (failed.len(), failed.iter().map(|&i| missing_sinks(&nets[i], routes).len()).sum())
@@ -726,7 +890,9 @@ pub(super) fn run(
     let (mut accepted, mut ripped_ok, mut verified) = (0usize, 0usize, 0usize);
     // costs learnt from failed attempts, per failed sink
     let mut hists: HashMap<Pos3, HashMap<NetId, u32>> = HashMap::new();
+    let mut tier_i = 0usize;
     'stage: for pass in 0..cx.cfg.passes {
+        let tier = &TIERS[tier_i];
         let accepted_before = accepted;
         for ni in 0..nets.len() {
             if fully_routed[ni] {
@@ -735,22 +901,24 @@ pub(super) fn run(
             for sink in missing_sinks(&nets[ni], routes) {
                 let hist = hists.entry(sink.0).or_default();
                 let slog = logs.entry(sink.0).or_default();
-                let sink_end =
-                    (Instant::now() + Duration::from_secs_f64(cx.cfg.sink_secs)).min(stage_end);
+                let sink_pops0 = search_pops();
                 for _ in 0..cx.cfg.tries {
-                    if Instant::now() >= sink_end {
+                    let left =
+                        cx.cfg.sink_pops.saturating_sub(search_pops() - sink_pops0);
+                    if left == 0 {
                         break;
                     }
                     slog.tries += 1;
                     let h0 = cx.cfg.verify.then(|| state_hash(grid, routes));
                     let mut t = Txn::new(grid, routes);
-                    let r = attempt(&cx, &mut t, astar, ni, sink, hist, sink_end);
+                    let r = attempt(&cx, &mut t, astar, ni, sink, hist, tier, left);
                     let Err(why) = r else {
                         ripped_ok += t.ripped;
                         accepted += 1;
                         log::info!(
-                            "repair OK pass {} net {} sink {:?}: {} branches ripped, {:.1}s",
+                            "repair OK pass {} tier {} net {} sink {:?}: {} branches ripped, {:.1}s",
                             pass,
+                            tier_i,
                             nets[ni].net_id,
                             sink.0,
                             t.ripped,
@@ -766,7 +934,8 @@ pub(super) fn run(
                         verified += 1;
                     }
                     log::debug!(
-                        "repair reject net {} sink {:?}: {:?}",
+                        "repair reject tier {} net {} sink {:?}: {:?}",
+                        tier_i,
                         nets[ni].net_id,
                         sink.0,
                         why
@@ -787,22 +956,34 @@ pub(super) fn run(
                         break;
                     }
                 }
-                if Instant::now() >= stage_end {
+                if search_pops() - stage_pops0 >= cx.cfg.stage_pops {
                     fully_routed[ni] = missing_sinks(&nets[ni], routes).is_empty();
-                    log::info!("sink repair: stage time budget reached");
+                    log::info!("sink repair: stage pop budget reached");
                     break 'stage;
                 }
             }
             fully_routed[ni] = missing_sinks(&nets[ni], routes).is_empty();
         }
         log::info!(
-            "sink repair pass {}: {} accepted so far, {:.0}s",
+            "sink repair pass {} (tier {}): {} accepted so far, {} M pops, {:.0}s",
             pass,
+            tier_i,
             accepted,
+            (search_pops() - stage_pops0) / 1_000_000,
             start.elapsed().as_secs_f64()
         );
-        if accepted == accepted_before {
+        if fully_routed.iter().all(|&f| f) {
             break;
+        }
+        if accepted == accepted_before {
+            if tier_i >= cx.cfg.max_tier.min(TIERS.len() - 1) {
+                break;
+            }
+            if tier_i == 0 {
+                report_left(&cx, grid, astar, routes, fully_routed, &logs);
+            }
+            tier_i += 1;
+            hists.clear();
         }
     }
     let after = count(routes, fully_routed);
@@ -862,51 +1043,61 @@ fn report_left(
 ) {
     let (nolock, nohist) = (HashSet::new(), HashMap::new());
     for (ne, _) in cx.nets.iter().zip(fully_routed).filter(|(_, ok)| !**ok) {
-        if !routes.contains_key(&ne.net_id) {
-            // nothing routed at all: show what encloses the driver
-            log::info!(
-                "REPAIR-DRIVER net {} at ({},{},{})\n{}",
-                ne.net_id, ne.source.x, ne.source.y, ne.source.z,
-                enclosure(grid, ne.source, ne.net_id)
-            );
-        }
         for (s, smin) in missing_sinks(ne, routes) {
-            let tree = Tree::build(grid, ne, routes.get(&ne.net_id).map_or(&[], |v| v));
-            let mut what = String::from("no path even through frozen nets and pin reservations");
-            for (relax, name) in
-                [(Relax::Ordinary, "ordinary"), (Relax::Frozen, "frozen"), (Relax::Pins, "pins")]
-            {
+            let paths: &[RoutedPath] = routes.get(&ne.net_id).map_or(&[], |v| v);
+            let tree = Tree::build(grid, ne, paths);
+            let root = Tree::build(grid, ne, &[]);
+            let mut probe = |name: &str, tree: &Tree, t: Tier| -> String {
                 let Some(p) = soft_route(
-                    cx, grid, astar, ne.net_id, &tree, s, smin, &nolock, &nohist, relax,
+                    cx, grid, astar, ne.net_id, tree, s, smin, &nolock, &nohist, &t,
                 ) else {
-                    continue;
+                    return format!("{name}: no");
                 };
                 let mut d: BTreeMap<(NetId, &str), (usize, Pos3)> = BTreeMap::new();
                 for (c, o) in conflicts(grid, &p, ne.net_id) {
-                    let pin = grid.index(c).is_some_and(|i| grid.pin_reserved(i));
-                    let kind = match (pin, cx.frozen.contains(&o)) {
-                        (true, _) => "pin",
-                        (false, true) => "frozen",
-                        (false, false) => "wire",
+                    let (pin, wire) = grid
+                        .index(c)
+                        .map_or((false, false), |i| (grid.pin_reserved(i), grid.is_wire(i)));
+                    let kind = match (pin, wire, cx.frozen.contains(&o)) {
+                        (true, false, _) => "pin",
+                        (true, true, _) => "pinwire",
+                        (false, _, true) => "big",
+                        (false, _, false) => "wire",
                     };
                     d.entry((o, kind)).or_insert((0, c)).0 += 1;
                 }
                 let list: Vec<String> = d
                     .iter()
-                    .map(|((o, k), (n, c))| format!("{k} net {o} x{n} ({},{},{})", c.x, c.y, c.z))
+                    .map(|((o, k), (n, c))| format!("{k} {o} x{n} ({},{},{})", c.x, c.y, c.z))
                     .collect();
-                what = format!("reachable at level {name} through [{}]", list.join("; "));
-                break;
-            }
+                format!("{name}: yes[{}]", list.join("; "))
+            };
+            // one relaxation at a time, then together
+            let all = Tier { own_radius: None, ..T2 };
+            let what = [
+                probe("base", &tree, T0),
+                probe("full-state", &tree, Tier { full_state: true, ..T0 }),
+                probe("pop-cap", &tree, Tier { guide: WIDE, ..T0 }),
+                probe("big-nets", &tree, Tier { frozen: false, ..T0 }),
+                probe("pin-stubs", &tree, Tier { core_pins: true, ..T0 }),
+                probe("from-source-only", &root, T0),
+                probe("all", &tree, all),
+                probe("all+from-source-only", &root, all),
+            ];
             let l = logs.get(&s);
             log::info!(
-                "REPAIR-LEFT net {} sink ({},{},{}) min {} src ({},{},{}) nearest_tree {}: {} tries, last {:?}; {}",
+                "REPAIR-LEFT net {} sink ({},{},{}) min {} src ({},{},{}) branches {} nearest_tree {}: {} tries, last {:?}; {}",
                 ne.net_id, s.x, s.y, s.z, smin, ne.source.x, ne.source.y, ne.source.z,
+                paths.len(),
                 tree.seeds.iter().map(|c| manhattan(c, &s)).min().unwrap_or(0),
                 l.map_or(0, |l| l.tries),
                 l.and_then(|l| l.last.as_ref()),
-                what
+                what.join(" | ")
             );
+            log::info!("sink window\n{}", enclosure(grid, s, ne.net_id));
+            if paths.is_empty() {
+                log::info!("driver window\n{}", enclosure(grid, ne.source, ne.net_id));
+            }
         }
     }
 }
@@ -974,14 +1165,14 @@ mod tests {
 
     fn cfg() -> Cfg {
         Cfg {
-            secs: 60.0,
-            sink_secs: 60.0,
+            stage_pops: 100_000_000,
+            sink_pops: 100_000_000,
             tries: 3,
-            depth: 2,
-            rips: 24,
             penalty: 60,
             freeze: 2000,
+            rips: 24,
             passes: 2,
+            max_tier: 0,
             verify: true,
         }
     }
@@ -996,13 +1187,15 @@ mod tests {
             config: &config,
             cfg: cfg(),
             frozen,
+            hard_frozen: HashSet::new(),
+            core: HashSet::new(),
             bounded: false,
         };
         let mut astar = AstarScratch::new(w.grid.len());
         let sink = w.nets[1].sinks[0];
         let mut t = Txn::new(&mut w.grid, &mut w.routes);
-        let end = Instant::now() + Duration::from_secs(60);
-        let r = attempt(&cx, &mut t, &mut astar, 1, sink, &HashMap::new(), end);
+        let tier = Tier { depth: 2, ..T0 };
+        let r = attempt(&cx, &mut t, &mut astar, 1, sink, &HashMap::new(), &tier, u64::MAX);
         let touched = t.j.log.len();
         if r.is_err() {
             t.rollback();

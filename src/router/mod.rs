@@ -1819,6 +1819,7 @@ fn guide_path<G: GridView>(
             open.push(Reverse((ng + 2 * manhattan(&next, &target), ng, nidx as u32)));
         }
     }
+    add_search_pops(pops as u64);
     // every read stays within the explored cells plus a 2-cell neighbour
     // margin (passability of a neighbour reads its own neighbours)
     match read_tiles {
@@ -2927,7 +2928,7 @@ fn route_with_negotiation(
     let hard_start = std::time::Instant::now();
     // Large designs get a bounded XL window instead of the full-grid
     // fallback flood (see WINDOW_MARGIN_XL); same threshold as do_check.
-    let bounded_fallback = net_endpoints.len() > 2000;
+    let bounded_fallback = net_endpoints.len() > crate::celllib::LARGE_DESIGN_NETS;
     let mut done = 0usize;
     let mut next_mark = 500usize;
     // AGNI_CKPT_SAVE / AGNI_CKPT_LOAD: hard-pass checkpoint (see ckpt.rs).
@@ -3086,7 +3087,7 @@ fn route_with_negotiation(
     }
 
     // post-hard-pass transactional sink repair (AGNI_SINK_REPAIR=1)
-    if repair::enabled() {
+    if repair::enabled(bounded_fallback) {
         repair::run(
             grid,
             astar,
@@ -4530,6 +4531,20 @@ struct SinkFail {
     reached_strength: i32,
 }
 
+thread_local! {
+    /// Search work done by this thread (A* and guide pops): the deterministic
+    /// clock of the repair stage.
+    static SEARCH_POPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn search_pops() -> u64 {
+    SEARCH_POPS.with(|c| c.get())
+}
+
+fn add_search_pops(n: u64) {
+    SEARCH_POPS.with(|c| c.set(c.get() + n));
+}
+
 fn manhattan(a: &Pos3, b: &Pos3) -> u32 {
     ((a.x - b.x).abs() + (a.y - b.y).abs() + (a.z - b.z).abs()) as u32
 }
@@ -5220,6 +5235,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                 prof::add(&prof::F_CAP_POPS, iterations as u64);
                 prof::add(&prof::F_WIN, win_vol);
             }
+            add_search_pops(iterations as u64);
             return Err(FailReason::IterCap(iterations));
         }
         if !touched_growable_edge && window.on_growable_boundary(current.pos, grid.base().bounds) {
@@ -5272,6 +5288,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     !(horiz == 1 && dy <= 1)
                 });
                 if bad {
+                    add_search_pops(iterations as u64);
                     log::warn!(
                         "net {}: banded reconstruction produced a non-contiguous path — failing attempt",
                         net_id
@@ -5406,6 +5423,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                     );
                 }
             }
+            add_search_pops(iterations as u64);
             return Ok((
                 RoutedPath {
                     cells: path,
@@ -5841,6 +5859,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
         prof::add(&prof::F_EXH_POPS, iterations as u64);
         prof::add(&prof::F_WIN, win_vol);
     }
+    add_search_pops(iterations as u64);
     Err(FailReason::Exhausted(iterations, touched_growable_edge))
 }
 

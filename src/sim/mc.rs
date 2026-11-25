@@ -1055,7 +1055,7 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
 
     let json = std::fs::read_to_string(synth_json_path).unwrap();
     let nl = crate::netlist::parse_yosys_json(&json).unwrap();
-    let celllib = CellLibrary::new();
+    let celllib = CellLibrary::for_netlist(&nl);
     let cli = crate::Cli {
         command: None,
         netlist: None,
