@@ -243,9 +243,9 @@ def main():
     ap.add_argument("--lam-growth", type=float, default=1.03)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--noise", type=float, default=0.02, help="init noise, fraction of area side")
-    ap.add_argument("--timing-w", type=float, default=0.0,
+    ap.add_argument("--timing-w", type=float, default=1.0,
                     help="weight of the critical driver->sink distances (0 = off)")
-    ap.add_argument("--timing-span", type=float, default=0.4,
+    ap.add_argument("--timing-span", type=float, default=0.2,
                     help="slack window, as a fraction of the period, that counts as critical")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
@@ -294,7 +294,7 @@ def main():
     opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
 
     pin_total_cap = None
-    timing = Timing(D, dev)
+    timing = Timing(D, dev) if a.timing_w > 0 else None
 
     def run_sta(update):
         with torch.no_grad():
@@ -384,7 +384,8 @@ def main():
         px, pz = pins_xy(pos)
         h = float(hpwl(px, pz, pin_net, n_nets))
         orig = (pos - half).cpu().numpy()
-    print(f"[gpl] placement STA period (dist/{BLOCKS_PER_RT}, skew incl., high excl.): {run_sta(False)[0]:.0f}", flush=True)
+    if timing:
+        print(f"[gpl] placement STA period (dist/{BLOCKS_PER_RT}, skew incl., high excl.): {run_sta(False)[0]:.0f}", flush=True)
     dt = time.time() - t_start
     mem = torch.cuda.max_memory_allocated() / 2**20 if dev == "cuda" else 0
     print(f"[gpl] done: HPWL {h:.0f} overflow {float(ovf):.3f} iters {it+1} "

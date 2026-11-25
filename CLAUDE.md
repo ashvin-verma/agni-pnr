@@ -413,3 +413,20 @@ using it will usually fail hold sign-off.)
 - Repair budgets are search pops, not seconds; `route state hash` in the log identifies a route.
 - ERC.LOOP.3: a routed wire may not touch the cell dust behind its own pin (latched clock pin;
   CHECK PASS on the bus hid it, only lockstep showed it).
+
+## Clock speed (2026-11-25)
+
+Period = (reg2reg + clock high) x 1.25. Both parts were cut on picorv32:
+
+- **High time from hold analysis** (`sim/hold.rs`, `hold_plan` in `clocked_cmds.rs`): the smallest
+  high with min-path hold slack >= `--hold-margin-rt` (16) at 1 rt per gate: 65-89 rt instead of
+  skew + 8 = ~450. The input delay is bounded the same way. The report prints the true worst slack.
+- **Timing-driven placement** (`tools/gpl/gpl.py --timing-w 1 --timing-span 0.2`, default; 0 = off):
+  placement STA every 10 iterations, critical driver->sink distances added to the objective.
+  reg2reg 840 -> ~520 at +0-1% HPWL. Two chip-spanning register-select nets were the whole problem.
+- **Timing re-route** (`AGNI_TIMING_ROUTE=1`, off; +4-6 min): after a complete route, nets on the
+  worst paths are ripped and re-routed critical sinks first (`repair.rs timing_pass`); transactional.
+- `AGNI_TIMING=N` prints the N worst endpoints split into skew / gates / wire, and period floors.
+- After this, zero skew would make the period LONGER (placement uses the skew); wire is near dist/16.
+- `--lockstep` compares every pin 1 rt before the edge, so it also needs every pin settled by then
+  (`observe_period`); late-clocked flops may legally be fed after the next edge.
