@@ -722,6 +722,9 @@ fn probe_cell() -> CellDef {
 }
 
 #[cfg(test)]
+mod clk_window_tests;
+
+#[cfg(test)]
 mod strength_tests {
     use super::*;
 

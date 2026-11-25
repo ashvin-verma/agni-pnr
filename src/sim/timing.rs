@@ -1,0 +1,295 @@
+//! Setup-path breakdown of the routed design (`AGNI_TIMING=N`): the worst N
+//! endpoints split into skew, clk->Q, gates and wire repeaters, plus the
+//! period floor of removing each part. Same model as `clocked::sta`.
+
+use super::clocked::{net_cell_arrivals, SETUP};
+use crate::celllib::{CellLibrary, PortDirection, Pos3};
+use crate::netlist::{NetId, Netlist};
+use crate::placer::Placement;
+use crate::router::RoutingResult;
+use std::collections::HashMap;
+
+const NONE: i32 = i32::MIN / 4;
+/// Cells one repeater can span: 15 dust + the repeater itself.
+const SPAN: i32 = 16;
+
+#[derive(Clone, Copy, PartialEq)]
+enum WireModel {
+    Routed,
+    /// Manhattan distance / SPAN (floor of any route at this placement)
+    Ideal,
+    Zero,
+}
+
+struct Arc {
+    net: NetId,
+    routed: i32,
+    dist: i32,
+}
+
+struct Node {
+    delay: i32,
+    out: NetId,
+    ins: Vec<Arc>,
+}
+
+struct End {
+    cell: u32,
+    arc: Arc,
+    clk: i32,
+}
+
+/// Breakdown of one endpoint's worst path (rt).
+#[derive(Debug, Clone)]
+pub struct Path {
+    pub total: i32,
+    pub from: u32,
+    /// `u32::MAX` for an output port
+    pub to: u32,
+    pub clk_from: i32,
+    pub clk_to: i32,
+    pub gates: i32,
+    pub n_gates: usize,
+    pub wire: i32,
+    pub dist: i32,
+    /// (net, wire delay, distance) from the endpoint back to the flop
+    pub nets: Vec<(NetId, i32, i32)>,
+}
+
+impl Path {
+    fn setup(&self) -> i32 {
+        if self.to == u32::MAX { 1 } else { SETUP }
+    }
+}
+
+pub struct Graph {
+    /// topological order
+    nodes: Vec<Node>,
+    ends: Vec<End>,
+    /// flop id, Q net, clk->Q, clock arrival
+    flops: Vec<(u32, NetId, i32, i32)>,
+    missing: usize,
+}
+
+impl Graph {
+    pub fn build(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &RoutingResult) -> Graph {
+        let arr = net_cell_arrivals(rt);
+        let mut missing = 0;
+        let drivers: HashMap<NetId, &(u32, String)> =
+            nl.nets.iter().filter_map(|n| n.driver.as_ref().map(|d| (n.id, d))).collect();
+        let cells: HashMap<u32, &crate::netlist::Cell> = nl.cells.iter().map(|c| (c.id, c)).collect();
+        let pin = |cid: u32, port: &str| -> Option<Pos3> {
+            if cid == u32::MAX {
+                return pl.port_positions.get(port).copied();
+            }
+            let p = lib.get(&cells.get(&cid)?.cell_type)?.ports.iter().find(|p| p.name == port)?.position;
+            Some(*pl.cell_positions.get(&cid)? + p)
+        };
+        let mut arc = |net: NetId, cid: u32, port: &str| -> Arc {
+            let at = pin(cid, port);
+            let src = drivers.get(&net).and_then(|(c, p)| pin(*c, p));
+            let routed = at.and_then(|p| arr.get(&net)?.get(&p).copied());
+            missing += routed.is_none() as usize;
+            let dist = match (src, at) {
+                (Some(a), Some(b)) => (a.x - b.x).abs() + (a.z - b.z).abs(),
+                _ => 0,
+            };
+            Arc { net, routed: routed.unwrap_or(0), dist }
+        };
+        let (mut nodes, mut ends, mut flops) = (Vec::new(), Vec::new(), Vec::new());
+        for c in &nl.cells {
+            let Some(def) = lib.get(&c.cell_type) else { continue };
+            let conn = |p: &str| c.connections.get(p).and_then(|v| v.first()).copied();
+            if c.cell_type.contains("DFF") {
+                let clk = conn("C").map_or(0, |n| arc(n, c.id, "C").routed);
+                for port in ["D", "E"] {
+                    if let Some(n) = conn(port) {
+                        ends.push(End { cell: c.id, arc: arc(n, c.id, port), clk });
+                    }
+                }
+                if let Some(q) = conn("Q") {
+                    flops.push((c.id, q, def.delay_ticks as i32, clk));
+                }
+                continue;
+            }
+            let out = def.ports.iter().find(|p| p.direction == PortDirection::Output).and_then(|p| conn(&p.name));
+            let Some(out) = out else { continue };
+            let ins = def
+                .ports
+                .iter()
+                .filter(|p| p.direction == PortDirection::Input)
+                .filter_map(|p| conn(&p.name).map(|n| arc(n, c.id, &p.name)))
+                .collect();
+            nodes.push(Node { delay: def.delay_ticks as i32, out, ins });
+        }
+        for n in &nl.nets {
+            for (cid, port) in &n.sinks {
+                if *cid == u32::MAX {
+                    ends.push(End { cell: u32::MAX, arc: arc(n.id, *cid, port), clk: 0 });
+                }
+            }
+        }
+        // topological order
+        let by_out: HashMap<NetId, usize> = nodes.iter().enumerate().map(|(i, n): (usize, &Node)| (n.out, i)).collect();
+        let mut seen = vec![false; nodes.len()];
+        let mut order = Vec::new();
+        for r in 0..nodes.len() {
+            if std::mem::replace(&mut seen[r], true) {
+                continue;
+            }
+            let mut st = vec![(r, 0usize)];
+            while let Some((i, k)) = st.pop() {
+                let Some(a) = nodes[i].ins.get(k) else {
+                    order.push(i);
+                    continue;
+                };
+                st.push((i, k + 1));
+                if let Some(&j) = by_out.get(&a.net) {
+                    if !std::mem::replace(&mut seen[j], true) {
+                        st.push((j, 0));
+                    }
+                }
+            }
+        }
+        let mut slots: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
+        let nodes = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        Graph { nodes, ends, flops, missing }
+    }
+
+    /// Worst register-launched path per endpoint, worst first. `total` =
+    /// clk_from - clk_to + clk->Q + gates + wires + setup; output ports
+    /// count the sample lead (1) as setup and have no capture clock.
+    fn run(&self, wire: WireModel, skew: bool, gate: bool) -> Vec<Path> {
+        let w = |a: &Arc| match wire {
+            WireModel::Routed => a.routed,
+            WireModel::Ideal => a.dist / SPAN,
+            WireModel::Zero => 0,
+        };
+        // net -> (arrival, driving node or None for a flop, flop index)
+        let mut at: HashMap<NetId, (i32, Option<usize>, usize)> = HashMap::new();
+        for (i, (_, q, c2q, clk)) in self.flops.iter().enumerate() {
+            at.insert(*q, (c2q + if skew { *clk } else { 0 }, None, i));
+        }
+        let mut pred = vec![usize::MAX; self.nodes.len()];
+        for (i, n) in self.nodes.iter().enumerate() {
+            let mut best = NONE;
+            for (k, a) in n.ins.iter().enumerate() {
+                if let Some(v) = at.get(&a.net) {
+                    if v.0 + w(a) > best {
+                        best = v.0 + w(a);
+                        pred[i] = k;
+                    }
+                }
+            }
+            if best > NONE {
+                at.insert(n.out, (best + if gate { n.delay } else { 0 }, Some(i), 0));
+            }
+        }
+        let mut out = Vec::new();
+        for e in &self.ends {
+            let Some(v) = at.get(&e.arc.net) else { continue };
+            let clk_to = if skew { e.clk } else { 0 };
+            let mut p = Path {
+                total: 0,
+                from: 0,
+                to: e.cell,
+                clk_from: 0,
+                clk_to,
+                gates: 0,
+                n_gates: 0,
+                wire: w(&e.arc),
+                dist: e.arc.dist,
+                nets: vec![(e.arc.net, w(&e.arc), e.arc.dist)],
+            };
+            p.total = v.0 + w(&e.arc) + p.setup() - clk_to;
+            let mut net = e.arc.net;
+            loop {
+                let (_, node, fi) = at[&net];
+                let Some(i) = node else {
+                    p.from = self.flops[fi].0;
+                    p.clk_from = if skew { self.flops[fi].3 } else { 0 };
+                    break;
+                };
+                let a = &self.nodes[i].ins[pred[i]];
+                p.gates += if gate { self.nodes[i].delay } else { 0 };
+                p.n_gates += 1;
+                p.wire += w(a);
+                p.dist += a.dist;
+                p.nets.push((a.net, w(a), a.dist));
+                net = a.net;
+            }
+            out.push(p);
+        }
+        out.sort_by_key(|p| (-p.total, p.to, p.from));
+        out
+    }
+
+    pub fn report(&self, high: i32, n: usize) {
+        let worst = self.run(WireModel::Routed, true, true);
+        println!(
+            "TIMING: {} gates, {} endpoints, {} pins without a routed arrival; high {}",
+            self.nodes.len(),
+            worst.len(),
+            self.missing,
+            high
+        );
+        for (i, p) in worst.iter().take(n).enumerate() {
+            let mut big = p.nets.clone();
+            big.sort_by_key(|x| -x.1);
+            let big: Vec<String> = big.iter().take(4).map(|(n, w, d)| format!("{}:{}rt/{}b", n, w, d)).collect();
+            println!(
+                "TIMING #{:2} {:4} = high {} + skew {} ({}-{}) + c2q {} + gates {} ({}) + wire {} (dist {}, {:.1} b/rt) + setup {}; cells {}->{}; big nets {}",
+                i,
+                p.total + high,
+                high,
+                p.clk_from - p.clk_to,
+                p.clk_from,
+                p.clk_to,
+                p.total - (p.clk_from - p.clk_to) - p.gates - p.wire - p.setup(),
+                p.gates,
+                p.n_gates,
+                p.wire,
+                p.dist,
+                p.dist as f64 / p.wire.max(1) as f64,
+                p.setup(),
+                p.from,
+                p.to as i32,
+                big.join(" ")
+            );
+        }
+        let k = worst.len().min(n).max(1);
+        let mean = |f: &dyn Fn(&Path) -> i32| worst.iter().take(k).map(|p| f(p) as f64).sum::<f64>() / k as f64;
+        println!(
+            "TIMING mean of worst {}: high {} skew {:.1} gates {:.1} ({:.1}) wire {:.1} (dist {:.0})",
+            k,
+            high,
+            mean(&|p| p.clk_from - p.clk_to),
+            mean(&|p| p.gates),
+            mean(&|p| p.n_gates as i32),
+            mean(&|p| p.wire),
+            mean(&|p| p.dist)
+        );
+        let m = |w, s, g| self.run(w, s, g).first().map_or(0, |p| p.total);
+        use WireModel::*;
+        println!(
+            "TIMING floors (raw period over all endpoints): now {} | high=0 {} | zero skew {} | zero skew, high=0 {} | wire at dist/{} {} | wire at dist/{}, zero skew, high=0 {} | zero wire {} | zero gate delay {} | gates only {}",
+            m(Routed, true, true) + high,
+            m(Routed, true, true),
+            m(Routed, false, true) + high,
+            m(Routed, false, true),
+            SPAN,
+            m(Ideal, true, true) + high,
+            SPAN,
+            m(Ideal, false, true),
+            m(Zero, true, true) + high,
+            m(Routed, true, false) + high,
+            m(Zero, false, true)
+        );
+    }
+
+    /// Worst flop-to-flop requirement; must equal `sta().reg2reg`.
+    pub fn reg2reg(&self) -> i32 {
+        let w = self.run(WireModel::Routed, true, true);
+        w.iter().filter(|p| p.to != u32::MAX).map(|p| p.total).max().unwrap_or(0)
+    }
+}
