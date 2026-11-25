@@ -413,3 +413,18 @@ using it will usually fail hold sign-off.)
 - Repair budgets are search pops, not seconds; `route state hash` in the log identifies a route.
 - ERC.LOOP.3: a routed wire may not touch the cell dust behind its own pin (latched clock pin;
   CHECK PASS on the bus hid it, only lockstep showed it).
+
+## CPU instruction tests (tools/isa)
+
+`sim-cpu` / `sim-cpu-mc` take `--program a.elf,b.hex,...` (reset before each; `--mem-words`,
+`--wait-states N|rand:MAX:SEED`, `--mem-alias`, `--max-cycles`, `--trace-dir`, `--toggle-out`).
+Protocol in `src/sim/cpu_program.rs`: store 123456789 to 0x20000000 = pass, any store to 0x24000000
+arms "must end in trap"; a sibling `.exp` file (from the ISS) is the exact expected store sequence.
+- `python tools/isa/build.py OUT PICORV32 [n_random]` builds images (rustc riscv32i target + ISS),
+  `tools/isa/run.py EXE OUT PICORV32 NETLIST RESULTS [waits] [groups]` runs RTL and gate level and
+  compares them cycle by cycle.
+- `sim-cpu --faults N [--fault-drop] [--fault-out f]`: 64-lane gate-level fault injection
+  (`src/sim/fault.rs`, N=0 = all). `sim-cpu-mc --break-net/--break-cell` removes a block in-world;
+  `--sweep-rt a,b,c` repeats the programs at other periods.
+- picorv32 leaves the ISA text in three places (RTL, gate and MCHPRS agree): a misaligned store
+  reaches the bus before the halt, FENCE with rd != 0 writes rd, rdinstret counts itself.
