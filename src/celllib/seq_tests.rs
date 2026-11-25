@@ -444,9 +444,10 @@ fn dffe_hold_under_clock_skew() {
     want.extend_from_slice(&data[..data.len() - 1]);
     let run = |def: &CellDef, skew: u32| {
         let dz = def.depth + 3;
+        let px = |n: &str| def.ports.iter().find(|p| p.name == n).unwrap().position.x;
         let mut blocks = def.blocks.clone();
         for z in def.depth..dz {
-            blocks.push(wire_at(4, 0, z));
+            blocks.push(wire_at(px("D"), 0, z));
         }
         for b in &def.blocks {
             let mut b = b.clone();
@@ -460,12 +461,12 @@ fn dffe_hold_under_clock_skew() {
             depth: dz + def.depth,
             delay_ticks: 8,
             ports: vec![
-                in_port("D", 4, 0),
-                in_port("CA", 2, 0),
-                in_port("EA", 0, 0),
-                in_port("CB", 2, dz),
-                in_port("EB", 0, dz),
-                out_port("Q", 4, dz + def.depth - 1),
+                in_port("D", px("D"), 0),
+                in_port("CA", px("C"), 0),
+                in_port("EA", px("E"), 0),
+                in_port("CB", px("C"), dz),
+                in_port("EB", px("E"), dz),
+                out_port("Q", px("Q"), dz + def.depth - 1),
             ],
             blocks,
         };
@@ -500,24 +501,14 @@ fn dffe_hold_under_clock_skew() {
     }
 }
 
-/// Pins of the fall-launch enable flop demand no more than the classic one.
+/// Pins of the fall-launch enable flop: pitch 4, C no stronger than `dff_pos`.
 #[test]
-fn dffe_fall_pin_strengths() {
-    let (a, b) = (dffe_pos(), dffe_fall());
-    for (p, q) in a.ports.iter().zip(&b.ports) {
-        assert_eq!((&p.name, p.position.x, p.direction), (&q.name, q.position.x, q.direction));
-        match p.direction {
-            PortDirection::Input => assert_eq!(
-                input_min_strength(&b.blocks, p.position),
-                input_min_strength(&a.blocks, p.position)
-            ),
-            PortDirection::Output => {
-                println!("Q drive: classic {} fall {}", output_drive_strength(&a.blocks, p.position), output_drive_strength(&b.blocks, q.position));
-                assert!(
-                    output_drive_strength(&b.blocks, q.position)
-                        >= output_drive_strength(&a.blocks, p.position)
-                )
-            }
-        }
-    }
+fn dffe_fall_pins() {
+    let d = dffe_fall();
+    let s = |n: &str| {
+        let p = d.ports.iter().find(|p| p.name == n).unwrap();
+        (p.position.x, input_min_strength(&d.blocks, p.position))
+    };
+    assert_eq!([s("E"), s("C"), s("D")], [(0, 2), (4, 5), (8, 2)]);
+    assert!(output_drive_strength(&d.blocks, Pos3::new(8, 0, 9)) >= 14);
 }

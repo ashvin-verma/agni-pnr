@@ -1047,6 +1047,9 @@ fn enclosure(g: &OccupancyGrid, p: Pos3, net: NetId) -> String {
     out
 }
 
+/// Eight soft searches per sink take seconds: a few sinks are enough.
+const REPORT_MAX: usize = 12;
+
 /// What blocks each remaining sink: widen the soft search step by step.
 fn report_left(
     cx: &Ctx,
@@ -1057,8 +1060,13 @@ fn report_left(
     logs: &HashMap<Pos3, SinkLog>,
 ) {
     let (nolock, nohist) = (HashSet::new(), HashMap::new());
+    let mut shown = 0;
     for (ne, _) in cx.nets.iter().zip(fully_routed).filter(|(_, ok)| !**ok) {
         for (s, smin) in missing_sinks(ne, routes) {
+            shown += 1;
+            if shown > REPORT_MAX {
+                continue;
+            }
             let paths: &[RoutedPath] = routes.get(&ne.net_id).map_or(&[], |v| v);
             let tree = Tree::build(grid, ne, paths);
             let root = Tree::build(grid, ne, &[]);
