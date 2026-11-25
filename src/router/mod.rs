@@ -273,10 +273,11 @@ struct OccupancyGrid {
     cells: Vec<u32>,
     /// owner (occ-encoded) of hazard cells; sparse, read only when F_WIRE_HAZARD
     hazard_owner_map: HashMap<u32, u32>,
-    /// large designs: a net owns only its pin's own column of cell blocks,
-    /// not the cell wires beside and behind the pin. A wire of the net that
-    /// touches those (a DFF clock rail on the cell edge) joins the pin from
-    /// behind; past a repeater that closes a loop that latches (ERC.LOOP.3).
+    /// large designs: the cell dust behind a pin is the pin's own node, but a
+    /// routed wire of the net must not touch it (only the pin does): dust
+    /// conducts to dust, so past a repeater the contact closes a loop that
+    /// latches (a DFF clock rail on the cell edge; ERC.LOOP.3). Solids and
+    /// repeaters of the own cell stay exempt as before.
     strict_hazard: bool,
     /// occ-encoded owner of each corridor sink; sparse, read only when F_CORRIDOR
     corridor_owner_map: HashMap<u32, u32>,
@@ -878,6 +879,11 @@ trait GridView {
             }
         }
 
+        // the net's own pin touches its own cell by design
+        let own_pin = self.base().strict_hazard
+            && self.cell_ports(idx)
+            && self.net_at_index(idx) == Some(net_id);
+
         // isolation: foreign wires connect across cardinal+-1y adjacency,
         // and cell-internal wires/torches interfere the same way (only a
         // net's own pin may be neighbored)
@@ -889,7 +895,7 @@ trait GridView {
                     if self.cell_wire_hazard(nidx)
                         && owner != Some(net_id)
                         && self.hazard_owner(nidx) != net_to_occ(net_id)
-                        && !(is_endpoint && self.base().strict_hazard)
+                        && !own_pin
                     {
                         return None; // cannot evict a cell's internals
                     }
@@ -2055,6 +2061,8 @@ fn route_guarded(
         }
     }
 
+    // dust blocks of the cells, pins excluded
+    let mut cell_dust: HashSet<Pos3> = HashSet::new();
     // mark cell bounding boxes as occupied (but ports remain routable)
     for cell in &netlist.cells {
         if let (Some(pos), Some(celldef)) = (
@@ -2081,6 +2089,11 @@ fn route_guarded(
             // hazard_owner).
             for bp in &celldef.blocks {
                 grid.mark_cell_wire_hazard(*pos + bp.pos);
+                if bp.block.contains("redstone_wire")
+                    && !celldef.ports.iter().any(|p| p.position == bp.pos)
+                {
+                    cell_dust.insert(*pos + bp.pos);
+                }
                 // torches strong-power the block above them: forbid routed
                 // wire supports from sitting there (a permanent short)
                 if bp.block.contains("torch") {
@@ -2192,11 +2205,11 @@ fn route_guarded(
         // pin's own node (its feed wire/torch) — permit that net there
         let mut own_hazards = |pin: Pos3, grid: &mut OccupancyGrid| {
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1), (0, 0)] {
-                if grid.strict_hazard && (dx, dz) != (0, 0) {
-                    continue;
-                }
                 for dy in -1..=1 {
                     let n = Pos3::new(pin.x + dx, pin.y + dy, pin.z + dz);
+                    if grid.strict_hazard && cell_dust.contains(&n) {
+                        continue;
+                    }
                     if let Some(idx) = grid.index(n) {
                         if grid.cell_wire_hazard(idx) {
                             grid.set_hazard_owner(idx, net_to_occ(ne.net_id));
@@ -4184,7 +4197,10 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                     && owner != Some(net_id)
                     && grid.hazard_owner(nidx) != net_to_occ(net_id)
                     // pins touch their own cell; the search exempts them too
-                    && !(grid.strict_hazard && (cells.first() == Some(c) || cells.last() == Some(c)))
+                    && !(grid.strict_hazard
+                        && grid.index(*c).is_some_and(|i| {
+                            grid.cell_ports(i) && grid.net_at_index(i) == Some(net_id)
+                        }))
                 {
                     v.push(format!(
                         "net {net_id}: cell {c:?} abuts foreign cell-internal hazard at {n:?} \

@@ -252,6 +252,8 @@ impl GridView for SoftGrid<'_> {
                 }
             }
         }
+        let own_pin =
+            self.g.strict_hazard && self.cell_ports(idx) && self.net_at_index(idx) == Some(net_id);
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             for dy in -1..=1 {
                 let n = Pos3::new(pos.x + dx, pos.y + dy, pos.z + dz);
@@ -260,7 +262,7 @@ impl GridView for SoftGrid<'_> {
                 if self.cell_wire_hazard(ni)
                     && owner != Some(net_id)
                     && self.hazard_owner(ni) != net_to_occ(net_id)
-                    && !(is_endpoint && self.g.strict_hazard)
+                    && !own_pin
                 {
                     return None;
                 }

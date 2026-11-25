@@ -463,6 +463,42 @@ fn gt_latch_cross_branch() {
     }
 }
 
+/// ERC.LOOP.3 (picorv32 seed 14, clock pin of a flop at (2026,0,988)): the
+/// wire BEFORE the last repeater touches, by a staircase diagonal, the cell
+/// dust behind the pin that the repeater feeds. Same net, so no rule on
+/// foreign contact sees it; the pin latches on.
+#[test]
+fn gt_latch_through_cell() {
+    for touch in [true, false] {
+        let mut m = Micro::default();
+        // cell: pin and the dust behind it
+        let (pin, inner) = (p(0, 2, 2), p(0, 2, 3));
+        for q in [pin, inner] {
+            m.put(q, WIRE, o_cell(0), KEY_NONE);
+        }
+        m.pins.push((pin, Pin { net: 1, origin: o_cell(0), input: true, strength: 1 }));
+        // repeater at (2,1,2) conducting north, fed at (2,1,3)
+        let mut path = if touch {
+            vec![p(1, 1, 6), p(1, 1, 5), p(1, 1, 4), p(1, 1, 3), p(2, 1, 3)]
+        } else {
+            vec![p(2, 1, 6), p(2, 1, 5), p(2, 1, 4), p(2, 1, 3)]
+        };
+        let lever = Pos3 { z: 7, ..path[0] };
+        path.extend([p(2, 1, 2), p(2, 1, 1), p(1, 1, 1), p(0, 2, 1)]);
+        m.lever(lever, 1);
+        m.route(1, &path);
+        m.put(p(2, 1, 2), "minecraft:repeater[facing=south,delay=1]", O_ROUTED, 1);
+        m.paths[0].1.push(pin);
+        m.net(1, Some((lever, 15)), &[(pin, 1)]);
+        let r = m.drc();
+        let mc = m.mc(pin);
+        gt("ERC.LOOP.3", if touch { "violating" } else { "compliant" }, &r, mc);
+        assert_eq!(r.count("ERC.LOOP.3") > 0, touch);
+        assert!(mc.1 > 0);
+        assert_eq!(mc.2 > 0, touch, "contact behind the pin self-latches");
+    }
+}
+
 /// Audit R1 down-in: VERIFIED legal — a repeater whose input block is the
 /// support of the previous (higher) wire fires (dust on top powers the
 /// solid for diodes). DRC.REP.1 flags it: PRACTICE / over-conservative.
