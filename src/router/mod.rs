@@ -1940,7 +1940,7 @@ fn lever_shorts(
 /// (alu4 with banding off went from routed to 1-3 failed nets at every rung of
 /// the spacing ladder, although its unguarded final layout never touches a
 /// guarded cell) — the same "never perturb a design that already routes"
-/// rule as the reactive corridors. Large designs (>2000 nets) take the guard
+/// rule as the reactive corridors. Large designs (`celllib::is_large`) take the guard
 /// up front so a full run is never paid twice.
 pub fn route(
     netlist: &Netlist,
@@ -2359,7 +2359,7 @@ fn pin_claim_cells(
                 out.push((Pos3::new(sink.x + dx, sink.y - 1, sink.z), ClaimKind::AirGuard));
             }
             // Extend the input pin's north escape stub to z-N (N =
-            // grid.pin_stub_depth, 2 on >2000-net designs, else 1; see
+            // grid.pin_stub_depth, 2 on large designs (`celllib::is_large`), else 1; see
             // `pin_stub_depth`). With a 1-deep stub, isolation keeps foreign
             // wires off z-2 but not z-3, and a single foreign E-W wire at z-3
             // seals z-2 (and the y+1 cells above it) for the owner.

@@ -96,7 +96,13 @@ pub struct BlockPlacement {
 /// Designs with more nets than this get the large-design defaults: the
 /// falling-edge-launch flop and, in the router, 2-deep pin stubs, bounded
 /// search windows and sink repair.
-pub const LARGE_DESIGN_NETS: usize = 2000;
+///
+/// Was 2000 (picorv32-era). The small-design path does not scale far past the
+/// suite (largest: 79 nets): fifo probes with 615, 1036 and 1873 nets all
+/// failed it (unrouted nets or >15 min stuck in the hard pass), while the
+/// large defaults route and pass MCHPRS lockstep on them. 500 keeps every
+/// suite design on the small path; 80..500 nets is unmeasured.
+pub const LARGE_DESIGN_NETS: usize = 500;
 
 /// Does a design with `n_nets` nets get the large-design defaults?
 /// AGNI_LARGE_NETS moves the threshold (experiments only).
