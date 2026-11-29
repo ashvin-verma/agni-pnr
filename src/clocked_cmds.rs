@@ -128,6 +128,9 @@ fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
         return Ok(McPrep { nl, celllib, placement, routing, origin, mc, schem: schem_path });
     }
     let (placement, routing) = do_pnr(&nl, cli)?;
+    if let Ok(dump) = std::env::var("AGNI_DUMP_ROUTES") {
+        crate::dump_routes(&dump, &nl, &placement, &routing)?;
+    }
     if routing.stats.failed_nets > 0 {
         anyhow::bail!("{} nets failed to route", routing.stats.failed_nets);
     }

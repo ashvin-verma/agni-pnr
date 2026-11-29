@@ -610,6 +610,37 @@ fn run_post_pnr_sim(
     Ok(())
 }
 
+/// AGNI_DUMP_ROUTES=<path>: text dump of every routed branch
+/// ("W <net> x,y,z ..."), repeater ("R x,y,z <facing>") and placed cell
+/// ("C <id> <type> x,y,z <name>") for diffing layouts and offline congestion stats.
+pub(crate) fn dump_routes(
+    path: &str,
+    nl: &netlist::Netlist,
+    placement: &placer::Placement,
+    routing: &router::RoutingResult,
+) -> Result<()> {
+    use std::fmt::Write;
+    let mut s = String::new();
+    for w in &routing.wires {
+        let _ = write!(s, "W {}", w.net_id);
+        for p in &w.path {
+            let _ = write!(s, " {},{},{}", p.x, p.y, p.z);
+        }
+        s.push('
+');
+    }
+    for r in &routing.repeaters {
+        let _ = writeln!(s, "R {},{},{} {:?}", r.pos.x, r.pos.y, r.pos.z, r.facing);
+    }
+    for c in &nl.cells {
+        if let Some(p) = placement.cell_positions.get(&c.id) {
+            let _ = writeln!(s, "C {} {} {},{},{} {}", c.id, c.cell_type, p.x, p.y, p.z, c.name);
+        }
+    }
+    std::fs::write(path, s)?;
+    Ok(())
+}
+
 fn run_sim_cpu(
     netlist_path: &std::path::Path,
     reset_cycles: u32,
@@ -718,16 +749,7 @@ fn run_sim_mc(
         // ("W <net> x,y,z ...") and repeater ("R x,y,z <facing>") for diffing
         // two layouts of the same design.
         if let Ok(dump) = std::env::var("AGNI_DUMP_ROUTES") {
-            let mut s = String::new();
-            for w in &routing.wires {
-                let cells: Vec<String> =
-                    w.path.iter().map(|p| format!("{},{},{}", p.x, p.y, p.z)).collect();
-                s += &format!("W {} {}\n", w.net_id, cells.join(" "));
-            }
-            for r in &routing.repeaters {
-                s += &format!("R {},{},{} {:?}\n", r.pos.x, r.pos.y, r.pos.z, r.facing);
-            }
-            std::fs::write(&dump, s)?;
+            dump_routes(&dump, &nl, &placement, &routing)?;
         }
         let mc = sim::mc::McSim::load(&schem_path)?;
         let violations = sim::mc::verify_physical(&mc, &routing, schem_origin);
