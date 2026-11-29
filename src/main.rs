@@ -626,8 +626,7 @@ pub(crate) fn dump_routes(
         for p in &w.path {
             let _ = write!(s, " {},{},{}", p.x, p.y, p.z);
         }
-        s.push('
-');
+        s.push('\n');
     }
     for r in &routing.repeaters {
         let _ = writeln!(s, "R {},{},{} {:?}", r.pos.x, r.pos.y, r.pos.z, r.facing);

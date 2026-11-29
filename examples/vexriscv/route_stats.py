@@ -1,6 +1,6 @@
 """Offline route/placement statistics for the 3D-routing question.
 
-Usage: python route_stats.py DUMP PROBLEM.json [TILE]
+Usage: python route_stats.py DUMP PROBLEM.json [TILE] [SYNTH.json]
   DUMP     AGNI_DUMP_ROUTES file (W/R/C lines, see src/main.rs dump_routes)
   PROBLEM  place-export problem (cell footprints w x d)
 Prints: utilisation (cell footprint / placed bbox), wire cells per y layer,
@@ -15,6 +15,16 @@ import sys
 
 dump, prob = sys.argv[1], sys.argv[2]
 TILE = int(sys.argv[3]) if len(sys.argv) > 3 else 128
+names = {}
+if len(sys.argv) > 4:  # yosys netnames: bit id -> shortest public name
+    S = json.load(open(sys.argv[4]))
+    for m in S["modules"].values():
+        for nm, d in m.get("netnames", {}).items():
+            for i, b in enumerate(d["bits"]):
+                if isinstance(b, int):
+                    lab = nm if len(d["bits"]) == 1 else "%s[%d]" % (nm, i)
+                    if b not in names or (nm[0] != "$") > (names[b][0] != "$") or len(lab) < len(names[b]):
+                        names[b] = lab
 P = json.load(open(prob))
 fp = {c["name"]: (c["w"], c["d"]) for c in P["cells"]}
 
@@ -74,7 +84,7 @@ for frac in (0.01, 0.05, 0.10):
     print("  longest %4.0f%% of nets (%d) carry %.1f%% of all wire" % (100 * frac, k, 100.0 * sum(L[:k]) / total))
 print("top 15 nets: (wire cells, bbox half-perimeter of the routed tree, net id)")
 for l, h, n in lens[:15]:
-    print("  %7d %6d  net %d" % (l, h, n))
+    print("  %7d %6d  net %d %s" % (l, h, n, names.get(n, "")[:60]))
 tot_h = sum(h for _, h, _ in lens)
 print("sum of tree bbox HPWL %d vs wire cells %d -> wire/HPWL %.2f" % (tot_h, total, total / max(1, tot_h)))
 
@@ -99,5 +109,5 @@ print("wire fill map (0-9 = tenths of the max tile; rows = z):")
 mx = vals[0]
 for tz in range(nz):
     print("  " + "".join(str(min(9, int(10 * grid[(tx, tz)] / mx))) if grid[(tx, tz)] else "." for tx in range(nx)))
-print("cell footprint fill per tile (% of tile area): max %.1f%%"
+print("cell footprint fill per tile (%% of tile area): max %.1f%%"
       % (100.0 * max(cg.values()) / (TILE * TILE)))

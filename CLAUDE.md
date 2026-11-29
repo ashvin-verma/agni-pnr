@@ -413,3 +413,23 @@ using it will usually fail hold sign-off.)
 - Repair budgets are search pops, not seconds; `route state hash` in the log identifies a route.
 - ERC.LOOP.3: a routed wire may not touch the cell dust behind its own pin (latched clock pin;
   CHECK PASS on the bus hid it, only lockstep showed it).
+
+## VexRiscv bring-up (2026-11-29, branch vexriscv)
+
+LiteX `VexRiscv_Min` (unmodified, provenance in `examples/vexriscv/PROVENANCE.md`): RV32I,
+machine mode (mstatus/mie/mip/mtvec/mepc/mcause, ecall/illegal/misaligned traps, timer and
+external interrupts), two Wishbone masters, no caches. 11,768 cells (1,944 DFF; the 32x32
+register file is 1,024 of them plus ~5.7k mux cells), 11,904 nets.
+- `examples/vexriscv/prog/gen.py` writes `trap.hex` + `trap.exp` (expected stores, from the
+  spec, not the RTL); `tb.v` is the RTL/gate testbench; `src/sim/wishbone_harness.rs` is the
+  same bus model, cycle for cycle (`PinPort` trait in cpu_harness.rs). Traces diff equal:
+  RTL = iverilog gate = our gate sim = MCHPRS.
+- `sim-cpu --ideal --wb-program trap.hex --wb-expect trap.exp`, `sim-cpu-mc ... --wb-program`
+  (+ `--trace-out`); flow script `examples/vexriscv/run_flow.sh` (gpl placement, defaults).
+- Result on defaults, no AGNI_* env: hard pass 16 failed -> sink repair 0, 0 HARD, 0 router
+  violations, 0 hold violations, STA period 2293 rt, lockstep 0/509 cycles, CHECK PASS.
+  ~15 min, 1.9 GB peak. `synth.sh` rejects caches (>4096-bit memories): Lite/standard/Full
+  are size reports only.
+- 3D evidence (`examples/vexriscv/route_stats.py` on an AGNI_DUMP_ROUTES dump): cells cover
+  6.7% of the die, every layer < 8% filled, top 1% of nets carry 49% of the wire; the long
+  nets are clk and the register-file read-address/select nets spanning the whole die.

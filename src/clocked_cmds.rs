@@ -228,9 +228,7 @@ pub fn wb_verdict(r: &sim::wishbone_harness::WbReport, trace_out: Option<&Path>)
         r.fail.as_deref().unwrap_or("PASS")
     );
     if let Some(p) = trace_out {
-        std::fs::write(p, r.log.join("
-") + "
-")?;
+        std::fs::write(p, r.log.join("\n") + "\n")?;
     }
     Ok(())
 }

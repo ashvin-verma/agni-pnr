@@ -55,5 +55,6 @@ opt_clean
 tee -o $O/${V}_nomap.stat stat
 " >/dev/null
 fi
-grep -iE "warning|error" "$O/${V}_"*.log | sort | uniq -c | sort -rn > "$O/${V}_warnings.txt" || true
+L="$O/${V}_synth.log"; [ "$MODE" = map ] || L="$O/${V}_nomap.log"
+grep -iE "warning|error" "$L" | sort | uniq -c | sort -rn > "$O/${V}_warnings.txt" || true
 echo "warnings/errors: $(wc -l < "$O/${V}_warnings.txt") distinct lines -> $O/${V}_warnings.txt"
