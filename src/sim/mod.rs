@@ -1,7 +1,10 @@
 pub mod clocked;
 pub mod hold;
+pub mod timing;
 pub mod lockstep;
 pub mod cpu_harness;
+pub mod cpu_program;
+pub mod fault;
 pub mod mc;
 #[cfg(test)]
 mod prim_tests;

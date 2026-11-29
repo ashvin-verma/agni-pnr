@@ -6,7 +6,7 @@
 //! output ports.
 
 use crate::clocked_cmds::{
-    hold_verdict, parse_backend, prepare_mc, print_hold, set_launch, ClockArgs,
+    hold_verdict, parse_backend, prep_hold, prepare_mc, ClockArgs,
 };
 use crate::sim::clocked::{self, ClockCfg, Engine};
 use crate::sim::lockstep::PinMap;
@@ -46,13 +46,16 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     println!("pnr + sign-off: {:.1}s", t_start.elapsed().as_secs_f64());
 
     let mut st = clocked::sta(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, Some(&clk));
-    let hold = print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
-    // inputs move once every flop has captured
-    let apply = (st.clk_arr_max + 2).max(2) as u32;
+    let plan = prep_hold(&prep, &a.clk);
+    st.launch = plan.high.unwrap_or(0);
+    let hold = plan.report;
+    // inputs move once every flop has captured, and no earlier than the hold plan allows
+    let apply = ((st.clk_arr_max + 2).max(2) as u32).max(plan.apply);
     let raw = st.suggested_cpu_period(apply);
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
-        (None, true) => (raw as f64 * a.clk.sta_margin).ceil() as u32,
+        // as sim-cpu-mc: every pin must be settled at the one compare instant
+        (None, true) => ((raw as f64 * a.clk.sta_margin).ceil() as u32).max(st.observe_period()),
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
     let launch = (st.launch > 0).then_some(st.launch);
@@ -193,7 +196,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         println!("CHECK FAIL");
         std::process::exit(1);
     }
-    hold_verdict(&hold)?;
+    hold_verdict(&prep.nl, &hold)?;
     println!("CHECK PASS");
     Ok(())
 }

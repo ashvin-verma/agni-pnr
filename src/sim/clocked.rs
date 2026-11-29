@@ -561,7 +561,11 @@ pub fn print_divergence(d: &Divergence, max: usize) {
 
 // ------------------------------------------------------------------ STA
 
-const SETUP: i32 = 2;
+pub const SETUP: i32 = 2;
+/// Shortest clock high / low time at a falling-launch flop's C pin that
+/// still captures and launches (MCHPRS: `fall_min_pulse_widths`).
+pub const MIN_HIGH: i32 = 5;
+pub const MIN_LOW: i32 = 12;
 const NEG: i32 = i32::MIN / 4;
 
 #[derive(Debug, Clone, Default)]
@@ -571,6 +575,10 @@ pub struct StaReport {
     pub in2reg: i32,
     pub clk2out: i32,
     pub in2out: i32,
+    /// latest register-launched arrival at any pin, after the rising edge at
+    /// the clock lever. May exceed the period: a flop with a late clock may
+    /// legally be fed after the next edge.
+    pub settle: i32,
     pub clk_arr_min: i32,
     pub clk_arr_max: i32,
     pub flops: usize,
@@ -580,14 +588,18 @@ pub struct StaReport {
 }
 
 impl StaReport {
-    /// Shortest clock high time that keeps falling-edge launch clear of
-    /// every capture in the presence of the clock skew.
-    pub fn min_high(&self) -> u32 {
-        (self.clk_arr_max - self.clk_arr_min + 8).max(8) as u32
+    /// Period floor from the clock pulse widths (falling-launch flops).
+    fn pulse_floor(&self) -> i32 {
+        if self.launch > 0 { self.launch as i32 + MIN_LOW } else { 0 }
     }
     /// Input lead for the generic clocked harness (>= setup, +1 margin).
     pub fn suggested_in_lead(&self) -> u32 {
         (self.in2reg.max(SETUP) + 1).max(3) as u32
+    }
+    /// Period from which every pin has settled before the next edge: needed
+    /// to COMPARE every pin at one instant (lockstep), not to work.
+    pub fn observe_period(&self) -> u32 {
+        (self.settle + self.launch as i32 + 2).max(0) as u32
     }
     /// Raw (no margin) minimum period for `run_clocked_vectors`.
     pub fn suggested_period(&self) -> u32 {
@@ -595,6 +607,7 @@ impl StaReport {
         (self.reg2reg + self.launch as i32)
             .max(self.clk2out + self.launch as i32 + lead)
             .max(self.in2out)
+            .max(self.pulse_floor())
             .max(6)
             .max(lead + 1) as u32
     }
@@ -604,8 +617,9 @@ impl StaReport {
         (self.reg2reg + self.launch as i32)
             .max(self.clk2out + self.launch as i32 + 1)
             .max(self.in2reg + apply_delay as i32)
+            .max(self.pulse_floor())
             .max(6)
-            .max(apply_delay as i32 + 1) as u32
+            .max(apply_delay as i32 + 2) as u32
     }
 }
 
@@ -763,6 +777,7 @@ pub fn sta(
         in2reg: 0,
         clk2out: 0,
         in2out: 0,
+        settle: 0,
         clk_arr_min: clk_arr.values().copied().min().unwrap_or(0),
         clk_arr_max: clk_arr.values().copied().max().unwrap_or(0),
         flops: clk_arr.len(),
@@ -789,6 +804,10 @@ pub fn sta(
     }
     for n in &nl.nets {
         for (cid, port) in &n.sinks {
+            let d = drv(&mut cx, n.id, wd, pn);
+            if d.0 > NEG / 2 {
+                r.settle = r.settle.max(d.0 + wire_delay(n.id, sink_pos(*cid, port)));
+            }
             if *cid != u32::MAX || clock == Some(port.as_str()) {
                 continue;
             }

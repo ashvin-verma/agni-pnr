@@ -128,6 +128,105 @@ def hpwl(px, pz, pin_net, n_nets):
     return t
 
 
+# library `delay_ticks` (celllib); wires cost one repeater per ~13.5 blocks
+GATE_RT = {"$_NOT_": 1, "$_AND_": 2, "$_OR_": 1, "$_XOR_": 4, "$_MUX_": 4, "$_NAND_": 1,
+           "$_NOR_": 2, "$_PROBE_": 0}
+BLOCKS_PER_RT = 13.5
+# input ports change this long after the clock lever rises, less the clock
+# high time (hold plan of the routed picorv32: input delay ~190, high ~75)
+IN_RT = 115.0
+
+
+class Timing:
+    """Placement-time STA (same model as src/sim/timing.rs with distance-based
+    wire delay): per driver->sink arc criticality for --timing-w."""
+
+    def __init__(self, D, dev):
+        P = D["P"]
+        cells, ports, nets = P["cells"], P["ports"], P["nets"]
+        self.n = len(cells)
+        src, dst, dst_cell, src_cell = [], [], [], []
+        clk_port = None
+        pin = 0
+        flop = np.array(["DFF" in c["type"] for c in cells])
+        for net in nets:
+            base = pin
+            pin += len(net["eps"])
+            drv = None
+            for k, (ci, pi) in enumerate(net["eps"]):
+                if ci >= 0 and cells[ci]["pins"][pi]["dir"] == "out":
+                    drv = k
+            if drv is None and net["eps"][0][0] < 0:
+                drv = 0  # input port
+            if drv is None:
+                continue
+            clock = any(ci >= 0 and flop[ci] and cells[ci]["pins"][pi]["name"] == "C" for ci, pi in net["eps"])
+            if clock:
+                clk_port = base + drv
+                continue
+            for k, (ci, pi) in enumerate(net["eps"]):
+                if k != drv:
+                    src.append(base + drv)
+                    dst.append(base + k)
+                    src_cell.append(net["eps"][drv][0] if net["eps"][drv][0] >= 0 else self.n)
+                    dst_cell.append(ci)
+        self.src, self.dst = np.array(src), np.array(dst)
+        self.sc, self.dc = np.array(src_cell), np.array(dst_cell)
+        self.clk_port = clk_port
+        # virtual cell n drives the input ports
+        flop = np.append(flop, True)
+        self.flop = flop
+        self.delay = np.array([4.0 if f else float(GATE_RT.get(c["type"], 2)) for c, f in zip(cells, flop)] + [IN_RT])
+        # levels: arcs into combinational cells, by longest-path level
+        self.end = (self.dc < 0) | flop[np.maximum(self.dc, 0)]
+        lev = np.zeros(self.n + 1, int)
+        comb = ~self.end
+        for _ in range(500):
+            new = lev.copy()
+            np.maximum.at(new, self.dc[comb], lev[self.sc[comb]] + 1)
+            if (new == lev).all():
+                break
+            lev = new
+        al = np.where(comb, lev[np.maximum(self.dc, 0)], 0)
+        self.levels = [np.nonzero(comb & (al == l))[0] for l in range(1, lev.max() + 1)]
+        self.w = np.zeros(len(src))
+        self.tsrc = torch.tensor(self.src, device=dev)
+        self.tdst = torch.tensor(self.dst, device=dev)
+        self.tw = torch.zeros(len(src), device=dev)
+        self.dev = dev
+
+    def sta(self, px, pz, cell_x, cell_z):
+        wd = (np.abs(px[self.src] - px[self.dst]) + np.abs(pz[self.src] - pz[self.dst])) / BLOCKS_PER_RT
+        clk = np.zeros(self.n + 1)
+        if self.clk_port is not None:
+            clk[: self.n] = (np.abs(cell_x - px[self.clk_port]) + np.abs(cell_z - pz[self.clk_port])) / BLOCKS_PER_RT
+        at = np.where(self.flop, clk + self.delay, -1e9)
+        for a in self.levels:
+            np.maximum.at(at, self.dc[a], at[self.sc[a]] + wd[a] + self.delay[self.dc[a]])
+        e = np.nonzero(self.end)[0]
+        cap = np.where(self.dc[e] >= 0, clk[np.maximum(self.dc[e], 0)], 0.0)
+        T = float((at[self.sc[e]] + wd[e] - cap).max()) + 2
+        rt = np.full(self.n + 1, 1e9)  # required at the cell OUTPUT
+        np.minimum.at(rt, self.sc[e], T - 2 + cap - wd[e])
+        for a in reversed(self.levels):
+            np.minimum.at(rt, self.sc[a], rt[self.dc[a]] - self.delay[self.dc[a]] - wd[a])
+        req = np.where(self.end, 0.0, rt[np.maximum(self.dc, 0)] - self.delay[np.maximum(self.dc, 0)])
+        req[e] = T - 2 + cap
+        slack = req - at[self.sc] - wd
+        return T, slack
+
+    def update(self, px, pz, cell_x, cell_z, span):
+        T, slack = self.sta(px, pz, cell_x, cell_z)
+        crit = np.clip(1.0 - slack / (span * T), 0.0, 1.0) ** 2
+        self.w = 0.6 * self.w + 0.4 * crit
+        self.tw = torch.tensor(self.w, dtype=torch.float32, device=self.dev)
+        return T, int((crit > 0.25).sum())
+
+    def loss(self, px, pz):
+        d = lambda p: torch.sqrt((p[self.tsrc] - p[self.tdst]) ** 2 + 100.0)
+        return (self.tw * (d(px) + d(pz))).sum()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("problem")
@@ -144,6 +243,10 @@ def main():
     ap.add_argument("--lam-growth", type=float, default=1.03)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--noise", type=float, default=0.02, help="init noise, fraction of area side")
+    ap.add_argument("--timing-w", type=float, default=1.0,
+                    help="weight of the critical driver->sink distances (0 = off)")
+    ap.add_argument("--timing-span", type=float, default=0.2,
+                    help="slack window, as a fraction of the period, that counts as critical")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
     a = ap.parse_args()
@@ -191,6 +294,13 @@ def main():
     opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
 
     pin_total_cap = None
+    timing = Timing(D, dev) if a.timing_w > 0 else None
+
+    def run_sta(update):
+        with torch.no_grad():
+            px, pz = pins_xy(pos)
+            a_ = [v.cpu().double().numpy() for v in (px, pz, pos[:, 0], pos[:, 1])]
+        return timing.update(*a_, a.timing_span) if update else timing.sta(*a_)
 
     def pins_xy(p):
         base = p[cidx] - half[cidx]  # origin of owning cell
@@ -217,6 +327,8 @@ def main():
                 phi_p, pin_ovf = None, 0.0
         den = (mass * bins.sample(phi, p[:, 0], p[:, 1])).sum()
         loss = wl + lam_d * den
+        if a.timing_w > 0:
+            loss = loss + a.timing_w * timing.loss(px, pz)
         if phi_p is not None:
             m = movable_pin * pin_mass
             loss = loss + lam_p * (m * bins.sample(phi_p, px, pz)).sum()
@@ -237,6 +349,10 @@ def main():
     t_start = time.time()
     best = None
     for it in range(a.iters):
+        if a.timing_w > 0 and it >= 100 and it % 10 == 0:
+            T_now, n_crit = run_sta(True)
+            if it % a.log_every == 0:
+                print(f"[gpl] it {it:5d}  placement STA period {T_now:.0f}  critical arcs {n_crit}", flush=True)
         # gamma schedule: wide while overflowing, sharpen as cells spread
         opt.zero_grad(set_to_none=True)
         loss, wl, ovf, pin_ovf, px, pz = terms(pos, gamma, lam, lam * a.pin_w)
@@ -268,6 +384,8 @@ def main():
         px, pz = pins_xy(pos)
         h = float(hpwl(px, pz, pin_net, n_nets))
         orig = (pos - half).cpu().numpy()
+    if timing:
+        print(f"[gpl] placement STA period (dist/{BLOCKS_PER_RT}, skew incl., high excl.): {run_sta(False)[0]:.0f}", flush=True)
     dt = time.time() - t_start
     mem = torch.cuda.max_memory_allocated() / 2**20 if dev == "cuda" else 0
     print(f"[gpl] done: HPWL {h:.0f} overflow {float(ovf):.3f} iters {it+1} "

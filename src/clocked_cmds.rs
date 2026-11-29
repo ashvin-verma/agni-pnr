@@ -26,6 +26,9 @@ pub struct ClockArgs {
     /// Multiplier applied to the STA period
     #[arg(long, default_value = "1.25")]
     pub sta_margin: f64,
+    /// Hold slack (rt) the chosen clock high time and input delay must leave
+    #[arg(long, default_value_t = sim::hold::MARGIN)]
+    pub hold_margin_rt: i32,
     /// Engine: "redpiler" (compiled direct backend) or "interp"
     #[arg(long, default_value = "redpiler")]
     pub backend: String,
@@ -73,7 +76,7 @@ pub struct CpuMcArgs {
     #[arg(long)]
     pub compare_gate_level: bool,
     /// rt after a rising edge at which mem_ready/mem_rdata change
-    /// (default: STA clock-tree max arrival + 2)
+    /// (default: from the hold analysis of the input paths)
     #[arg(long)]
     pub apply_delay_rt: Option<u32>,
     /// Run the gate-level model in lockstep and compare every cell pin
@@ -81,6 +84,18 @@ pub struct CpuMcArgs {
     /// cycles in full
     #[arg(long)]
     pub lockstep: Option<usize>,
+    #[command(flatten)]
+    pub prog: sim::cpu_program::ProgArgs,
+    /// Fault injection: remove the middle block of this net's longest wire
+    #[arg(long)]
+    pub break_net: Option<u32>,
+    /// Fault injection: remove one torch of this cell
+    #[arg(long)]
+    pub break_cell: Option<u32>,
+    /// Run the programs at each of these periods (rt), each on a fresh
+    /// world, instead of the chosen one
+    #[arg(long, value_delimiter = ',')]
+    pub sweep_rt: Vec<u32>,
     #[arg(long)]
     pub anneal: bool,
 }
@@ -146,29 +161,58 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     })
 }
 
-/// Flops that launch on the falling edge add the clock high time to every
-/// launch; returns the high time to use.
-pub(crate) fn set_launch(st: &mut clocked::StaReport, prep: &McPrep, clk: &ClockArgs) -> Option<u32> {
-    if !prep.celllib.dff_fall {
-        return None;
-    }
-    let h = clk.high_rt.unwrap_or(st.min_high());
-    st.launch = h;
-    Some(h)
+/// Clock high time and input delay from the min-delay (hold) analysis, plus
+/// the hold report at the high time in use.
+pub(crate) struct HoldPlan {
+    /// smallest high with slack >= margin (falling-edge launch only)
+    pub high: Option<u32>,
+    pub apply: u32,
+    pub report: sim::hold::HoldReport,
 }
 
-pub(crate) fn print_hold(prep: &McPrep, launch: Option<u32>) -> sim::hold::HoldReport {
-    let an = |d| {
-        sim::hold::analyze(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, d, launch.unwrap_or(0) as i32)
-    };
-    sim::hold::print(&an(Some(1)), "1 rt per gate");
-    let h = an(None);
-    sim::hold::print(&h, "library gate delays");
-    h
+fn hold_plan(
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    rt: &router::RoutingResult,
+    margin: i32,
+    high_override: Option<u32>,
+    label: &str,
+) -> HoldPlan {
+    let an = |gate, launch| sim::hold::analyze(nl, lib, pl, rt, gate, launch);
+    let zero = an(Some(1), 0);
+    let high = lib.dff_fall.then(|| high_override.unwrap_or(zero.high_for(margin) as u32));
+    let h = high.unwrap_or(0) as i32;
+    let lower = if h == 0 { zero.clone() } else { an(Some(1), h) };
+    let nominal = an(None, h);
+    sim::hold::print(&lower, &format!("{}1 rt per gate, high {}", label, h));
+    sim::hold::print(&nominal, &format!("{}library gate delays, high {}", label, h));
+    println!(
+        "HOLD plan: margin {} -> high >= {} (worst slack at high 0: {:?} falling-launch, {:?} rising-launch), input delay >= {} (bound {})",
+        margin,
+        if lib.dff_fall { zero.high_for(margin) } else { 0 },
+        zero.worst_fall,
+        zero.worst_rise,
+        zero.apply_for(margin),
+        zero.in_need
+    );
+    if let Some(n) = std::env::var("AGNI_TIMING").ok().and_then(|v| v.parse().ok()) {
+        let g = sim::timing::Graph::build(nl, lib, pl, rt);
+        g.report(h, n);
+        println!("TIMING reg2reg {} (sta {})", g.reg2reg(), clocked::sta(nl, lib, pl, rt, Some("clk")).reg2reg);
+    }
+    // the planned high is only as good as the bound it came from: sign off
+    // on that bound; rising-launch designs keep the library delays
+    let report = if lib.dff_fall { lower } else { nominal };
+    HoldPlan { high, apply: zero.apply_for(margin) as u32, report }
+}
+
+pub(crate) fn prep_hold(prep: &McPrep, clk: &ClockArgs) -> HoldPlan {
+    hold_plan(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, clk.hold_margin_rt, clk.high_rt, "")
 }
 
 /// Hold sign-off outside the clocked harness (build, route-bench): the same
-/// analysis at the minimum safe clock high time. An error, never a warning.
+/// analysis at the planned clock high time. An error, never a warning.
 pub fn hold_signoff(
     nl: &netlist::Netlist,
     pl: &placer::Placement,
@@ -178,23 +222,27 @@ pub fn hold_signoff(
         return Ok(());
     }
     let lib = celllib::CellLibrary::for_netlist(nl);
-    let launch =
-        if lib.dff_fall { clocked::sta(nl, &lib, pl, rt, None).min_high() as i32 } else { 0 };
-    let h = sim::hold::analyze(nl, &lib, pl, rt, None, launch);
-    sim::hold::print(&h, "sign-off");
-    hold_verdict(&h)
+    let p = hold_plan(nl, &lib, pl, rt, sim::hold::MARGIN, None, "sign-off, ");
+    hold_verdict(nl, &p.report)
 }
 
 /// Hold violations fail sign-off: no clock period can fix them.
-pub(crate) fn hold_verdict(h: &sim::hold::HoldReport) -> Result<()> {
+pub(crate) fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> {
     if h.violating.is_empty() {
         return Ok(());
     }
+    let ids: std::collections::HashSet<u32> = h.violating.iter().map(|v| v.from).collect();
+    let dffe = nl
+        .cells
+        .iter()
+        .filter(|c| ids.contains(&c.id) && c.cell_type.contains("DFFE"))
+        .count();
     anyhow::bail!(
-        "SIGN-OFF FAIL: HOLD: {} flop pairs violate at {} flops (worst slack {} rt)",
+        "SIGN-OFF FAIL: HOLD: {} flop pairs violate at {} flops (worst slack {} rt); {} of the launching flops are enable flops",
         h.violating.len(),
         h.violating_endpoints,
-        h.violating[0].slack
+        h.violating[0].slack,
+        dffe
     )
 }
 
@@ -227,7 +275,9 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         st.flops,
         st.suggested_period()
     );
-    let hold = print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
+    let plan = prep_hold(&prep, &a.clk);
+    st.launch = plan.high.unwrap_or(0);
+    let hold = plan.report;
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
         (None, true) => (st.suggested_period() as f64 * a.clk.sta_margin).ceil() as u32,
@@ -313,7 +363,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     if rep.passed < rep.total || rep.first_div.is_some() {
         std::process::exit(1);
     }
-    hold_verdict(&hold)
+    hold_verdict(&prep.nl, &hold)
 }
 
 pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
@@ -325,10 +375,10 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         &prep.routing,
         Some("clk"),
     );
-    let hold = print_hold(&prep, set_launch(&mut st, &prep, &a.clk));
-    let apply = a
-        .apply_delay_rt
-        .unwrap_or((st.clk_arr_max + 2).max(2) as u32);
+    let plan = prep_hold(&prep, &a.clk);
+    st.launch = plan.high.unwrap_or(0);
+    let hold = plan.report;
+    let apply = a.apply_delay_rt.unwrap_or(plan.apply);
     println!(
         "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw cpu period {} rt (apply-delay {})",
         st.reg2reg,
@@ -342,7 +392,14 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     );
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
-        (None, true) => (st.suggested_cpu_period(apply) as f64 * a.clk.sta_margin).ceil() as u32,
+        (None, true) => {
+            let p = (st.suggested_cpu_period(apply) as f64 * a.clk.sta_margin).ceil() as u32;
+            println!("STA: period with margin {}; every pin settled before the next edge from {}", p, st.observe_period());
+            // Lockstep compares all pins at one instant per cycle, so it needs every pin
+            // settled. Use the same bound without lockstep, so the period reported is
+            // always one a lockstep run can check.
+            p.max(st.observe_period())
+        }
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
     let high = a
@@ -361,6 +418,10 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     );
 
 
+    let progs = a.prog.load()?;
+    if !progs.is_empty() {
+        return run_cpu_programs(a, prep, cfg, apply, &hold, &progs);
+    }
     let gate_trace = if a.compare_gate_level {
         let mut g = sim::redstone::PostPnrSim::new(
             &prep.nl,
@@ -403,6 +464,10 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                     "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
                     ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
                 );
+                if ls.watch_enabled() {
+                    ls.finish_watch();
+                    println!("lockstep settle summary: {:?}", ls.settle_summary);
+                }
                 diverged |= ls.wrong_cycles > 0;
                 r
             }
@@ -441,8 +506,150 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         }
     }
     if report.pass() && !diverged {
-        hold_verdict(&hold)?;
+        hold_verdict(&prep.nl, &hold)?;
         println!("CHECK PASS: incrementing write sequence verified");
+        Ok(())
+    } else {
+        println!("CHECK FAIL");
+        std::process::exit(1);
+    }
+}
+
+/// Deliberate physical defects (--break-net / --break-cell).
+fn break_positions(
+    a: &CpuMcArgs,
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    routing: &router::RoutingResult,
+) -> Result<Vec<celllib::Pos3>> {
+    let mut hit = Vec::new();
+    if let Some(n) = a.break_net {
+        let w = routing
+            .wires
+            .iter()
+            .filter(|w| w.net_id == n)
+            .max_by_key(|w| w.path.len())
+            .ok_or_else(|| anyhow::anyhow!("net {} has no wire", n))?;
+        hit.push(w.path[w.path.len() / 2]);
+    }
+    if let Some(id) = a.break_cell {
+        let c = nl.cells.iter().find(|c| c.id == id);
+        let c = c.ok_or_else(|| anyhow::anyhow!("no cell {}", id))?;
+        let p0 = pl.cell_positions[&id];
+        let d = lib.get(&c.cell_type).unwrap();
+        let t = d.blocks.iter().find(|b| b.block.contains("torch"));
+        let t = t.ok_or_else(|| anyhow::anyhow!("cell {} ({}) has no torch", id, c.cell_type))?;
+        println!("FAULT INJECTED: cell {} {} {}", id, c.cell_type, c.name);
+        hit.push(p0 + t.pos);
+    }
+    Ok(hit)
+}
+
+/// Loaded programs inside MCHPRS: every program must reach its verdict, and
+/// the bus trace (and with --lockstep every pin) must equal gate level.
+fn run_cpu_programs(
+    a: &CpuMcArgs,
+    prep: McPrep,
+    cfg: ClockCfg,
+    apply: u32,
+    hold: &sim::hold::HoldReport,
+    progs: &[sim::cpu_program::Program],
+) -> Result<()> {
+    use mchprs_world::World;
+    let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
+    let mut first = Some(mc);
+    let new_gate =
+        || sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing);
+    let breaks = break_positions(a, &nl, &celllib, &placement, &routing)?;
+    let gate_reports = if a.compare_gate_level {
+        let mut g = new_gate()?;
+        println!("-- gate level");
+        Some(a.prog.run_all(&mut cpu_harness::GatePort(&mut g), progs, a.reset_cycles)?)
+    } else {
+        None
+    };
+    let mut periods = a.sweep_rt.clone();
+    if periods.is_empty() {
+        periods.push(cfg.period);
+    }
+    let mut ok_all = true;
+    for period in periods {
+        let high = cfg.high.min(period - 1);
+        let cfg = ClockCfg { period, high, in_lead: period.saturating_sub(apply) };
+        println!("-- mchprs, period {} rt high {} rt", period, high);
+        let mut mc = match first.take() {
+            Some(m) => m,
+            None => sim::mc::McSim::load(&schem)?,
+        };
+        for p in &breaks {
+            let o = sim::mc::PASTE_ORIGIN;
+            let at = mchprs_blocks::BlockPos::new(
+                p.x - origin.x + o.0,
+                p.y - origin.y + o.1,
+                p.z - origin.z + o.2,
+            );
+            println!("FAULT INJECTED: removed {:?} at {:?}", mc.world.get_block(at), p);
+            mc.world.set_block(at, mchprs_blocks::blocks::Block::Air);
+        }
+        let mut eng = Engine::new(mc, parse_backend(&a.clk.backend)?)?;
+        let t0 = std::time::Instant::now();
+        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
+        port.const_outputs = clocked::const_output_bits(&nl);
+        let mut ok = true;
+        let reports = match a.lockstep {
+            Some(n) => {
+                let pins =
+                    sim::lockstep::PinMap::build(&nl, &celllib, &placement, &routing, origin);
+                let mut ls = sim::lockstep::LockstepPort::new(port, new_gate()?, pins, hold, n);
+                let r = a.prog.run_all(&mut ls, progs, a.reset_cycles)?;
+                println!(
+                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
+                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+                );
+                ls.toggle_report(a.prog.toggle_out.as_deref())?;
+                ok &= ls.wrong_cycles == 0;
+                r
+            }
+            None => a.prog.run_all(&mut port, progs, a.reset_cycles)?,
+        };
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "ran {} programs, {} cycles ({} rt) in {:.1}s = {:.0} rt/s",
+            reports.len(),
+            reports.iter().map(|r| r.cycles).sum::<u32>(),
+            eng.now,
+            secs,
+            eng.now as f64 / secs.max(1e-9)
+        );
+        if let Some(gr) = &gate_reports {
+            let mut same = 0;
+            for ((g, m), p) in gr.iter().zip(&reports).zip(progs) {
+                if g.trace == m.trace && g.verdict == m.verdict {
+                    same += 1;
+                } else {
+                    let n = g.trace.iter().zip(&m.trace).position(|(x, y)| x != y);
+                    println!("gate-level compare: {} FIRST DIVERGENCE at cycle {:?}", p.name, n);
+                    ok = false;
+                }
+            }
+            println!("gate-level compare: {} of {} bus traces equal", same, progs.len());
+        }
+        let pass =
+            reports.iter().filter(|r| r.verdict == sim::cpu_program::Verdict::Pass).count();
+        ok &= pass == progs.len();
+        println!(
+            "PERIOD {} rt: {} of {} programs pass; {}",
+            period,
+            pass,
+            progs.len(),
+            if ok { "OK" } else { "FAIL" }
+        );
+        ok_all &= ok;
+    }
+    if ok_all {
+        hold_verdict(&nl, hold)?;
+        println!("CHECK PASS: {} programs", progs.len());
         Ok(())
     } else {
         println!("CHECK FAIL");

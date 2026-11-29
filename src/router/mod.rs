@@ -2263,6 +2263,7 @@ fn route_guarded(
         &top_level_ports,
         &spine_nets,
         config,
+        &|rt| crate::sim::timing::Graph::build(netlist, celllib, placement, rt),
     );
     wires.extend(pad_only.iter().map(|ne| Wire { net_id: ne.net_id, path: vec![ne.source] }));
 
@@ -2647,6 +2648,12 @@ fn route_net<G: GridView>(
     (all_ok, victims)
 }
 
+/// AGNI_TIMING_ROUTE=1: after a complete route, re-route the nets on the worst
+/// setup paths with their critical sinks first (repair.rs `timing_pass`).
+fn timing_route() -> bool {
+    std::env::var("AGNI_TIMING_ROUTE").map(|v| v == "1").unwrap_or(false)
+}
+
 /// Post-process one freshly found branch path against the net's tree state:
 /// start strength, repeater plan (with tree context), per-cell strengths and
 /// the seed list for later branches. Shared by `route_net` and the spine
@@ -2895,6 +2902,7 @@ fn route_with_negotiation(
     top_level_ports: &HashSet<Pos3>,
     spine_nets: &HashSet<NetId>,
     config: &RouterConfig,
+    timing: &dyn Fn(&RoutingResult) -> crate::sim::timing::Graph,
 ) -> (Vec<Wire>, Vec<RepeaterPlacement>, RoutingStats, Vec<String>) {
     use std::collections::VecDeque;
 
@@ -3126,6 +3134,22 @@ fn route_with_negotiation(
             bounded_fallback,
         );
         queue.retain(|&i| !fully_routed[i]);
+        if timing_route() && fully_routed.iter().all(|&f| f) {
+            let (wires, repeaters, stats) = finalize(net_endpoints, &routes, &fully_routed);
+            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new() };
+            let g = timing(&rt);
+            repair::timing_pass(
+                grid,
+                astar,
+                net_endpoints,
+                &index_by_net,
+                top_level_ports,
+                config,
+                &mut routes,
+                bounded_fallback,
+                g,
+            );
+        }
     }
 
     // freeze mega-trees (clock/reset): evicting them thrashes the chip

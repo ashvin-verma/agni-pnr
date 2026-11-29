@@ -399,13 +399,23 @@ is CHECK PASS over 1100 cycles in MCHPRS, all pins equal to gate level.
 
 ## Reliable large-design flow (2026-11-25)
 
-Above `celllib::LARGE_DESIGN_NETS` (2000 nets) these are defaults, no env needed:
+Above `celllib::LARGE_DESIGN_NETS` (500 nets since 2026-11-29; was 2000) these are defaults, no env needed:
 falling-edge-launch DFF (`CellLibrary::for_netlist`, `AGNI_DFF=classic|fall` forces),
 tiered sink repair (`AGNI_SINK_REPAIR`, `src/router/repair.rs` `TIERS`), strict own-cell
 contact rule (`AGNI_STRICT_HAZARD`), router invariant check (`AGNI_CHECK=0` off) and DRC
 (`AGNI_DRC=0` off). HARD DRC, router violations, hold violations and any lockstep mismatch
-make sim-cpu-mc fail with exit 1. (`$_DFFE_PP_` has no falling-launch variant: large designs
-using it will usually fail hold sign-off.)
+make sim-cpu-mc fail with exit 1. `$_DFFE_PP_` also launches on the fall (`dffe_fall`, 9x10,
+pins E/C/D at x 0/4/8: at pitch 2 the C pin was walled in and SERV failed 1 net).
+
+## Second designs: SERV and SHA-256 (2026-11-29)
+
+`examples/serv` (olofk/serv, enable-flop heavy, 5.3k cells) and `examples/sha256` (secworks,
+12.9k cells): unmodified RTL, self-checking testbenches, synthesis settings and provenance in
+each folder. Both pass on defaults (0 failed, 0 router/HARD DRC/hold violations, every pin
+equal to gate level each cycle in MCHPRS) on gpl seeds 1-3; `sim-mc-lockstep` is the
+full-pin lockstep for any clocked `.tv` design. The small-design path broke on fifo probes
+of 615-1873 nets, hence the 500-net threshold; 80-500 nets is unmeasured. GPU gpl is not
+bit-reproducible at a fixed seed.
 
 - Most sinks that "had no path" were not blocked: the one-state-per-cell search had pruned
   the legal path. Full-state retry plus branch-wise ripping of big nets fixes nearly all;
@@ -413,3 +423,48 @@ using it will usually fail hold sign-off.)
 - Repair budgets are search pops, not seconds; `route state hash` in the log identifies a route.
 - ERC.LOOP.3: a routed wire may not touch the cell dust behind its own pin (latched clock pin;
   CHECK PASS on the bus hid it, only lockstep showed it).
+
+## CPU instruction tests (tools/isa)
+
+`sim-cpu` / `sim-cpu-mc` take `--program a.elf,b.hex,...` (reset before each; `--mem-words`,
+`--wait-states N|rand:MAX:SEED`, `--mem-alias`, `--max-cycles`, `--trace-dir`, `--toggle-out`).
+Protocol in `src/sim/cpu_program.rs`: store 123456789 to 0x20000000 = pass, any store to 0x24000000
+arms "must end in trap"; a sibling `.exp` file (from the ISS) is the exact expected store sequence.
+- `python tools/isa/build.py OUT PICORV32 [n_random]` builds images (rustc riscv32i target + ISS),
+  `tools/isa/run.py EXE OUT PICORV32 NETLIST RESULTS [waits] [groups]` runs RTL and gate level and
+  compares them cycle by cycle.
+- `sim-cpu --faults N [--fault-drop] [--fault-out f]`: 64-lane gate-level fault injection
+  (`src/sim/fault.rs`, N=0 = all). `sim-cpu-mc --break-net/--break-cell` removes a block in-world;
+  `--sweep-rt a,b,c` repeats the programs at other periods.
+- picorv32 leaves the ISA text in three places (RTL, gate and MCHPRS agree): a misaligned store
+  reaches the bus before the halt, FENCE with rd != 0 writes rd, rdinstret counts itself.
+- Period on s11 (route 630255c4b951ef3e): STA raw 1294 rt is not lockstep clean. At 1300 and 1340 rt
+  one MUX.B pin (net 10356, a 1031-block wire) is late in d_bltu, though programs still pass.
+  1400 rt is clean on all 105 dir+alias+trap programs. Not STA optimism: the late pin feeds a
+  late-clocked flop through a hold mux (see Clock speed below); the period with lockstep uses `observe_period`.
+
+## Clock speed (2026-11-25)
+
+Period = (reg2reg + clock high) x 1.25. Both parts were cut on picorv32:
+
+- **High time from hold analysis** (`sim/hold.rs`, `hold_plan` in `clocked_cmds.rs`): the smallest
+  high with min-path hold slack >= `--hold-margin-rt` (16) at 1 rt per gate: 65-89 rt instead of
+  skew + 8 = ~450. The input delay is bounded the same way. The report prints the true worst slack.
+- **Timing-driven placement** (`tools/gpl/gpl.py --timing-w 1 --timing-span 0.2`, default; 0 = off):
+  placement STA every 10 iterations, critical driver->sink distances added to the objective.
+  reg2reg 840 -> ~520 at +0-1% HPWL. Two chip-spanning register-select nets were the whole problem.
+- **Timing re-route** (`AGNI_TIMING_ROUTE=1`, off; +4-6 min): after a complete route, nets on the
+  worst paths are ripped and re-routed critical sinks first (`repair.rs timing_pass`); transactional.
+- `AGNI_CLOCK_SPINE=1` loses on timing-driven placements: t11 1235 vs 717 rt, t12 1194 vs 738 (skew 477-492
+  vs 426-435; insertion delay ~200 pushes the hold-planned high from 69-89 to 197-205). Keep it off.
+- `AGNI_TIMING=N` prints the N worst endpoints split into skew / gates / wire, and period floors.
+- After this, zero skew would make the period LONGER (placement uses the skew); wire is near dist/16.
+- `--lockstep` compares every pin 1 rt before the edge, so it also needs every pin settled by then
+  (`observe_period`); late-clocked flops may legally be fed after the next edge.
+- STA delays are not optimistic: measured clock arrival = STA for all 1601 flops (chip-long wires),
+  and every combinational cell's measured per-input delay <= its `delay_ticks` (test
+  `comb_cell_delays_vs_model`). Lockstep failures between raw STA and `observe_period` are pins that
+  are late at the global sample but feed a late-clocked flop through a hold mux (t11: NAND 7361 ->
+  MUX 7362.B -> DFF 11196; s11: NAND 8691 -> MUX 8692.B -> DFF 11178). `AGNI_LOCKSTEP_SETTLE=1`
+  follows such pins: t11 at 670 rt had 98 late pins over 49 cycles, all settled by rise+3,
+  0 D pins wrong, 0 cycles with a wrong flop Q, bus equal; at 737 rt (`observe_period`) lockstep clean.
