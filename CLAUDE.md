@@ -428,3 +428,6 @@ arms "must end in trap"; a sibling `.exp` file (from the ISS) is the exact expec
   `--sweep-rt a,b,c` repeats the programs at other periods.
 - picorv32 leaves the ISA text in three places (RTL, gate and MCHPRS agree): a misaligned store
   reaches the bus before the halt, FENCE with rd != 0 writes rd, rdinstret counts itself.
+- Period on s11 (route 630255c4b951ef3e): STA raw 1294 rt is not lockstep clean. At 1300 and 1340 rt
+  one MUX.B pin (net 10356, a 1031-block wire) is late in d_bltu, though programs still pass.
+  1400 rt is clean on all 105 dir+alias+trap programs. The STA bound is about 4-8% optimistic.
