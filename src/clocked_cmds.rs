@@ -395,8 +395,10 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         (None, true) => {
             let p = (st.suggested_cpu_period(apply) as f64 * a.clk.sta_margin).ceil() as u32;
             println!("STA: period with margin {}; every pin settled before the next edge from {}", p, st.observe_period());
-            // lockstep compares all pins at one instant per cycle
-            if a.lockstep.is_some() { p.max(st.observe_period()) } else { p }
+            // Lockstep compares all pins at one instant per cycle, so it needs every pin
+            // settled. Use the same bound without lockstep, so the period reported is
+            // always one a lockstep run can check.
+            p.max(st.observe_period())
         }
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
