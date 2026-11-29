@@ -2,7 +2,7 @@
 //! gate-level model, every clock cycle from the start of reset.
 
 use super::clocked::{Engine, McCpuPort};
-use super::cpu_harness::{BusSample, CpuPort, GatePort};
+use super::cpu_harness::{BusSample, CpuPort, GatePort, PinPort};
 use super::mc::PASTE_ORIGIN;
 use super::redstone::PostPnrSim;
 use crate::celllib::{CellLibrary, PortDirection, Pos3};
@@ -395,12 +395,28 @@ impl CpuPort for LockstepPort<'_> {
     }
     fn clock_edge(&mut self) -> Result<()> {
         self.compare()?;
-        GatePort(&mut self.gate).clock_edge()?;
+        CpuPort::clock_edge(&mut GatePort(&mut self.gate))?;
         if self.verbose_left > 0 {
             self.trace_edge()?;
         }
-        self.mc.clock_edge()?;
+        CpuPort::clock_edge(&mut self.mc)?;
         self.abs_cycle += 1;
         Ok(())
+    }
+}
+
+impl PinPort for LockstepPort<'_> {
+    fn apply(&mut self, inputs: &[(&str, usize, u32)]) -> Result<()> {
+        self.compared = false;
+        GatePort(&mut self.gate).apply(inputs)?;
+        self.mc.apply(inputs)
+    }
+    fn read(&mut self, name: &str, width: usize) -> Result<u32> {
+        let v = self.mc.read(name, width)?;
+        self.compare()?;
+        Ok(v)
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        CpuPort::clock_edge(self)
     }
 }

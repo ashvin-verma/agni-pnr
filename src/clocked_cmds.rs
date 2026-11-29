@@ -83,6 +83,17 @@ pub struct CpuMcArgs {
     pub lockstep: Option<usize>,
     #[arg(long)]
     pub anneal: bool,
+    /// Wishbone bus model (two masters, LiteX VexRiscv port names) running
+    /// this word image instead of the picorv32 harness; needs --wb-expect.
+    /// --cycles is then the cycle limit.
+    #[arg(long)]
+    pub wb_program: Option<PathBuf>,
+    /// Expected RESULT store sequence for --wb-program
+    #[arg(long)]
+    pub wb_expect: Option<PathBuf>,
+    /// Write the bus transaction trace (examples/vexriscv/tb.v format)
+    #[arg(long)]
+    pub trace_out: Option<PathBuf>,
 }
 
 struct McPrep {
@@ -203,6 +214,94 @@ fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> 
         h.violating[0].slack,
         dffe
     )
+}
+
+/// Print a Wishbone run's verdict; optionally save its trace.
+pub fn wb_verdict(r: &sim::wishbone_harness::WbReport, trace_out: Option<&Path>) -> Result<()> {
+    println!(
+        "wishbone: {} cycles, {} results, {}",
+        r.cycles,
+        r.results,
+        r.fail.as_deref().unwrap_or("PASS")
+    );
+    if let Some(p) = trace_out {
+        std::fs::write(p, r.log.join("
+") + "
+")?;
+    }
+    Ok(())
+}
+
+fn run_wb_mc(
+    a: &CpuMcArgs,
+    prep: McPrep,
+    hold: &sim::hold::HoldReport,
+    hex: &Path,
+    cfg: ClockCfg,
+    apply: u32,
+) -> Result<()> {
+    use sim::wishbone_harness as wb;
+    let exp = a.wb_expect.as_ref().ok_or_else(|| anyhow::anyhow!("--wb-program needs --wb-expect"))?;
+    let prog = wb::Program::load(hex, exp)?;
+    let mut diverged = false;
+    let gate_trace = if a.compare_gate_level {
+        let mut g = sim::redstone::PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?;
+        let (r, t) = wb::run(&mut cpu_harness::GatePort(&mut g), &prog, a.reset_cycles, a.cycles)?;
+        print!("gate-level (routed) ");
+        wb_verdict(&r, None)?;
+        Some(t)
+    } else {
+        None
+    };
+    let backend = parse_backend(&a.clk.backend)?;
+    let mut eng = Engine::new(prep.mc, backend)?;
+    let t0 = std::time::Instant::now();
+    let (report, trace) = {
+        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
+        port.const_outputs = clocked::const_output_bits(&prep.nl);
+        match a.lockstep {
+            Some(n) => {
+                let gate = sim::redstone::PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?;
+                let pins = sim::lockstep::PinMap::build(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, prep.origin);
+                let mut ls = sim::lockstep::LockstepPort::new(port, gate, pins, hold, n);
+                let r = wb::run(&mut ls, &prog, a.reset_cycles, a.cycles)?;
+                println!(
+                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
+                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+                );
+                diverged |= ls.wrong_cycles > 0;
+                r
+            }
+            None => wb::run(&mut port, &prog, a.reset_cycles, a.cycles)?,
+        }
+    };
+    let secs = t0.elapsed().as_secs_f64();
+    println!("ran {} rt ({:?}) in {:.2}s = {:.0} rt/s", eng.now, backend, secs, eng.now as f64 / secs.max(1e-9));
+    print!("MCHPRS ");
+    wb_verdict(&report, a.trace_out.as_deref())?;
+    if let Some(gt) = gate_trace {
+        match (0..gt.len().min(trace.len())).find(|&i| gt[i] != trace[i]) {
+            Some(i) => {
+                diverged = true;
+                println!("gate-level compare: FIRST DIVERGENCE at cycle {}", i);
+                println!("  gate:   {:x?}", gt[i]);
+                println!("  mchprs: {:x?}", trace[i]);
+            }
+            None if gt.len() != trace.len() => {
+                diverged = true;
+                println!("gate-level compare: trace lengths differ ({} vs {})", gt.len(), trace.len());
+            }
+            None => println!("gate-level compare: all {} cycles match", gt.len()),
+        }
+    }
+    if report.pass() && !diverged {
+        hold_verdict(&prep.nl, hold)?;
+        println!("CHECK PASS: wishbone program verified");
+        Ok(())
+    } else {
+        println!("CHECK FAIL");
+        std::process::exit(1);
+    }
 }
 
 fn parse_backend(s: &str) -> Result<Backend> {
@@ -366,6 +465,9 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         "clock: period={} rt high={} rt apply_delay={} rt",
         period, high, apply
     );
+    if let Some(hex) = &a.wb_program {
+        return run_wb_mc(a, prep, &hold, hex, cfg, apply);
+    }
 
 
     let gate_trace = if a.compare_gate_level {

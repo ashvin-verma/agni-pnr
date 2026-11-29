@@ -907,6 +907,24 @@ impl CpuPort for McCpuPort<'_> {
     }
 }
 
+impl super::cpu_harness::PinPort for McCpuPort<'_> {
+    fn apply(&mut self, inputs: &[(&str, usize, u32)]) -> Result<()> {
+        let t = self.edge(self.cycle) - self.period + self.apply_delay;
+        self.eng.advance_to(t)?;
+        for &(name, width, v) in inputs {
+            self.set_bus(name, width, v)?;
+        }
+        Ok(())
+    }
+    fn read(&mut self, name: &str, width: usize) -> Result<u32> {
+        self.to_sample()?;
+        self.get_bus(name, width)
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        CpuPort::clock_edge(self)
+    }
+}
+
 /// Output-port bits tied to a constant in the netlist (never routed).
 pub fn const_output_bits(nl: &Netlist) -> HashMap<String, bool> {
     let mut m = HashMap::new();

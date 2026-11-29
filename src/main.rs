@@ -121,6 +121,19 @@ enum Commands {
         /// Use simulated annealing placer (when not --ideal)
         #[arg(long)]
         anneal: bool,
+
+        /// Wishbone bus model (LiteX VexRiscv ports) running this word image;
+        /// --cycles is then the cycle limit
+        #[arg(long)]
+        wb_program: Option<PathBuf>,
+
+        /// Expected RESULT store sequence for --wb-program
+        #[arg(long)]
+        wb_expect: Option<PathBuf>,
+
+        /// Write the bus transaction trace (examples/vexriscv/tb.v format)
+        #[arg(long)]
+        trace_out: Option<PathBuf>,
     },
     /// Run test vectors against the design inside MCHPRS (ground truth)
     SimMc {
@@ -214,6 +227,9 @@ fn main() -> Result<()> {
             cycles,
             ideal,
             anneal,
+            wb_program,
+            wb_expect,
+            trace_out,
         }) => {
             let cli = Cli {
                 anneal,
@@ -221,7 +237,8 @@ fn main() -> Result<()> {
                 netlist: None,
                 ..cli
             };
-            run_sim_cpu(&netlist, reset_cycles, cycles, ideal, &cli)
+            let wb = wb_program.map(|h| (h, wb_expect, trace_out));
+            run_sim_cpu(&netlist, reset_cycles, cycles, ideal, wb, &cli)
         }
         Some(Commands::SimMc {
             netlist,
@@ -598,6 +615,7 @@ fn run_sim_cpu(
     reset_cycles: u32,
     cycles: u32,
     ideal: bool,
+    wb: Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)>,
     cli: &Cli,
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
@@ -623,6 +641,25 @@ fn run_sim_cpu(
         sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing)?
     };
 
+    if let Some((hex, exp, trace_out)) = wb {
+        let exp = exp.ok_or_else(|| anyhow::anyhow!("--wb-program needs --wb-expect"))?;
+        let prog = sim::wishbone_harness::Program::load(&hex, &exp)?;
+        let t0 = std::time::Instant::now();
+        let (r, _) = sim::wishbone_harness::run(
+            &mut sim::cpu_harness::GatePort(&mut cpu_sim),
+            &prog,
+            reset_cycles,
+            cycles,
+        )?;
+        println!("sim {:.1}s", t0.elapsed().as_secs_f64());
+        clocked_cmds::wb_verdict(&r, trace_out.as_deref())?;
+        if r.pass() {
+            println!("CHECK PASS: wishbone program verified");
+            return Ok(());
+        }
+        println!("CHECK FAIL");
+        std::process::exit(1);
+    }
     let report = sim::cpu_harness::run(&mut cpu_sim, reset_cycles, cycles)?;
     println!(
         "ran {} cycles, {} writes to 0x3fc, trap={}",

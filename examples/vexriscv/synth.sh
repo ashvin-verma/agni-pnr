@@ -10,12 +10,13 @@
 # Fails if any cell outside {NOT AND NAND OR NOR XOR MUX DFF_P} survives.
 set -e
 V=$1; O=$2; MODE=${3:-map}
-H=$(cd "$(dirname "$0")" && pwd)
+H=$(cygpath -m "$(cd "$(dirname "$0")" && pwd)")
 export PATH=/c/Users/ashvi/oss-cad-suite/bin:/c/Users/ashvi/oss-cad-suite/lib:$PATH
 MAX_MEM_BITS=${MAX_MEM_BITS:-4096}
-mkdir -p "$O"
+mkdir -p "$O"; O=$(cygpath -m "$(cd "$O" && pwd)")
 bits=$(yosys -q -p "read_verilog $H/upstream/$V.v; hierarchy -top VexRiscv; proc; flatten; memory -nomap; select t:\$mem_v2; tee -q -o $O/${V}_membits.txt dump" >/dev/null; \
   awk '/cell \$mem_v2/{c=1} c&&/parameter .WIDTH /{w=$3} c&&/parameter .SIZE /{s=$3} /^ *end$/&&c{if(w&&s)print w*s; c=0;w=0;s=0}' "$O/${V}_membits.txt")
+[ -n "$bits" ] || { echo "ERROR: memory scan failed" >&2; exit 2; }
 echo "memories (bits each): $(echo $bits | tr '\n' ' ')"
 if [ "$MODE" = map ]; then
   for b in $bits; do

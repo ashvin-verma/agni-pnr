@@ -7,6 +7,7 @@ pub mod mc;
 mod prim_tests;
 pub mod rcon;
 pub mod redstone;
+pub mod wishbone_harness;
 
 use crate::celllib::Pos3;
 use crate::netlist::{Netlist, PortDir};

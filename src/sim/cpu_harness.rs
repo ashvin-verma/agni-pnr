@@ -58,6 +58,16 @@ pub trait CpuPort {
     fn clock_edge(&mut self) -> Result<()>;
 }
 
+/// CPU-neutral pin interface for bus models other than picorv32's (see
+/// `wishbone_harness`). Per cycle: `apply` (inputs for this cycle) ->
+/// `read` (pre-edge outputs, any number) -> `clock_edge`. Multi-bit names
+/// are `name[i]`, as in the netlist ports.
+pub trait PinPort {
+    fn apply(&mut self, inputs: &[(&str, usize, u32)]) -> Result<()>;
+    fn read(&mut self, name: &str, width: usize) -> Result<u32>;
+    fn clock_edge(&mut self) -> Result<()>;
+}
+
 /// Zero-delay gate-level backend (PostPnrSim).
 pub struct GatePort<'a>(pub &'a mut PostPnrSim);
 
@@ -109,6 +119,28 @@ impl CpuPort for GatePort<'_> {
             wstrb: read_bus(self.0, "mem_wstrb", 4),
             trap: read_bus(self.0, "trap", 1) != 0,
         })
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        self.0.step_clock("clk")
+    }
+}
+
+impl PinPort for GatePort<'_> {
+    fn apply(&mut self, inputs: &[(&str, usize, u32)]) -> Result<()> {
+        for &(name, width, v) in inputs {
+            set_bus(self.0, name, width, v)?;
+        }
+        self.0.propagate();
+        Ok(())
+    }
+    fn read(&mut self, name: &str, width: usize) -> Result<u32> {
+        for bit in 0..width {
+            let n = if width > 1 { format!("{}[{}]", name, bit) } else { name.to_string() };
+            if self.0.read_output(&n).is_none() {
+                bail!("harness: unknown output bit '{}'", n);
+            }
+        }
+        Ok(read_bus(self.0, name, width))
     }
     fn clock_edge(&mut self) -> Result<()> {
         self.0.step_clock("clk")
