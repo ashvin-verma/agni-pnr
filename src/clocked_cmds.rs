@@ -462,6 +462,10 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                     "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
                     ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
                 );
+                if ls.watch_enabled() {
+                    ls.finish_watch();
+                    println!("lockstep settle summary: {:?}", ls.settle_summary);
+                }
                 diverged |= ls.wrong_cycles > 0;
                 r
             }
