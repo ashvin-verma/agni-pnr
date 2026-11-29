@@ -448,3 +448,10 @@ Period = (reg2reg + clock high) x 1.25. Both parts were cut on picorv32:
 - After this, zero skew would make the period LONGER (placement uses the skew); wire is near dist/16.
 - `--lockstep` compares every pin 1 rt before the edge, so it also needs every pin settled by then
   (`observe_period`); late-clocked flops may legally be fed after the next edge.
+- STA delays are not optimistic: measured clock arrival = STA for all 1601 flops (chip-long wires),
+  and every combinational cell's measured per-input delay <= its `delay_ticks` (test
+  `comb_cell_delays_vs_model`). Lockstep failures between raw STA and `observe_period` are pins that
+  are late at the global sample but feed a late-clocked flop through a hold mux (t11: NAND 7361 ->
+  MUX 7362.B -> DFF 11196; s11: NAND 8691 -> MUX 8692.B -> DFF 11178). `AGNI_LOCKSTEP_SETTLE=1`
+  follows such pins: t11 at 670 rt had 98 late pins over 49 cycles, all settled by rise+3,
+  0 D pins wrong, 0 cycles with a wrong flop Q, bus equal; at 737 rt (`observe_period`) lockstep clean.
