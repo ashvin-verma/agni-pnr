@@ -1,0 +1,35 @@
+# Phase-1 memory-macro library for memory_libmap (examples/memmacro/check.sh).
+# The register-file entries are what VexRiscv/picorv32 need; RAM9/RAM6 cover VexRiscv_Lite I$.
+# Register-file macro: 1 sync write port, 2 read ports (sync or async).
+ram block $__AGNI_RF_SR_ {
+  abits 5;
+  widths 32 global;
+  cost 1;
+  init none;
+  port sw "W" { clock posedge; }
+  port sr "R1" "R2" { clock posedge; rden; }
+}
+ram distributed $__AGNI_RF_AR_ {
+  abits 5;
+  widths 32 global;
+  cost 1;
+  init none;
+  port sw "W" { clock posedge; }
+  port ar "R1" "R2" { }
+}
+ram block $__AGNI_RAM9_ {
+  abits 9;
+  widths 32 global;
+  cost 64;
+  init none;
+  port sw "W" { clock posedge; }
+  port sr "R" { clock posedge; rden; }
+}
+ram block $__AGNI_RAM6_ {
+  abits 6;
+  widths 32 global;
+  cost 8;
+  init none;
+  port sw "W" { clock posedge; }
+  port sr "R" { clock posedge; rden; }
+}
