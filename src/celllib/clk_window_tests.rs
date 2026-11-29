@@ -107,3 +107,58 @@ fn fall_min_pulse_widths() {
     assert!(works(&def, MIN_HIGH, MIN_LOW, MIN_HIGH, 4, 4, HOLD + 8), "both minimal");
     assert!(!works(&def, 20, 40, 20, 3, 3, 8), "clk->Q is not below 4");
 }
+
+/// Measured input->output delay of every combinational cell, per input and
+/// per transition (all assignments of the other inputs), against the
+/// `delay_ticks` that STA uses. STA is optimistic wherever measured > model.
+#[test]
+fn comb_cell_delays_vs_model() {
+    let lib = CellLibrary::with_alternates(false, false);
+    let mut names: Vec<&String> = lib.cells.keys().collect();
+    names.sort();
+    let mut bad = Vec::new();
+    for name in names {
+        let def = &lib.cells[name];
+        if name.contains("DFF") || name.contains("LATCH") || name.contains("SR") {
+            continue;
+        }
+        let ins: Vec<String> =
+            def.ports.iter().filter(|p| p.direction == PortDirection::Input).map(|p| p.name.clone()).collect();
+        let outs: Vec<String> =
+            def.ports.iter().filter(|p| p.direction == PortDirection::Output).map(|p| p.name.clone()).collect();
+        if ins.is_empty() || outs.is_empty() || ins.len() > 5 {
+            continue;
+        }
+        let mut s = sim_of(def);
+        let mut per = Vec::new();
+        for (i, pin) in ins.iter().enumerate() {
+            let mut worst = 0;
+            for m in 0..(1u32 << ins.len()) {
+                for (j, q) in ins.iter().enumerate() {
+                    s.set_input(q, m >> j & 1 == 1).unwrap();
+                }
+                s.settle(200);
+                let before: Vec<u8> = outs.iter().map(|o| s.read_output(o).unwrap()).collect();
+                s.set_input(pin, m >> i & 1 == 0).unwrap();
+                let mut last = 0;
+                let mut prev = before.clone();
+                for t in 1..=60 {
+                    s.tick();
+                    let now: Vec<u8> = outs.iter().map(|o| s.read_output(o).unwrap()).collect();
+                    if now.iter().map(|&v| v > 0).ne(prev.iter().map(|&v| v > 0)) {
+                        last = t;
+                    }
+                    prev = now;
+                }
+                worst = worst.max(last);
+            }
+            per.push(format!("{}={}", pin, worst));
+            if worst > def.delay_ticks as i32 {
+                bad.push(format!("{}.{}: {} > model {}", name, pin, worst, def.delay_ticks));
+            }
+        }
+        println!("cell delay {} model {}: {}", name, def.delay_ticks, per.join(" "));
+    }
+    println!("cell delay: optimistic {:?}", bad);
+    assert!(bad.is_empty(), "STA cell delays below measured: {:?}", bad);
+}
