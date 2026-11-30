@@ -4,6 +4,9 @@ use std::collections::HashMap;
 pub mod seq;
 mod complex;
 pub mod comparator;
+pub mod mem;
+#[cfg(test)]
+mod mem_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
