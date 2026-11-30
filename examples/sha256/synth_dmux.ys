@@ -1,0 +1,14 @@
+# sha256, enables as D-muxes ($_DFF_P_ only). Run from examples/sha256/.
+# Same recipe as examples/picorv32/synth.ys.
+read_verilog  ../../third_party/sha256_secworks/sha256.v ../../third_party/sha256_secworks/sha256_core.v ../../third_party/sha256_secworks/sha256_k_constants.v ../../third_party/sha256_secworks/sha256_w_mem.v
+synth -top sha256 -flatten -run begin:fine
+techmap -map adff2sdff.v
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX
+opt_clean
+stat
+write_json sha256_synth.json
+write_verilog -noattr sha256_synth.v

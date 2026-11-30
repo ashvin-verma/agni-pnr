@@ -102,6 +102,78 @@ pub(super) fn register(cells: &mut HashMap<String, CellDef>) {
     cells.insert("$_DFFE_PP_".into(), dffe_pos());
 }
 
+/// `$_DFFE_PP_` that captures D and E on the RISING edge and changes Q on
+/// the FALLING edge, the enable counterpart of `dff_fall`: the scheme of
+/// `dffe_pos` plus a third latch on Q. Pins are at pitch 4, as on `dff_fall`:
+/// at `dffe_pos`'s pitch 2 the approach columns of D and E wall in C.
+///
+/// The output latch must be closed exactly while the slave can open, which
+/// is when the slave lock line L = NAND(C, E_m) is low. So its lock is
+/// NOT L, taken from the lock row by the torch at (6,8); no clock wire has
+/// to cross the lock row. L low at t: slave opens t+1 and moves at t+3 or
+/// later; the output latch is locked at t+2.
+pub(super) fn dffe_fall() -> CellDef {
+    let mut blocks = vec![
+        // enable lane x0: E -> master rep (z2) -> E_m (z3) -> NOT E_m
+        wire_at(0, 0, 0),
+        wire_at(0, 0, 1),
+        data_rep(0, 2),
+        wire_at(0, 0, 3),
+        solid_at(0, 0, 4),
+        torch_south_at(0, 0, 5),
+        // clock column x4: cross at z2 feeds both master locks, tail -> NOT C
+        wire_at(4, 0, 0),
+        wire_at(4, 0, 1),
+        wire_at(4, 0, 2),
+        wire_at(3, 0, 2),
+        wire_at(2, 0, 2),
+        lock_rep_from_east(1, 2),
+        wire_at(5, 0, 2),
+        wire_at(6, 0, 2),
+        lock_rep_from_west(7, 2),
+        wire_at(4, 0, 3),
+        solid_at(4, 0, 4),
+        torch_south_at(4, 0, 5),
+        // slave lock (from the lock row z6)
+        lock_rep_from_west(7, 6),
+        // NOT L -> output latch lock
+        wire_at(5, 0, 7),
+        solid_at(5, 0, 8),
+        BlockPlacement {
+            pos: Pos3::new(6, 0, 8),
+            block: "minecraft:redstone_wall_torch[facing=east,lit=true]".into(),
+        },
+        lock_rep_from_west(7, 8),
+        // data lane x8: master z2, slave z6, output latch z8
+        wire_at(8, 0, 0),
+        wire_at(8, 0, 1),
+        data_rep(8, 2),
+        wire_at(8, 0, 3),
+        wire_at(8, 0, 4),
+        wire_at(8, 0, 5),
+        data_rep(8, 6),
+        wire_at(8, 0, 7),
+        data_rep(8, 8),
+        wire_at(8, 0, 9),
+    ];
+    // lock row z6: NOT E_m + NOT C merge
+    blocks.extend((0..=6).map(|x| wire_at(x, 0, 6)));
+    CellDef {
+        name: "$_DFFE_PP_".into(),
+        width: 9,
+        height: 2,
+        depth: 10,
+        delay_ticks: 5,
+        ports: vec![
+            in_port("D", 8, 0),
+            in_port("C", 4, 0),
+            in_port("E", 0, 0),
+            out_port("Q", 8, 9),
+        ],
+        blocks,
+    }
+}
+
 /// Drop-in `$_DFF_P_` that captures D on the RISING edge but changes Q only
 /// on the FALLING edge (`AGNI_DFF=fall`). A third latch, locked while C is
 /// high, follows the slave, so a flop whose clock arrives late can never

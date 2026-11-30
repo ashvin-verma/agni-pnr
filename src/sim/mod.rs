@@ -1,7 +1,10 @@
 pub mod clocked;
 pub mod hold;
+pub mod timing;
 pub mod lockstep;
 pub mod cpu_harness;
+pub mod cpu_program;
+pub mod fault;
 pub mod mc;
 #[cfg(test)]
 mod prim_tests;
@@ -35,6 +38,7 @@ pub struct ProbeReading {
 #[derive(Debug, Clone)]
 pub struct TestVector {
     pub inputs: Vec<(String, bool)>,
+    /// outputs with a specified value ("x" or "-" in the file = don't care)
     pub expected: Vec<(String, bool)>,
 }
 
@@ -356,7 +360,10 @@ pub fn parse_test_vectors(path: &Path) -> Result<Testbench> {
         }
 
         let in_vals: Vec<bool> = parts[0].split_whitespace().map(|s| s != "0").collect();
-        let out_vals: Vec<bool> = parts[1].split_whitespace().map(|s| s != "0").collect();
+        let out_vals: Vec<Option<bool>> = parts[1]
+            .split_whitespace()
+            .map(|s| if matches!(s, "x" | "-") { None } else { Some(s != "0") })
+            .collect();
 
         if in_vals.len() != input_names.len() || out_vals.len() != output_names.len() {
             log::warn!("skipping malformed test vector line: {}", line);
@@ -372,7 +379,7 @@ pub fn parse_test_vectors(path: &Path) -> Result<Testbench> {
             expected: output_names
                 .iter()
                 .zip(out_vals)
-                .map(|(n, v)| (n.clone(), v))
+                .filter_map(|(n, v)| v.map(|v| (n.clone(), v)))
                 .collect(),
         });
     }

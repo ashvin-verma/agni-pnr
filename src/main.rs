@@ -7,6 +7,7 @@ mod netlist;
 mod placer;
 mod router;
 mod sim;
+mod vec_lockstep;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -134,6 +135,22 @@ enum Commands {
         /// Write the bus transaction trace (examples/vexriscv/tb.v format)
         #[arg(long)]
         trace_out: Option<PathBuf>,
+
+        #[command(flatten)]
+        prog: sim::cpu_program::ProgArgs,
+
+        /// Inject this many sampled gate-level faults (0 = all) and report
+        /// which programs catch them (needs --program, implies --ideal)
+        #[arg(long)]
+        faults: Option<usize>,
+
+        /// Stop testing a fault at its first detection
+        #[arg(long)]
+        fault_drop: bool,
+
+        /// Per-fault result file
+        #[arg(long)]
+        fault_out: Option<PathBuf>,
     },
     /// Run test vectors against the design inside MCHPRS (ground truth)
     SimMc {
@@ -156,6 +173,9 @@ enum Commands {
     /// Clocked MCHPRS run (real clock, in-flight sampling, optional
     /// gate-level cycle compare)
     SimMcClocked(clocked_cmds::ClockedArgs),
+    /// Clocked vectors in MCHPRS, every cell pin compared with the
+    /// gate-level model each cycle
+    SimMcLockstep(vec_lockstep::LockstepArgs),
     /// picorv32 bus model driving the routed design inside MCHPRS
     SimCpuMc(clocked_cmds::CpuMcArgs),
     /// Route-only benchmark: parse + place + route, print routing stats, no
@@ -230,6 +250,10 @@ fn main() -> Result<()> {
             wb_program,
             wb_expect,
             trace_out,
+            prog,
+            faults,
+            fault_drop,
+            fault_out,
         }) => {
             let cli = Cli {
                 anneal,
@@ -238,6 +262,11 @@ fn main() -> Result<()> {
                 ..cli
             };
             let wb = wb_program.map(|h| (h, wb_expect, trace_out));
+            if !prog.program.is_empty() {
+                anyhow::ensure!(wb.is_none(), "--program and --wb-program are exclusive");
+                let f = faults.map(|n| (n, fault_drop, fault_out.as_deref()));
+                return run_cpu_programs(&netlist, &prog, reset_cycles, ideal, f, &cli);
+            }
             run_sim_cpu(&netlist, reset_cycles, cycles, ideal, wb, &cli)
         }
         Some(Commands::SimMc {
@@ -257,6 +286,10 @@ fn main() -> Result<()> {
         Some(Commands::SimMcClocked(a)) => {
             let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
             clocked_cmds::run_sim_mc_clocked(&a, &cli)
+        }
+        Some(Commands::SimMcLockstep(a)) => {
+            let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
+            vec_lockstep::run(&a, &cli)
         }
         Some(Commands::SimCpuMc(a)) => {
             let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
@@ -508,7 +541,7 @@ fn drc_enabled(nl: &netlist::Netlist, cli: &Cli) -> bool {
     cli.drc
         || std::env::var("AGNI_DRC")
             .map(|v| v == "1")
-            .unwrap_or(nl.nets.len() > celllib::LARGE_DESIGN_NETS)
+            .unwrap_or(celllib::is_large(nl.nets.len()))
 }
 
 /// Independent sign-off check of the final layout; returns the HARD count.
@@ -637,6 +670,52 @@ pub(crate) fn dump_routes(
         }
     }
     std::fs::write(path, s)?;
+    Ok(())
+}
+
+/// Loaded programs on the gate-level model (plus fault injection).
+fn run_cpu_programs(
+    netlist_path: &std::path::Path,
+    prog: &sim::cpu_program::ProgArgs,
+    reset_cycles: u32,
+    ideal: bool,
+    faults: Option<(usize, bool, Option<&std::path::Path>)>,
+    cli: &Cli,
+) -> Result<()> {
+    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let celllib = celllib::CellLibrary::for_netlist(&nl);
+    let progs = prog.load()?;
+    let mut g = if ideal || faults.is_some() {
+        sim::redstone::PostPnrSim::new_ideal(&nl, &celllib)?
+    } else {
+        let (placement, routing) = do_pnr(&nl, cli)?;
+        sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing)?
+    };
+    if let Some((n, drop, out)) = faults {
+        return sim::fault::campaign(&nl, &g, &progs, prog.cfg(), reset_cycles, n, drop, out);
+    }
+    g.track_toggles();
+    let reports = prog.run_all(&mut sim::cpu_harness::GatePort(&mut g), &progs, reset_cycles)?;
+    let is_flop: std::collections::HashSet<u32> =
+        nl.cells.iter().filter(|c| c.cell_type.contains("DFF")).map(|c| c.id).collect();
+    for (kind, flops) in [("flop outputs", true), ("gate outputs", false)] {
+        let of_kind = |id: &u32| *id != u32::MAX && is_flop.contains(id) == flops;
+        let seen: Vec<(String, u8)> = nl
+            .nets
+            .iter()
+            .filter(|n| n.driver.as_ref().is_some_and(|(id, _)| of_kind(id)))
+            .map(|n| (format!("net {} {}", n.id, n.name.as_deref().unwrap_or("")), g.toggles_of(n.id)))
+            .collect();
+        sim::cpu_program::toggle_summary(kind, &seen, prog.toggle_out.as_deref())?;
+    }
+    let pass = reports.iter().filter(|r| r.verdict == sim::cpu_program::Verdict::Pass).count();
+    let cycles: u32 = reports.iter().map(|r| r.cycles).sum();
+    println!("{} of {} programs pass, {} cycles", pass, progs.len(), cycles);
+    if pass < progs.len() {
+        println!("CHECK FAIL");
+        std::process::exit(1);
+    }
+    println!("CHECK PASS: {} programs", pass);
     Ok(())
 }
 

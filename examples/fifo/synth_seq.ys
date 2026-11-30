@@ -1,0 +1,11 @@
+# fifo size probe: yosys -p 'chparam -set W <w> fifo' is applied by editing the W line (W=2,5,10,12 used; 615/1036/1873/2162 routed nets)
+read_verilog fifo.v
+chparam -set W 10 fifo
+synth -top fifo -flatten -run begin:fine
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFFE_PP_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX
+opt_clean
+write_json fifo_seq_synth.json

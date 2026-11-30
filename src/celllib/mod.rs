@@ -96,12 +96,25 @@ pub struct BlockPlacement {
 /// Designs with more nets than this get the large-design defaults: the
 /// falling-edge-launch flop and, in the router, 2-deep pin stubs, bounded
 /// search windows and sink repair.
-pub const LARGE_DESIGN_NETS: usize = 2000;
+///
+/// Was 2000 (picorv32-era). The small-design path does not scale far past the
+/// suite (largest: 79 nets): fifo probes with 615, 1036 and 1873 nets all
+/// failed it (unrouted nets or >15 min stuck in the hard pass), while the
+/// large defaults route and pass MCHPRS lockstep on them. 500 keeps every
+/// suite design on the small path; 80..500 nets is unmeasured.
+pub const LARGE_DESIGN_NETS: usize = 500;
+
+/// Does a design with `n_nets` nets get the large-design defaults?
+/// AGNI_LARGE_NETS moves the threshold (experiments only).
+pub fn is_large(n_nets: usize) -> bool {
+    let t = std::env::var("AGNI_LARGE_NETS").ok().and_then(|s| s.parse().ok());
+    n_nets > t.unwrap_or(LARGE_DESIGN_NETS)
+}
 
 #[derive(Debug, Clone)]
 pub struct CellLibrary {
     pub cells: HashMap<String, CellDef>,
-    /// `$_DFF_P_` launches Q on the falling clock edge (`AGNI_DFF=fall`)
+    /// `$_DFF_P_` and `$_DFFE_PP_` launch Q on the falling clock edge
     pub dff_fall: bool,
 }
 
@@ -119,12 +132,12 @@ impl CellLibrary {
 
     /// Library for one design: above `LARGE_DESIGN_NETS` nets the clock tree
     /// skew (10..460 rt on picorv32) exceeds every flop-to-flop path, so
-    /// `$_DFF_P_` becomes the falling-edge-launch cell. `AGNI_DFF=classic` /
+    /// the flops become the falling-edge-launch cells. `AGNI_DFF=classic` /
     /// `AGNI_DFF=fall` force either. Smaller designs keep the classic flop;
     /// hold is checked at sign-off either way.
     pub fn for_netlist(nl: &crate::netlist::Netlist) -> Self {
         let mut lib = Self::new();
-        if std::env::var("AGNI_DFF").is_err() && nl.nets.len() > LARGE_DESIGN_NETS {
+        if std::env::var("AGNI_DFF").is_err() && is_large(nl.nets.len()) {
             lib.use_dff_fall();
         }
         lib
@@ -132,6 +145,7 @@ impl CellLibrary {
 
     fn use_dff_fall(&mut self) {
         self.cells.insert("$_DFF_P_".into(), seq::dff_fall());
+        self.cells.insert("$_DFFE_PP_".into(), seq::dffe_fall());
         self.dff_fall = true;
         self.compute_port_models();
     }
@@ -720,6 +734,9 @@ fn probe_cell() -> CellDef {
         blocks: vec![wire_at(0, 0, 0)],
     }
 }
+
+#[cfg(test)]
+mod clk_window_tests;
 
 #[cfg(test)]
 mod strength_tests {

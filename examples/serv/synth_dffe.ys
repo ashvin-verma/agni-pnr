@@ -1,0 +1,13 @@
+# serv_rf_top, enable flops kept ($_DFFE_PP_). Run from examples/serv/.
+# Same recipe as examples/picorv32/synth_seq.ys.
+read_verilog ../../third_party/serv/serv_aligner.v ../../third_party/serv/serv_alu.v ../../third_party/serv/serv_bufreg.v ../../third_party/serv/serv_bufreg2.v ../../third_party/serv/serv_compdec.v ../../third_party/serv/serv_csr.v ../../third_party/serv/serv_ctrl.v ../../third_party/serv/serv_decode.v ../../third_party/serv/serv_immdec.v ../../third_party/serv/serv_mem_if.v ../../third_party/serv/serv_rf_if.v ../../third_party/serv/serv_rf_ram.v ../../third_party/serv/serv_rf_ram_if.v ../../third_party/serv/serv_rf_top.v ../../third_party/serv/serv_state.v ../../third_party/serv/serv_top.v 
+synth -top serv_rf_top -flatten -run begin:fine
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFFE_PP_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX
+opt_clean
+stat
+write_json serv_seq_synth.json
+write_verilog -noattr serv_seq_synth.v

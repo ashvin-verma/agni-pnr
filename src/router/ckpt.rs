@@ -85,7 +85,7 @@ pub(super) fn fingerprint(
     h = fnv(h, init_desc.as_bytes());
     for c in [route_first_n as i64, config.max_iterations as i64, config.routing_layers as i64,
               config.isolation_gap as i64, config.bend_penalty as i64, config.via_penalty as i64,
-              (net_endpoints.len() > 2000) as i64] {
+              crate::celllib::is_large(net_endpoints.len()) as i64] {
         h = fnv(h, &c.to_le_bytes());
     }
     format!(

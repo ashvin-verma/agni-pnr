@@ -1010,6 +1010,185 @@ pub(super) fn run(
     report_left(&cx, grid, astar, routes, fully_routed, &logs);
 }
 
+/// Path length (cells) from the driver along the routed tree.
+fn tree_lengths(source: Pos3, paths: &[RoutedPath]) -> HashMap<Pos3, i32> {
+    let mut len = HashMap::from([(source, 0)]);
+    for p in paths {
+        let base = p.cells.first().and_then(|c| len.get(c)).copied().unwrap_or(0);
+        for (i, c) in p.cells.iter().enumerate() {
+            len.entry(*c).or_insert(base + i as i32);
+        }
+    }
+    len
+}
+
+/// Rip all of `root` and route it again: critical sinks first (farthest
+/// first), each branching only where its whole driver-to-sink path stays
+/// close to the Manhattan distance; then the others as usual.
+fn reroute(
+    cx: &Ctx,
+    t: &mut Txn,
+    astar: &mut AstarScratch,
+    root: usize,
+    crit: &HashSet<Pos3>,
+    ratio: f64,
+    tier: &Tier,
+    max_pops: u64,
+) -> Result<(), Reject> {
+    let pops0 = search_pops();
+    let ne = &cx.nets[root];
+    let all: Vec<usize> = (0..t.paths(ne.net_id).len()).collect();
+    t.rip(cx, ne, &all);
+    t.ripped = 0;
+    let mut sinks = ne.sinks.clone();
+    sinks.sort_by_key(|(s, _)| {
+        let d = manhattan(&ne.source, s) as i64;
+        let c = crit.contains(s);
+        (!c, if c { -d } else { d }, s.x, s.z)
+    });
+    let mut tree = Tree::build(t.j.g, ne, t.paths(ne.net_id));
+    let mut left = Vec::new();
+    for (s, smin) in sinks {
+        if search_pops() - pops0 >= max_pops {
+            return Err(Reject::Budget);
+        }
+        let seeds: Vec<Pos3> = if crit.contains(&s) {
+            let len = tree_lengths(ne.source, t.paths(ne.net_id));
+            let cap = (manhattan(&ne.source, &s) as f64 * ratio) as i32 + 24;
+            let near = |c: &&Pos3| len.get(*c).map_or(false, |l| l + manhattan(c, &s) as i32 <= cap);
+            tree.seeds.iter().filter(near).copied().collect()
+        } else {
+            tree.seeds.clone()
+        };
+        let found = (!seeds.is_empty())
+            .then(|| {
+                route_net_astar(
+                    &mut t.j, astar, ne.net_id, &seeds, &tree.strength_at, &tree.reps, s, smin,
+                    cx.config, None, cx.bounded,
+                )
+            })
+            .flatten();
+        match found {
+            Some((p, _)) => tree = t.commit(ne, p, smin, tree, true),
+            None => left.push((s, smin)),
+        }
+    }
+    for s in left {
+        let used = search_pops() - pops0;
+        if used >= max_pops {
+            return Err(Reject::Budget);
+        }
+        attempt(cx, t, astar, root, s, &HashMap::new(), tier, max_pops - used)?;
+    }
+    Ok(())
+}
+
+fn net_arrivals(net: NetId, paths: &[RoutedPath]) -> HashMap<Pos3, i32> {
+    let rt = RoutingResult {
+        wires: paths.iter().map(|p| Wire { net_id: net, path: p.cells.clone() }).collect(),
+        repeaters: paths.iter().flat_map(|p| p.repeaters.iter().cloned()).collect(),
+        stats: RoutingStats::default(),
+        violations: Vec::new(),
+    };
+    crate::sim::clocked::net_cell_arrivals(&rt).remove(&net).unwrap_or_default()
+}
+
+/// Timing-driven re-route of a complete routing. Every step is a transaction
+/// kept only if all sinks are routed again, the worst setup path does not get
+/// longer and the sum of squared near-critical paths shrinks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn timing_pass(
+    grid: &mut OccupancyGrid,
+    astar: &mut AstarScratch,
+    nets: &[NetEndpoints],
+    index_by_net: &HashMap<NetId, usize>,
+    ports: &HashSet<Pos3>,
+    config: &RouterConfig,
+    routes: &mut HashMap<NetId, Vec<RoutedPath>>,
+    bounded: bool,
+    mut g: crate::sim::timing::Graph,
+) {
+    let envn = |k: &str, d: usize| -> usize { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) };
+    let (tries, rounds) = (envn("AGNI_TR_NETS", 40), envn("AGNI_TR_ROUNDS", 4));
+    let window = envn("AGNI_TR_WINDOW", 15) as i32; // % of the worst path
+    let cfg = Cfg::from_env();
+    let hard_frozen = grid.frozen.clone();
+    let core = pin_core(grid, nets, ports);
+    let cx = Ctx {
+        nets, index_by_net, ports, config, cfg, frozen: hard_frozen.clone(), hard_frozen, core, bounded,
+    };
+    let start = Instant::now();
+    let (t0, _, _) = g.eval(0);
+    let mut tried: HashMap<NetId, usize> = HashMap::new();
+    let (mut ok, mut bad) = (0, BTreeMap::<&'static str, usize>::new());
+    for round in 0..rounds {
+        let mut accepted = 0;
+        for _ in 0..tries {
+            let (worst, _, arcs) = g.eval(0);
+            let floor = worst - worst * window / 100;
+            let cost0 = g.eval(floor).1;
+            // candidate nets by the delay their critical sinks could save
+            let mut by_net: BTreeMap<NetId, (i64, Vec<Pos3>)> = BTreeMap::new();
+            for (&(net, p), &(slack, wire, dist)) in &arcs {
+                let over = wire - dist * 10 / 143 - 4;
+                if worst - slack > floor {
+                    let e = by_net.entry(net).or_default();
+                    e.1.push(p);
+                    e.0 += over.max(0) as i64 * (worst - slack - floor) as i64;
+                }
+            }
+            let cand = by_net
+                .into_iter()
+                .filter(|(n, v)| {
+                    v.0 > 0
+                        && tried.get(n).copied().unwrap_or(0) <= round
+                        && index_by_net.get(n).is_some_and(|i| nets[*i].sinks.len() < 1000)
+                })
+                .max_by_key(|(n, v)| (v.0, std::cmp::Reverse(*n)));
+            let Some((net, (gain, crit))) = cand else { break };
+            *tried.entry(net).or_default() = round + 1;
+            let ni = index_by_net[&net];
+            let crit: HashSet<Pos3> = crit.into_iter().collect();
+            let mut t = Txn::new(grid, routes);
+            let ratio = [1.03, 1.1, 1.0, 1.06][round % 4];
+            let r = reroute(&cx, &mut t, astar, ni, &crit, ratio, &T1, cx.cfg.sink_pops * 4);
+            if let Err(why) = r {
+                *bad.entry(why.label()).or_default() += 1;
+                t.rollback();
+                continue;
+            }
+            let touched: Vec<NetId> = t.saved.keys().copied().collect();
+            for n in &touched {
+                g.set_net(*n, &net_arrivals(*n, t.paths(*n)));
+            }
+            let (w1, cost1, _) = g.eval(floor);
+            // other big nets ripped on the way (the clock) keep their delays
+            let clock = touched.iter().any(|n| nets[index_by_net[n]].sinks.len() >= 1000);
+            if w1 <= worst && cost1 < cost0 && !clock {
+                ok += 1;
+                accepted += 1;
+                log::info!(
+                    "timing route: round {} net {} ({} sinks, {} critical, gain {}): worst {} -> {}, cost {:.0} -> {:.0}, {} nets touched",
+                    round, net, nets[ni].sinks.len(), crit.len(), gain, worst, w1, cost0, cost1, touched.len()
+                );
+            } else {
+                *bad.entry(if clock { "clock" } else { "no gain" }).or_default() += 1;
+                t.rollback();
+                for n in &touched {
+                    g.set_net(*n, &net_arrivals(*n, routes.get(n).map_or(&[][..], |v| v)));
+                }
+            }
+        }
+        if accepted == 0 && round > 0 {
+            break;
+        }
+    }
+    log::info!(
+        "timing route: worst {} -> {}, {} accepted, rejected {:?}, {:.1}s; route state hash {:016x}",
+        t0, g.eval(0).0, ok, bad, start.elapsed().as_secs_f64(), state_hash(grid, routes)
+    );
+}
+
 /// ASCII map around a driver, one block per y level. `.` free, `#` cell,
 /// `s` support, `o` own cell; foreign cells print their net id with `'` for a
 /// pin reservation, `^` for a headroom claim (bare = wire).
@@ -1047,6 +1226,9 @@ fn enclosure(g: &OccupancyGrid, p: Pos3, net: NetId) -> String {
     out
 }
 
+/// Eight soft searches per sink take seconds: a few sinks are enough.
+const REPORT_MAX: usize = 12;
+
 /// What blocks each remaining sink: widen the soft search step by step.
 fn report_left(
     cx: &Ctx,
@@ -1057,8 +1239,13 @@ fn report_left(
     logs: &HashMap<Pos3, SinkLog>,
 ) {
     let (nolock, nohist) = (HashSet::new(), HashMap::new());
+    let mut shown = 0;
     for (ne, _) in cx.nets.iter().zip(fully_routed).filter(|(_, ok)| !**ok) {
         for (s, smin) in missing_sinks(ne, routes) {
+            shown += 1;
+            if shown > REPORT_MAX {
+                continue;
+            }
             let paths: &[RoutedPath] = routes.get(&ne.net_id).map_or(&[], |v| v);
             let tree = Tree::build(grid, ne, paths);
             let root = Tree::build(grid, ne, &[]);

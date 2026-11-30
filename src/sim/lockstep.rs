@@ -144,6 +144,64 @@ pub struct LockstepPort<'a> {
     trace: HashMap<u32, EdgeTrace>,
     compared: bool,
     checked_clk: bool,
+    fast: Vec<PinCheck>,
+    /// pins wrong at the last sample, followed tick by tick until the next
+    /// sample (AGNI_LOCKSTEP_SETTLE=1)
+    watch: Vec<Watch>,
+    watch_edge: u64,
+    watch_on: bool,
+    mc_next_edge_hint: u64,
+    /// totals over all followed pins
+    pub settle_summary: SettleSummary,
+}
+
+/// One pin that was wrong at the sample point.
+struct Watch {
+    cell: u32,
+    port: String,
+    pos: BlockPos,
+    want: bool,
+    /// C pin of the flop when this is a D pin
+    clk: Option<BlockPos>,
+    /// first tick (rel. to the lever rise) at which the pin equals the gate
+    /// value, and whether it left that value again before the flop's C rose
+    first_ok: Option<i64>,
+    flipped: bool,
+    c_rise: Option<i64>,
+    c_was: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct SettleSummary {
+    pub pins: usize,
+    pub d_pins: usize,
+    /// D pins that were wrong at the flop's measured C rise (minus SETUP)
+    pub d_late: usize,
+    /// smallest C rise - settle over D pins
+    pub d_min_margin: Option<i64>,
+    pub never: usize,
+    pub latest: i64,
+    pub q_wrong_cycles: usize,
+}
+
+/// One pin of the non-verbose comparison.
+struct PinCheck {
+    pos: BlockPos,
+    /// dense gate-level net
+    dense: Option<usize>,
+    kind: PinKind,
+    cell: u32,
+    net: NetId,
+    /// in-world values seen (bit 0 low, bit 1 high)
+    seen: u8,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PinKind {
+    Input,
+    Output,
+    Flop,
+    Port,
 }
 
 impl<'a> LockstepPort<'a> {
@@ -174,7 +232,75 @@ impl<'a> LockstepPort<'a> {
             trace: HashMap::new(),
             compared: false,
             checked_clk: false,
+            fast: Vec::new(),
+            watch: Vec::new(),
+            watch_edge: 0,
+            mc_next_edge_hint: 0,
+            watch_on: std::env::var("AGNI_LOCKSTEP_SETTLE").map_or(false, |v| v == "1"),
+            settle_summary: SettleSummary::default(),
         }
+    }
+
+    fn build_fast(&mut self) {
+        let pm = &self.pins;
+        let mut ids: Vec<u32> = pm.cells.keys().copied().collect();
+        ids.sort();
+        let mut v = Vec::new();
+        let mut add = |pos, net, kind, cell| {
+            v.push(PinCheck { pos, dense: self.gate.dense_net(net), kind, cell, net, seen: 0 })
+        };
+        for id in ids {
+            for p in pm.inputs.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                add(p.pos, p.net, PinKind::Input, id);
+            }
+            if let Some(o) = pm.outputs.get(&id) {
+                add(o.pos, o.net, if pm.is_dff(id) { PinKind::Flop } else { PinKind::Output }, id);
+            }
+        }
+        for (_, n, p) in &pm.ports {
+            add(*p, *n, PinKind::Port, u32::MAX);
+        }
+        self.fast = v;
+    }
+
+    /// Same check as the verbose path, without the diagnosis.
+    fn compare_fast(&mut self) {
+        if self.fast.is_empty() {
+            self.build_fast();
+        }
+        let eng = &mut *self.mc.eng;
+        let mut any = false;
+        for p in &mut self.fast {
+            let mv = eng.level_at(p.pos);
+            p.seen |= 1 << mv as u8;
+            any |= mv != p.dense.map_or(false, |d| self.gate.value_at(d));
+        }
+        if any {
+            self.wrong_cycles += 1;
+            self.first_wrong.get_or_insert(self.abs_cycle);
+        }
+    }
+
+    /// In-world toggle coverage at the sample points (non-verbose cycles).
+    pub fn toggle_report(&self, out: Option<&std::path::Path>) -> Result<()> {
+        for (kind, k) in [
+            ("flop outputs", PinKind::Flop),
+            ("gate outputs", PinKind::Output),
+            ("input pins", PinKind::Input),
+            ("output ports", PinKind::Port),
+        ] {
+            let l: Vec<(String, u8)> = self
+                .fast
+                .iter()
+                .filter(|p| p.kind == k)
+                .map(|p| {
+                    let c = self.pins.cells.get(&p.cell).map_or("port", |c| c.0.as_str());
+                    (format!("{} net {} {}", c, p.net, self.pins.name(p.net)), p.seen)
+                })
+                .collect();
+            super::cpu_program::toggle_summary(kind, &l, out)?;
+        }
+        Ok(())
     }
 
     fn compare(&mut self) -> Result<()> {
@@ -182,7 +308,14 @@ impl<'a> LockstepPort<'a> {
             return Ok(());
         }
         self.compared = true;
+        self.step_watch_to_sample()?;
         self.mc.to_sample()?;
+        self.mc_next_edge_hint = self.mc.next_edge();
+        self.watch_done();
+        if self.verbose_left == 0 && !self.watch_on {
+            self.compare_fast();
+            return Ok(());
+        }
         let gate: HashMap<NetId, bool> = self.gate.net_values().into_iter().collect();
         let gv_of = |n: NetId| gate.get(&n).copied().unwrap_or(false);
         let mut pin: HashMap<(u32, String), bool> = HashMap::new();
@@ -238,6 +371,42 @@ impl<'a> LockstepPort<'a> {
             .filter(|(_, n, p)| eng.level_at(*p) != gv_of(*n))
             .map(|(s, _, _)| s.as_str())
             .collect();
+        if self.watch_on {
+            let mut w = Vec::new();
+            for id in &ids {
+                let clk = pm.inputs.get(id).and_then(|v| v.iter().find(|p| p.port == "C")).map(|p| p.pos);
+                let dff = pm.is_dff(*id);
+                for p in pm.inputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    let gv = gv_of(p.net);
+                    if pin.get(&(*id, p.port.clone())) != Some(&gv) {
+                        let c = if dff && p.port != "C" { clk } else { None };
+                        w.push(Watch {
+                            cell: *id, port: p.port.clone(), pos: p.pos, want: gv, clk: c,
+                            first_ok: None, flipped: false, c_rise: None, c_was: false,
+                        });
+                    }
+                }
+                if let Some(o) = pm.outputs.get(id) {
+                    let gv = gv_of(o.net);
+                    if pin.get(&(*id, o.port.clone())) != Some(&gv) {
+                        w.push(Watch {
+                            cell: *id, port: o.port.clone(), pos: o.pos, want: gv, clk: None,
+                            first_ok: None, flipped: false, c_rise: None, c_was: false,
+                        });
+                    }
+                }
+            }
+            if flop_total > 0 {
+                self.settle_summary.q_wrong_cycles += 1;
+            }
+            for x in w.iter_mut() {
+                if let Some(c) = x.clk {
+                    x.c_was = eng.level_at(c);
+                }
+            }
+            self.watch = w;
+            self.watch_edge = self.mc_next_edge_hint;
+        }
         let any = outs_wrong + ins_wrong + ports_wrong.len() > 0;
         if any {
             self.wrong_cycles += 1;
@@ -319,6 +488,86 @@ impl<'a> LockstepPort<'a> {
         Ok(())
     }
 
+    /// Follow the watched pins tick by tick up to `t` (absolute).
+    fn step_watch(&mut self, t: u64) -> Result<()> {
+        if self.watch.is_empty() {
+            return Ok(());
+        }
+        let edge = self.watch_edge as i64;
+        let eng = &mut *self.mc.eng;
+        while eng.now < t {
+            let n = eng.now + 1;
+            eng.advance_to(n)?;
+            let rel = n as i64 - edge;
+            for w in self.watch.iter_mut() {
+                let v = eng.level_at(w.pos);
+                if let Some(c) = w.clk {
+                    let cv = eng.level_at(c);
+                    if cv && !w.c_was && w.c_rise.is_none() {
+                        w.c_rise = Some(rel);
+                    }
+                    w.c_was = cv;
+                }
+                let before_c = w.c_rise.is_none();
+                if v == w.want && w.first_ok.is_none() {
+                    w.first_ok = Some(rel);
+                } else if v != w.want && w.first_ok.is_some() && w.clk.is_some() && before_c {
+                    w.flipped = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn step_watch_to_sample(&mut self) -> Result<()> {
+        let t = self.mc.next_edge() - self.mc.sample_lead;
+        self.step_watch(t)
+    }
+
+    /// Fold the followed pins into the summary and print the worst ones.
+    fn watch_done(&mut self) {
+        if self.watch.is_empty() {
+            return;
+        }
+        let s = &mut self.settle_summary;
+        let mut lines = Vec::new();
+        for w in &self.watch {
+            s.pins += 1;
+            match w.first_ok {
+                None => s.never += 1,
+                Some(t) => s.latest = s.latest.max(t),
+            }
+            if w.clk.is_some() {
+                s.d_pins += 1;
+                let late = match (w.first_ok, w.c_rise) {
+                    (Some(ok), Some(c)) => {
+                        let m = c - ok;
+                        s.d_min_margin = Some(s.d_min_margin.map_or(m, |x| x.min(m)));
+                        m < super::clocked::SETUP as i64 || w.flipped
+                    }
+                    _ => true,
+                };
+                s.d_late += late as usize;
+            }
+            lines.push((w.first_ok.unwrap_or(i64::MAX), w));
+        }
+        lines.sort_by_key(|l| std::cmp::Reverse(l.0));
+        println!(
+            "lockstep settle: {} pins wrong at the sample; settled (rt after lever rise): {:?}",
+            self.watch.len(),
+            lines
+                .iter()
+                .take(12)
+                .map(|(_, w)| format!(
+                    "{} {}.{} ok@{:?} C@{:?}{}",
+                    w.cell, self.pins.cells[&w.cell].1, w.port, w.first_ok, w.c_rise,
+                    if w.flipped { " FLIPPED" } else { "" }
+                ))
+                .collect::<Vec<_>>()
+        );
+        self.watch.clear();
+    }
+
     /// Step tick by tick from the rising edge to the point where inputs
     /// change again, recording C rises and D changes.
     fn trace_edge(&mut self) -> Result<()> {
@@ -378,6 +627,15 @@ impl<'a> LockstepPort<'a> {
     }
 }
 
+impl LockstepPort<'_> {
+    pub fn watch_enabled(&self) -> bool {
+        self.watch_on
+    }
+    pub fn finish_watch(&mut self) {
+        self.watch_done();
+    }
+}
+
 impl CpuPort for LockstepPort<'_> {
     fn set_resetn(&mut self, level: bool) -> Result<()> {
         GatePort(&mut self.gate).set_resetn(level)?;
@@ -385,6 +643,8 @@ impl CpuPort for LockstepPort<'_> {
     }
     fn drive(&mut self, ready: bool, rdata: u32) -> Result<()> {
         self.compared = false;
+        let t = self.mc.next_edge() - self.mc.period + self.mc.apply_delay;
+        self.step_watch(t)?;
         GatePort(&mut self.gate).drive(ready, rdata)?;
         self.mc.drive(ready, rdata)
     }
@@ -395,6 +655,8 @@ impl CpuPort for LockstepPort<'_> {
     }
     fn clock_edge(&mut self) -> Result<()> {
         self.compare()?;
+        let e = self.mc.next_edge() + 1;
+        self.step_watch(e)?;
         CpuPort::clock_edge(&mut GatePort(&mut self.gate))?;
         if self.verbose_left > 0 {
             self.trace_edge()?;
@@ -407,7 +669,10 @@ impl CpuPort for LockstepPort<'_> {
 
 impl PinPort for LockstepPort<'_> {
     fn apply(&mut self, inputs: &[(&str, usize, u32)]) -> Result<()> {
+        // same order as CpuPort::drive: settle watch up to the apply time
         self.compared = false;
+        let t = self.mc.next_edge() - self.mc.period + self.mc.apply_delay;
+        self.step_watch(t)?;
         GatePort(&mut self.gate).apply(inputs)?;
         self.mc.apply(inputs)
     }
