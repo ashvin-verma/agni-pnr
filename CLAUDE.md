@@ -484,7 +484,8 @@ register file is 1,024 of them plus ~5.7k mux cells), 11,904 nets.
 - Result on defaults, no AGNI_* env: hard pass 16 failed -> sink repair 0, 0 HARD, 0 router
   violations, 0 hold violations, STA period 2293 rt (before the clock-speed merge), lockstep 0/509
   cycles, CHECK PASS.
-  ~15 min, 1.9 GB peak. `synth.sh` rejects caches (>4096-bit memories): Lite/standard/Full
+  ~15 min, 1.9 GB peak. After merging master 28ce8f3 (timing gpl, hold-planned high,
+  observe_period): period 911 / 952 rt on gpl seeds 1 / 2, same verdicts, 13 min, 1.9 GB. `synth.sh` rejects caches (>4096-bit memories): Lite/standard/Full
   are size reports only.
 - 3D evidence (`examples/vexriscv/route_stats.py` on an AGNI_DUMP_ROUTES dump): cells cover
   6.7% of the die, every layer < 8% filled, top 1% of nets carry 49% of the wire; the long
