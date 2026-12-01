@@ -472,7 +472,7 @@ fn rf_timing(abits: i32, bits: i32, high: i32, only: Option<&[&str]>) {
     for pin in &pins {
         let bit_of = |p: &str| -> u64 { p[p.find('[').unwrap() + 1..p.len() - 1].parse().unwrap() };
         let mut new_at = Vec::new();
-        for off in -8..=8 {
+        for off in -8..=(amax as i32 + 8) {
             // known state: every word = pat(w), WE=0, all addresses 1
             for w in [0u64, 1, 2, 3, 1 ^ (1 << 4.min(abits as u64 - 1)), 1 ^ 16 % words] {
                 if w < words {
@@ -625,5 +625,98 @@ fn mem_debug_wa_edge() {
         r.set_bus("RA1", abits, w);
         settle_cycle(&mut r);
         println!("word {} = {:x}", w, r.read_bus("RD1", bits));
+    }
+}
+
+/// Random 1W2R traffic at a fixed clock: C rises every `period` rt and is
+/// high for `high` rt; inputs change `in_delay` rt after the fall (as from
+/// falling-launch flops); outputs are sampled 1 rt before each rise and must
+/// equal the write-first model of the previous edge. Returns the first
+/// failing cycle, if any.
+fn rf_clocked(r: &mut RfRig, cycles: usize, seed: u64, high: i32, period: i32, in_delay: i32) -> Option<usize> {
+    let (abits, bits) = (r.meta.planes[0].store.len().trailing_zeros() as i32, r.meta.planes[0].store[0].len() as i32);
+    let words = 1usize << abits;
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    // start from a known state: every word written, settle-based
+    let mut mem = vec![0u64; words];
+    let mut rng = Xs(seed);
+    for w in 0..words {
+        mem[w] = rng.next() & mask;
+        r.set("WE", true);
+        r.set_bus("WA", abits, w as u64);
+        r.set_bus("WD", bits, mem[w]);
+        settle_cycle(r);
+    }
+    r.set("WE", false);
+    settle_cycle(r);
+    let mut gen = |rng: &mut Xs| {
+        let we = rng.next() % 3 != 0;
+        let wa = rng.next() % words as u64;
+        let wd = rng.next() & mask;
+        let ra1 = if rng.next() % 4 == 0 { wa } else { rng.next() % words as u64 };
+        let ra2 = if rng.next() % 4 == 0 { wa } else { rng.next() % words as u64 };
+        (we, wa, wd, ra1, ra2)
+    };
+    let apply = |r: &mut RfRig, v: (bool, u64, u64, u64, u64)| {
+        r.set("WE", v.0);
+        r.set_bus("WA", abits, v.1);
+        r.set_bus("WD", bits, v.2);
+        r.set_bus("RA1", abits, v.3);
+        r.set_bus("RA2", abits, v.4);
+    };
+    let mut cur = gen(&mut rng);
+    apply(r, cur);
+    r.rig.settle(4000);
+    for cyc in 0..cycles {
+        // edge at t = 0
+        let next = gen(&mut rng);
+        let mut expect = None;
+        for t in 0..period {
+            if t == 0 {
+                r.set("C", true);
+                let (we, wa, wd, ra1, ra2) = cur;
+                if we {
+                    mem[wa as usize] = wd;
+                }
+                expect = Some((mem[ra1 as usize], mem[ra2 as usize]));
+            }
+            if t == high {
+                r.set("C", false);
+            }
+            if t == high + in_delay {
+                apply(r, next);
+            }
+            r.rig.tick();
+        }
+        cur = next;
+        // sampled 1 rt before the next rise
+        if (r.read_bus("RD1", bits), r.read_bus("RD2", bits)) != expect.unwrap() {
+            return Some(cyc);
+        }
+    }
+    None
+}
+
+/// MCHPRS operating-point sweep: env RF_AB/RF_BITS (default 2/4),
+/// RF_POINTS="high:period,high:period,..." (default a small grid).
+#[test]
+#[ignore]
+fn mem_rf_clocked_sweep() {
+    let ev = |k: &str, d: i32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (abits, bits) = (ev("RF_AB", 2), ev("RF_BITS", 4));
+    let pts: Vec<(i32, i32)> = std::env::var("RF_POINTS")
+        .unwrap_or_else(|_| "60:120,40:100,30:90,20:80,60:80,60:70".into())
+        .split(',')
+        .map(|s| {
+            let (h, p) = s.split_once(':').unwrap();
+            (h.parse().unwrap(), p.parse().unwrap())
+        })
+        .collect();
+    let cycles = ev("RF_CYCLES", 60) as usize;
+    let mut r = rf_rig(&RfSpec { abits, bits, delay_reps: 3 });
+    for (h, p) in pts {
+        let res = rf_clocked(&mut r, cycles, 0x5EED ^ (h as u64) << 8 ^ p as u64, h, p, 4);
+        println!("{}x{} high {:3} period {:3}: {}", 1 << abits, bits, h, p,
+            match res { None => format!("PASS {} cycles", cycles), Some(c) => format!("FAIL at cycle {}", c) });
     }
 }
