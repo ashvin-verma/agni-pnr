@@ -720,3 +720,21 @@ fn mem_rf_clocked_sweep() {
             match res { None => format!("PASS {} cycles", cycles), Some(c) => format!("FAIL at cycle {}", c) });
     }
 }
+
+/// Every macro input pin must be reachable by a routed net: its internal
+/// wire tree needs strength <= 15 at the pin (the router's sink minimum).
+#[test]
+fn mem_rf_pin_strengths() {
+    for (ab, bits) in [(2, 4), (5, 32)] {
+        let (def, _) = regfile(&RfSpec { abits: ab, bits, delay_reps: 3 });
+        let worst = def
+            .ports
+            .iter()
+            .filter(|p| p.direction == super::PortDirection::Input)
+            .map(|p| (super::input_min_strength(&def.blocks, p.position), p.name.clone()))
+            .max()
+            .unwrap();
+        println!("{}: worst input pin min strength {} ({})", def.name, worst.0, worst.1);
+        assert!(worst.0 <= 8, "{}: pin {} needs strength {}", def.name, worst.1, worst.0);
+    }
+}

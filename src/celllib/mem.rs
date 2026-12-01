@@ -429,11 +429,15 @@ pub fn regfile(spec: &RfSpec) -> (CellDef, RfMeta) {
         flop_c.push((name, Pos3::new(x + 5, 0, ZF)));
     }
     // spine along x at (.., 2, 2) from x=2 to the last drop; inline
-    // repeaters at every slot's x+3, pointing away from the clock pin
+    // repeaters at every slot's x+3 and on both sides of the clock pin,
+    // pointing away from it
     let x_last = slot_x(n_slots - 1) + 5;
     for x in 2..=x_last {
         let off = (x - w0).rem_euclid(PX);
-        if x >= w0 && off == 3 && x != xc {
+        if (x >= w0 && off == 3 && x != xc) || x == xc - 1 || x == xc + 1 {
+            // (xc +- 1: the C pin itself must only feed a short stub - a
+            // bare spine section to the next slot's drop and flop C tree
+            // needed strength 16 at the pin, which no route can deliver)
             b.rep(x, 2, 2, if x < xc { "east" } else { "west" }, 1);
         } else {
             b.wn(x, 2, 2, "clk");
@@ -665,7 +669,7 @@ const GUARD: i32 = 4;
 
 pub fn measured(abits: i32, bits: i32) -> Option<RfTiming> {
     // (abits, bits, access after fall, setup, hold, min high), measured
-    const M: [(i32, i32, i32, i32, i32, i32); 2] = [(2, 4, 29, 2, 4, 60), (5, 32, 77, 2, 24, 50)];
+    const M: [(i32, i32, i32, i32, i32, i32); 2] = [(2, 4, 30, 1, 5, 30), (5, 32, 78, 1, 25, 50)];
     M.iter().find(|m| m.0 == abits && m.1 == bits).map(|m| RfTiming {
         access: m.2 + GUARD,
         setup: m.3 + GUARD,
