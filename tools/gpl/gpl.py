@@ -148,7 +148,9 @@ class Timing:
         src, dst, dst_cell, src_cell = [], [], [], []
         clk_port = None
         pin = 0
-        flop = np.array(["DFF" in c["type"] for c in cells])
+        # sequential: flops and hard macros (a macro's outputs launch
+        # `macro.delay` rt after the edge, its inputs are capture pins)
+        flop = np.array(["DFF" in c["type"] or "macro" in c for c in cells])
         for net in nets:
             base = pin
             pin += len(net["eps"])
@@ -176,7 +178,8 @@ class Timing:
         # virtual cell n drives the input ports
         flop = np.append(flop, True)
         self.flop = flop
-        self.delay = np.array([4.0 if f else float(GATE_RT.get(c["type"], 2)) for c, f in zip(cells, flop)] + [IN_RT])
+        self.delay = np.array([float(c["macro"]["delay"]) if "macro" in c else 4.0 if f else float(GATE_RT.get(c["type"], 2))
+                               for c, f in zip(cells, flop)] + [IN_RT])
         # levels: arcs into combinational cells, by longest-path level
         self.end = (self.dc < 0) | flop[np.maximum(self.dc, 0)]
         lev = np.zeros(self.n + 1, int)
@@ -267,14 +270,31 @@ def main():
     movable_pin = (~fixed).float()
 
     # padded footprint = what the legalizer actually reserves (x: w+spacing,
-    # z: one full row pitch)
-    mass = (w + sx) * pitch
+    # z: one full row pitch; a hard macro reserves its whole body + spacing)
+    is_macro = torch.tensor(["macro" in c for c in P["cells"]], device=dev)
+    mass = torch.where(is_macro, (w + sx) * (d + sz), (w + sx) * pitch)
     # bins must be at least ~2 padded cells wide / 1.5 rows tall, else a single
     # cell overflows its own bin (tiny designs)
     nbx = int(max(2, min(a.bins, W / (2.0 * float((w + sx).mean())))))
     nbz = int(max(2, min(a.bins, Z / (1.5 * pitch))))
     bins = Bins(W, 0.0, Z, nbx, nbz, dev)
     bin_area = bins.bw * bins.bh
+    # density particles: a cell bigger than a bin is split into a grid of
+    # sub-masses over its padded footprint (one particle per standard cell)
+    pc_cell, pc_off, pc_mass = [], [], []
+    wl_, dl_, ml_ = w.cpu().tolist(), d.cpu().tolist(), mass.cpu().tolist()
+    for i in range(n):
+        kx = max(1, math.ceil((wl_[i] + sx) / bins.bw)) if P["cells"][i].get("macro") else 1
+        kz = max(1, math.ceil((dl_[i] + sz) / bins.bh)) if P["cells"][i].get("macro") else 1
+        for ix in range(kx):
+            for iz in range(kz):
+                pc_cell.append(i)
+                pc_off.append(((ix + 0.5) / kx * (wl_[i] + sx) - (wl_[i] + sx) / 2,
+                               (iz + 0.5) / kz * (dl_[i] + sz) - (dl_[i] + sz) / 2))
+                pc_mass.append(ml_[i] / (kx * kz))
+    pc_cell = torch.tensor(pc_cell, dtype=torch.long, device=dev)
+    pc_off = torch.tensor(pc_off, dtype=torch.float32, device=dev)
+    pc_mass = torch.tensor(pc_mass, dtype=torch.float32, device=dev)
     cap_mass = a.target_density * bin_area
     total_mass = mass.sum()
     util = float(total_mass / (W * Z))
@@ -312,7 +332,8 @@ def main():
         px, pz = pins_xy(p)
         wl = wa_wirelength(px, pz, pin_net, n_nets, gamma)
         with torch.no_grad():
-            rho = bins.splat(p[:, 0], p[:, 1], mass)
+            pp = p[pc_cell].detach() + pc_off
+            rho = bins.splat(pp[:, 0], pp[:, 1], pc_mass)
             phi = bins.poisson(rho)
             ovf = torch.clamp(rho - cap_mass, min=0).sum() / total_mass
             if lam_p > 0:
@@ -325,7 +346,8 @@ def main():
                 pin_ovf = float(over.sum() / pin_mass / n_mov_pins)
             else:
                 phi_p, pin_ovf = None, 0.0
-        den = (mass * bins.sample(phi, p[:, 0], p[:, 1])).sum()
+        pp = p[pc_cell] + pc_off
+        den = (pc_mass * bins.sample(phi, pp[:, 0], pp[:, 1])).sum()
         loss = wl + lam_d * den
         if a.timing_w > 0:
             loss = loss + a.timing_w * timing.loss(px, pz)

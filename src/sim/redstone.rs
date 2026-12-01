@@ -21,6 +21,8 @@ pub struct PostPnrSim {
     /// combinational cells in topological order
     pub(super) comb: Vec<CombCell>,
     pub(super) dffs: Vec<Dff>,
+    /// register-file macros (`$__AGNI_RF_*`): write-first 1W2R memories
+    pub(super) mems: Vec<Mem>,
     pub(super) net_index: HashMap<NetId, usize>,
     pub(super) input_ports: HashMap<String, usize>,
     pub(super) output_ports: HashMap<String, usize>,
@@ -63,6 +65,21 @@ pub(super) struct Dff {
     /// optional synchronous enable (`$_DFFE_PP_`): Q holds when E is low
     pub(super) e: Option<usize>,
     pub(super) q: usize,
+    last_c: bool,
+}
+
+/// Register-file macro at gate level: on C's rise the addressed word is
+/// written (WE), then both read ports register the (new) contents - the
+/// write-first behaviour the macro has in MCHPRS (`celllib::mem`).
+pub(super) struct Mem {
+    pub(super) cell: u32,
+    pub(super) c: usize,
+    pub(super) we: usize,
+    pub(super) wa: Vec<usize>,
+    pub(super) wd: Vec<usize>,
+    pub(super) ra: [Vec<usize>; 2],
+    pub(super) rd: [Vec<usize>; 2],
+    pub(super) data: Vec<u64>,
     last_c: bool,
 }
 
@@ -147,9 +164,35 @@ impl PostPnrSim {
         // build cells with celldef-port-ordered inputs
         let mut comb_unordered = Vec::new();
         let mut dffs = Vec::new();
+        let mut mems = Vec::new();
 
         for cell in &netlist.cells {
             if cell.cell_type == "$_PROBE_" {
+                continue;
+            }
+            if let Some(info) = celllib.macros.get(&cell.cell_type) {
+                let pin = |name: String| -> Result<usize> {
+                    let nid = cell
+                        .connections
+                        .get(&name)
+                        .and_then(|v| v.first())
+                        .ok_or_else(|| anyhow::anyhow!("macro {} pin {} unconnected", cell.name, name))?;
+                    net_index.get(nid).copied().ok_or_else(|| anyhow::anyhow!("unmapped net {} on {}", nid, cell.name))
+                };
+                let words = info.meta.words as usize;
+                let (ab, bits) = (words.trailing_zeros() as usize, info.meta.planes[0].store[0].len());
+                let bus = |p: &str, n: usize| -> Result<Vec<usize>> { (0..n).map(|i| pin(format!("{}[{}]", p, i))).collect() };
+                mems.push(Mem {
+                    cell: cell.id,
+                    c: pin("C".into())?,
+                    we: pin("WE".into())?,
+                    wa: bus("WA", ab)?,
+                    wd: bus("WD", bits)?,
+                    ra: [bus("RA1", ab)?, bus("RA2", ab)?],
+                    rd: [bus("RD1", bits)?, bus("RD2", bits)?],
+                    data: vec![0; words],
+                    last_c: false,
+                });
                 continue;
             }
             let op = match cell.cell_type.as_str() {
@@ -304,6 +347,7 @@ impl PostPnrSim {
             delivered_ok,
             comb,
             dffs,
+            mems,
             net_index,
             input_ports,
             output_ports,
@@ -313,6 +357,9 @@ impl PostPnrSim {
         sim.eval_comb();
         for i in 0..sim.dffs.len() {
             sim.dffs[i].last_c = sim.read_net(sim.dffs[i].c);
+        }
+        for i in 0..sim.mems.len() {
+            sim.mems[i].last_c = sim.read_net(sim.mems[i].c);
         }
         Ok(sim)
     }
@@ -375,6 +422,27 @@ impl PostPnrSim {
                 }
                 dff.last_c = c_now;
             }
+            for mi in 0..self.mems.len() {
+                let rd = |d: usize| self.values[d] && self.delivered_ok[d];
+                let m = &self.mems[mi];
+                let c_now = rd(m.c);
+                if c_now && !m.last_c {
+                    let word = |v: &[usize]| v.iter().enumerate().fold(0u64, |a, (i, &d)| a | (rd(d) as u64) << i);
+                    let (we, wa, wd) = (rd(m.we), word(&m.wa) as usize, word(&m.wd));
+                    let ra = [word(&m.ra[0]) as usize, word(&m.ra[1]) as usize];
+                    let m = &mut self.mems[mi];
+                    if we {
+                        m.data[wa] = wd;
+                    }
+                    for p in 0..2 {
+                        let v = m.data[ra[p]];
+                        for (i, &d) in m.rd[p].iter().enumerate() {
+                            captures.push((d, v >> i & 1 == 1));
+                        }
+                    }
+                }
+                self.mems[mi].last_c = c_now;
+            }
             if captures.is_empty() {
                 return;
             }
@@ -408,6 +476,11 @@ impl PostPnrSim {
         self.set_input(clock, false);
         self.propagate();
         Ok(())
+    }
+
+    /// Contents of every register-file macro: (cell id, words).
+    pub fn mem_contents(&self) -> Vec<(u32, &[u64])> {
+        self.mems.iter().map(|m| (m.cell, m.data.as_slice())).collect()
     }
 
     pub fn read_output(&self, name: &str) -> Option<bool> {

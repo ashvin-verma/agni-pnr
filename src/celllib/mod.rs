@@ -119,6 +119,10 @@ pub struct CellLibrary {
     pub cells: HashMap<String, CellDef>,
     /// `$_DFF_P_` and `$_DFFE_PP_` launch Q on the falling clock edge
     pub dff_fall: bool,
+    /// generated hard macros (`AGNI_MEM_MACRO=1`), by cell type: their
+    /// timing (sequential: every input is captured on C's rise, outputs
+    /// launch after the fall) and internal layout
+    pub macros: HashMap<String, mem::MacroInfo>,
 }
 
 impl CellLibrary {
@@ -143,7 +147,69 @@ impl CellLibrary {
         if std::env::var("AGNI_DFF").is_err() && is_large(nl.nets.len()) {
             lib.use_dff_fall();
         }
+        for c in &nl.cells {
+            if c.cell_type.starts_with("$__AGNI_RF_") && !lib.cells.contains_key(&c.cell_type) {
+                lib.add_regfile(&c.cell_type);
+            }
+        }
         lib
+    }
+
+    /// Generate a register-file macro. Panics on a shape without an MCHPRS
+    /// timing proof (only reachable with AGNI_MEM_MACRO=1).
+    fn add_regfile(&mut self, t: &str) {
+        let (abits, bits) = mem::parse_name(t).unwrap_or_else(|| panic!("bad macro name {}", t));
+        let timing = mem::measured(abits, bits).unwrap_or_else(|| {
+            panic!("{}: no MCHPRS timing proof for this shape (see celllib/mem_tests.rs)", t)
+        });
+        if !self.dff_fall {
+            panic!("{}: the register-file macro needs the falling-launch flops (large design or AGNI_DFF=fall)", t);
+        }
+        let (mut def, meta) = mem::regfile(&mem::RfSpec { abits, bits, delay_reps: 3 });
+        assert_eq!(def.name, t);
+        def.delay_ticks = timing.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        log::info!(
+            "macro {}: {}x{}x{} blocks, access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt",
+            t, def.width, def.height, def.depth, timing.access, timing.setup, timing.hold, timing.min_high
+        );
+        self.cells.insert(t.to_string(), def);
+        self.macros.insert(t.to_string(), mem::MacroInfo { timing, meta: std::sync::Arc::new(meta) });
+    }
+
+    /// Sequential cell: flops and macros (all inputs but C are captured on
+    /// C's rise).
+    pub fn is_seq(&self, t: &str) -> bool {
+        t.contains("DFF") || self.macros.contains_key(t)
+    }
+
+    /// Input pins captured on C's rise, with their (setup, hold) in rt
+    /// relative to C at the cell's C pin. None for combinational cells.
+    pub fn capture_pins(&self, t: &str) -> Option<Vec<(String, i32, i32)>> {
+        if let Some(m) = self.macros.get(t) {
+            let d = self.cells.get(t)?;
+            return Some(
+                d.ports
+                    .iter()
+                    .filter(|p| p.direction == PortDirection::Input && p.name != "C")
+                    .map(|p| (p.name.clone(), m.timing.setup, m.timing.hold))
+                    .collect(),
+            );
+        }
+        if t.contains("DFF") {
+            return Some(vec![("D".into(), 2, -1), ("E".into(), 2, -1)]);
+        }
+        None
+    }
+
+    /// Shortest clock high time every macro in the library tolerates.
+    pub fn macro_min_high(&self) -> i32 {
+        self.macros.values().map(|m| m.timing.min_high).max().unwrap_or(0)
     }
 
     fn use_dff_fall(&mut self) {
@@ -157,6 +223,7 @@ impl CellLibrary {
         let mut lib = Self {
             cells: HashMap::new(),
             dff_fall: false,
+            macros: HashMap::new(),
         };
         lib.register_builtins();
         if xor_cmp {

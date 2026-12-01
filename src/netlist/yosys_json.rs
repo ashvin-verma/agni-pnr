@@ -24,7 +24,7 @@ struct YosysPort {
     bits: Vec<serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct YosysCell {
     #[serde(rename = "type")]
     cell_type: String,
@@ -81,8 +81,9 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
     // otherwise randomize cell ids -> placement -> the entire routing
     // result run-to-run. Sort by cell name for a stable, reproducible flow.
     // `$scopeinfo` is yosys bookkeeping left by `flatten`, not hardware.
+    let lowered = lower_memories(&module.cells)?;
     let mut ordered_cells: Vec<(&String, &YosysCell)> =
-        module.cells.iter().filter(|(_, c)| c.cell_type != "$scopeinfo").collect();
+        lowered.iter().filter(|(_, c)| c.cell_type != "$scopeinfo").collect();
     ordered_cells.sort_by(|a, b| a.0.cmp(b.0));
     for (cell_name, yosys_cell) in ordered_cells {
         let cell_id = cells.len() as CellId;
@@ -204,5 +205,146 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
         cells,
         nets,
         ports,
+    })
+}
+
+/// `AGNI_MEM_MACRO=1`: unmapped `$mem_v2` register files become one
+/// `$__AGNI_RF_{words}x{bits}_` macro cell (`celllib::mem::regfile`) with
+/// one-bit ports C, WE, WA[i], WD[b], RA1[i], RA2[i], RD1[b], RD2[b].
+/// Only the shape the macro implements is accepted; anything else is an
+/// error naming the reason (never a silent approximation):
+/// 1 write port + 2 read ports, all on one positive clock; whole-word write
+/// enable; RD_EN tied 1, no read resets; no INIT; same-edge read of the
+/// written word = new data (RD_TRANSPARENCY_MASK) or undefined
+/// (RD_COLLISION_X_MASK) - the macro is write-first.
+/// Without the env, a `$mem_v2` cell is passed through unchanged (and the
+/// flow rejects it as an unknown cell type).
+fn lower_memories(cells: &HashMap<String, YosysCell>) -> Result<HashMap<String, YosysCell>> {
+    let on = std::env::var("AGNI_MEM_MACRO").map_or(false, |v| v == "1");
+    let mut out = HashMap::with_capacity(cells.len());
+    for (name, c) in cells {
+        if !on || c.cell_type != "$mem_v2" {
+            out.insert(name.clone(), c.clone());
+            continue;
+        }
+        out.insert(name.clone(), lower_mem(name, c)?);
+    }
+    Ok(out)
+}
+
+fn param_bits(c: &YosysCell, k: &str) -> String {
+    match c.parameters.get(k) {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => format!("{:b}", n.as_u64().unwrap_or(0)),
+        _ => String::new(),
+    }
+}
+
+fn param_int(c: &YosysCell, k: &str) -> Result<u64> {
+    let b = param_bits(c, k);
+    u64::from_str_radix(&b, 2).with_context(|| format!("$mem_v2 parameter {} = {:?}", k, b))
+}
+
+fn lower_mem(name: &str, c: &YosysCell) -> Result<YosysCell> {
+    let fail = |why: String| -> Result<YosysCell> {
+        bail!("AGNI_MEM_MACRO: memory {} is not a supported register file: {}", name, why)
+    };
+    let size = param_int(c, "SIZE")?;
+    let width = param_int(c, "WIDTH")?;
+    let abits = param_int(c, "ABITS")?;
+    let rd = param_int(c, "RD_PORTS")?;
+    let wr = param_int(c, "WR_PORTS")?;
+    let offset = param_int(c, "OFFSET").unwrap_or(0);
+    if wr != 1 || rd != 2 {
+        return fail(format!("{} write / {} read ports (need 1 / 2)", wr, rd));
+    }
+    if abits == 0 || abits > 8 || size != 1 << abits || offset != 0 {
+        return fail(format!("SIZE {} ABITS {} OFFSET {} (need SIZE = 2^ABITS <= 256, OFFSET 0)", size, abits, offset));
+    }
+    if width == 0 || width > 64 {
+        return fail(format!("WIDTH {}", width));
+    }
+    let all = |k: &str, ch: char, n: usize| {
+        let b = param_bits(c, k);
+        b.len() >= n && b.chars().rev().take(n).all(|x| x == ch)
+    };
+    for k in ["RD_CLK_ENABLE", "RD_CLK_POLARITY"] {
+        if !all(k, '1', 2) {
+            return fail(format!("{} = {} (need synchronous, posedge reads)", k, param_bits(c, k)));
+        }
+    }
+    for k in ["WR_CLK_ENABLE", "WR_CLK_POLARITY"] {
+        if !all(k, '1', 1) {
+            return fail(format!("{} = {}", k, param_bits(c, k)));
+        }
+    }
+    let wf = all("RD_TRANSPARENCY_MASK", '1', 2) || all("RD_COLLISION_X_MASK", '1', 2);
+    if !wf {
+        return fail(format!(
+            "read-during-write must be new-data or undefined (RD_TRANSPARENCY_MASK {}, RD_COLLISION_X_MASK {})",
+            param_bits(c, "RD_TRANSPARENCY_MASK"),
+            param_bits(c, "RD_COLLISION_X_MASK")
+        ));
+    }
+    let init = param_bits(c, "INIT");
+    if init.chars().any(|x| x == '0' || x == '1') {
+        return fail("INIT contents".into());
+    }
+    let conn = |k: &str| -> Vec<serde_json::Value> { c.connections.get(k).cloned().unwrap_or_default() };
+    let is_const = |v: &serde_json::Value, s: &str| matches!(v, serde_json::Value::String(x) if x == s);
+    let (rd_clk, wr_clk, rd_en) = (conn("RD_CLK"), conn("WR_CLK"), conn("RD_EN"));
+    if wr_clk.len() != 1 || rd_clk.len() != 2 || rd_clk.iter().any(|b| *b != wr_clk[0]) {
+        return fail("read and write ports must share one clock".into());
+    }
+    if rd_en.iter().any(|b| !is_const(b, "1")) {
+        return fail("RD_EN must be tied 1".into());
+    }
+    for k in ["RD_ARST", "RD_SRST"] {
+        if conn(k).iter().any(|b| !is_const(b, "0")) {
+            return fail(format!("{} must be tied 0", k));
+        }
+    }
+    let wr_en = conn("WR_EN");
+    if wr_en.len() != width as usize || wr_en.iter().any(|b| *b != wr_en[0]) {
+        return fail("per-bit write enables differ (need one whole-word enable)".into());
+    }
+    let (ab, w) = (abits as usize, width as usize);
+    let (wa, wd, ra, rdd) = (conn("WR_ADDR"), conn("WR_DATA"), conn("RD_ADDR"), conn("RD_DATA"));
+    if wa.len() != ab || wd.len() != w || ra.len() != 2 * ab || rdd.len() != 2 * w {
+        return fail("port widths do not match ABITS/WIDTH".into());
+    }
+    let mut connections = HashMap::new();
+    let mut port_directions = HashMap::new();
+    let mut add = |k: String, v: &serde_json::Value, out: bool| {
+        port_directions.insert(k.clone(), if out { "output" } else { "input" }.to_string());
+        connections.insert(k, vec![v.clone()]);
+    };
+    add("C".into(), &wr_clk[0], false);
+    add("WE".into(), &wr_en[0], false);
+    for i in 0..ab {
+        add(format!("WA[{}]", i), &wa[i], false);
+        add(format!("RA1[{}]", i), &ra[i], false);
+        add(format!("RA2[{}]", i), &ra[ab + i], false);
+    }
+    for b in 0..w {
+        add(format!("WD[{}]", b), &wd[b], false);
+        add(format!("RD1[{}]", b), &rdd[b], true);
+        add(format!("RD2[{}]", b), &rdd[w + b], true);
+    }
+    // constant-fed macro inputs would need a driven constant net (the
+    // flow has none); constant outputs cannot occur
+    if let Some((k, _)) = connections
+        .iter()
+        .find(|(k, v)| port_directions[*k] == "input" && matches!(v[0], serde_json::Value::String(_)))
+    {
+        return fail(format!("input {} is a constant", k));
+    }
+    let mut parameters = HashMap::new();
+    parameters.insert("MEMID".to_string(), c.parameters.get("MEMID").cloned().unwrap_or_default());
+    Ok(YosysCell {
+        cell_type: format!("$__AGNI_RF_{}x{}_", size, width),
+        parameters,
+        port_directions,
+        connections,
     })
 }

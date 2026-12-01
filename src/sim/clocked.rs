@@ -334,7 +334,7 @@ pub fn build_probes(
                 });
                 let flop = drv
                     .as_ref()
-                    .filter(|(_, t, _)| t.contains("DFF"))
+                    .filter(|(_, t, _)| t.contains("DFF") || t.starts_with("$__AGNI_RF_"))
                     .map(|(name, _, _)| name.clone());
                 let label = match (&n.name, &drv) {
                     (Some(nm), _) => nm.clone(),
@@ -585,12 +585,15 @@ pub struct StaReport {
     /// rt after the rising edge at which flops launch Q (the clock high
     /// time when they launch on the falling edge, else 0)
     pub launch: u32,
+    /// longest register-file macro access after the fall (the clock low
+    /// time must cover it even for unread outputs); 0 without macros
+    pub macro_access: i32,
 }
 
 impl StaReport {
     /// Period floor from the clock pulse widths (falling-launch flops).
     fn pulse_floor(&self) -> i32 {
-        if self.launch > 0 { self.launch as i32 + MIN_LOW } else { 0 }
+        if self.launch > 0 { self.launch as i32 + MIN_LOW.max(self.macro_access) } else { 0 }
     }
     /// Input lead for the generic clocked harness (>= setup, +1 margin).
     pub fn suggested_in_lead(&self) -> u32 {
@@ -688,9 +691,9 @@ pub fn sta(
     let wire_delay = |net: NetId, at: Option<Pos3>| -> i32 {
         at.and_then(|p| cell_arr.get(&net).and_then(|m| m.get(&p)).copied()).unwrap_or(0)
     };
-    let is_dff = |c: &crate::netlist::Cell| c.cell_type.contains("DFF");
+    let is_dff = |c: &crate::netlist::Cell| lib.is_seq(&c.cell_type);
 
-    // clock arrival at each flop's C pin
+    // clock arrival at each flop's (or macro's) C pin
     let mut clk_arr: HashMap<u32, i32> = HashMap::new();
     for c in &nl.cells {
         if !is_dff(c) {
@@ -732,7 +735,7 @@ pub fn sta(
                     }
                 } else if let Some(c) = cx.cells.get(cid) {
                     let delay = cx.lib.get(&c.cell_type).map(|d| d.delay_ticks as i32).unwrap_or(1);
-                    if c.cell_type.contains("DFF") {
+                    if cx.lib.is_seq(&c.cell_type) {
                         res = (cx.clk_arr.get(cid).copied().unwrap_or(0) + delay, NEG);
                     } else if let Some(def) = cx.lib.get(&c.cell_type) {
                         let mut a = (NEG, NEG);
@@ -782,6 +785,7 @@ pub fn sta(
         clk_arr_max: clk_arr.values().copied().max().unwrap_or(0),
         flops: clk_arr.len(),
         launch: 0,
+        macro_access: lib.macros.values().map(|m| m.timing.access).max().unwrap_or(0),
     };
     let wd = &wire_delay;
     let pn = &pin;
@@ -790,15 +794,16 @@ pub fn sta(
             continue;
         }
         let ca = clk_arr.get(&c.id).copied().unwrap_or(0);
-        for port in ["D", "E"] {
-            let Some(inet) = c.connections.get(port).and_then(|v| v.first()) else { continue };
+        for (port, setup, _) in lib.capture_pins(&c.cell_type).unwrap_or_default() {
+            let Some(inet) = c.connections.get(&port).and_then(|v| v.first()) else { continue };
             let d = drv(&mut cx, *inet, wd, pn);
-            let w = wire_delay(*inet, pin(c.id, port));
+            let w = wire_delay(*inet, pin(c.id, &port));
+            let setup = setup.max(SETUP);
             if d.0 > NEG / 2 {
-                r.reg2reg = r.reg2reg.max(d.0 + w + SETUP - ca);
+                r.reg2reg = r.reg2reg.max(d.0 + w + setup - ca);
             }
             if d.1 > NEG / 2 {
-                r.in2reg = r.in2reg.max(d.1 + w + SETUP - ca);
+                r.in2reg = r.in2reg.max(d.1 + w + setup - ca);
             }
         }
     }

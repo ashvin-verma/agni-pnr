@@ -643,3 +643,51 @@ fn out_port_at(name: &str, x: i32, z: i32) -> CellPort {
         drive_strength: 15,
     }
 }
+
+/// MCHPRS-measured timing of one generated shape, relative to the macro's
+/// C pin (`mem_tests`: `mem_rf_*_timing` for the windows and access,
+/// `mem_rf_clocked_sweep` for the clock). Only measured shapes may be used
+/// in the flow: the proofs are what lets DRC/STA trust the macro body.
+#[derive(Debug, Clone, Copy)]
+pub struct RfTiming {
+    /// RD outputs final this long after C falls (worst measured + guard)
+    pub access: i32,
+    /// inputs must be stable from `setup` rt before C rises ...
+    pub setup: i32,
+    /// ... until `hold` rt after (internal clock skew 1..25 rt)
+    pub hold: i32,
+    /// shortest proven clock high time
+    pub min_high: i32,
+}
+
+/// Guard added to every measured edge.
+const GUARD: i32 = 4;
+
+pub fn measured(abits: i32, bits: i32) -> Option<RfTiming> {
+    // (abits, bits, access after fall, setup, hold, min high), measured
+    const M: [(i32, i32, i32, i32, i32, i32); 2] = [(2, 4, 29, 2, 4, 60), (5, 32, 77, 2, 24, 50)];
+    M.iter().find(|m| m.0 == abits && m.1 == bits).map(|m| RfTiming {
+        access: m.2 + GUARD,
+        setup: m.3 + GUARD,
+        hold: m.4 + GUARD,
+        min_high: m.5 + GUARD,
+    })
+}
+
+/// `$__AGNI_RF_{words}x{bits}_` -> (abits, bits)
+pub fn parse_name(t: &str) -> Option<(i32, i32)> {
+    let s = t.strip_prefix("$__AGNI_RF_")?.strip_suffix('_')?;
+    let (w, b) = s.split_once('x')?;
+    let (w, b): (i32, i32) = (w.parse().ok()?, b.parse().ok()?);
+    if w < 2 || w & (w - 1) != 0 {
+        return None;
+    }
+    Some((w.trailing_zeros() as i32, b))
+}
+
+/// A generated macro as the flow uses it.
+#[derive(Debug, Clone)]
+pub struct MacroInfo {
+    pub timing: RfTiming,
+    pub meta: std::sync::Arc<RfMeta>,
+}

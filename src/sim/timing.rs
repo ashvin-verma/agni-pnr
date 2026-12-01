@@ -111,15 +111,18 @@ impl Graph {
         for c in &nl.cells {
             let Some(def) = lib.get(&c.cell_type) else { continue };
             let conn = |p: &str| c.connections.get(p).and_then(|v| v.first()).copied();
-            if c.cell_type.contains("DFF") {
+            if let Some(caps) = lib.capture_pins(&c.cell_type) {
                 let clk = conn("C").map_or(0, |n| arc(n, c.id, "C").routed);
-                for port in ["D", "E"] {
-                    if let Some(n) = conn(port) {
-                        ends.push(End { cell: c.id, arc: arc(n, c.id, port), clk });
+                for (port, _, _) in caps {
+                    if let Some(n) = conn(&port) {
+                        ends.push(End { cell: c.id, arc: arc(n, c.id, &port), clk });
                     }
                 }
-                if let Some(q) = conn("Q") {
-                    flops.push((c.id, q, def.delay_ticks as i32, clk));
+                // flops: Q; macros: every RD output (delay = access)
+                for p in def.ports.iter().filter(|p| p.direction == PortDirection::Output) {
+                    if let Some(q) = conn(&p.name) {
+                        flops.push((c.id, q, def.delay_ticks as i32, clk));
+                    }
                 }
                 continue;
             }

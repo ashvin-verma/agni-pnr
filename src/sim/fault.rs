@@ -81,6 +81,9 @@ impl LaneSim {
             bail!("at most {} faults at once", LANES - 1);
         }
         let clk = *base.input_ports.get("clk").context("no clk port")?;
+        if !base.mems.is_empty() {
+            bail!("fault simulation does not model register-file macros");
+        }
         if base.dffs.iter().any(|f| f.c != clk || f.e.is_some()) {
             bail!("fault simulation needs plain flops clocked by clk");
         }

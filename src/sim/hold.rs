@@ -87,18 +87,22 @@ pub fn analyze(
     let mut ends: Ends = HashMap::new();
     let mut flops: Vec<(u32, NetId, i32, bool)> = Vec::new();
     let mut clocks: HashSet<NetId> = HashSet::new();
+    // hold requirement per capture pin (flops: HOLD; macros: measured)
+    let mut hold_of: HashMap<(u32, &'static str), i32> = HashMap::new();
     for c in &nl.cells {
         let Some(def) = lib.get(&c.cell_type) else { continue };
         let conn = |p: &str| c.connections.get(p).and_then(|v| v.first()).copied();
-        if c.cell_type.contains("DFF") {
+        if let Some(caps) = lib.capture_pins(&c.cell_type) {
             if let Some(n) = conn("C") {
                 clocks.insert(n);
                 rep.clk_arr.insert(c.id, wd(n, pin(c.id, &c.cell_type, "C")));
             }
-            for port in ["D", "E"] {
-                if let Some(n) = conn(port) {
+            for (port, _, hold) in caps {
+                if let Some(n) = conn(&port) {
+                    let port = intern(&port);
                     let w = wd(n, pin(c.id, &c.cell_type, port));
                     ends.entry(n).or_default().push((c.id, port, w));
+                    hold_of.insert((c.id, port), hold);
                 }
             }
             if let Some(q) = conn("Q") {
@@ -106,6 +110,17 @@ pub fn analyze(
                 let fall = lib.dff_fall && matches!(c.cell_type.as_str(), "$_DFF_P_" | "$_DFFE_PP_");
                 let off = if fall { launch_offset } else { 0 };
                 flops.push((c.id, q, def.delay_ticks as i32 + off, fall));
+            }
+            if lib.macros.contains_key(&c.cell_type) {
+                // outputs launch after the fall; the earliest possible change
+                // is bounded below by the input flop's clock-to-Q (the macro
+                // registers its inputs in falling-launch flops)
+                let c2q = lib.get("$_DFF_P_").map_or(1, |d| d.delay_ticks as i32);
+                for p in def.ports.iter().filter(|p| p.direction == PortDirection::Output) {
+                    if let Some(q) = conn(&p.name) {
+                        flops.push((c.id, q, c2q + launch_offset, true));
+                    }
+                }
             }
             continue;
         }
@@ -131,7 +146,8 @@ pub fn analyze(
         let best = min_paths(std::iter::once(*q), &fwd, &ends);
         rep.pairs += best.len();
         for ((to, port), (t, g)) in best {
-            let slack = launch + t - rep.clk_arr.get(&to).copied().unwrap_or(0) - HOLD;
+            let h = hold_of.get(&(to, port)).copied().unwrap_or(HOLD);
+            let slack = launch + t - rep.clk_arr.get(&to).copied().unwrap_or(0) - h;
             let pair = HoldPair { from: *fid, to, port, slack, data_delay: t, gates: g };
             rep.near[[0, 8, 16, 32, 64].iter().position(|&b| slack < b).unwrap_or(5)] += 1;
             let w = if *fall { &mut rep.worst_fall } else { &mut rep.worst_rise };
@@ -147,8 +163,9 @@ pub fn analyze(
     let ports = nl.nets.iter().filter(|n| {
         n.driver.as_ref().map_or(false, |d| d.0 == u32::MAX) && !clocks.contains(&n.id)
     });
-    for ((to, _), (t, _)) in min_paths(ports.map(|n| n.id), &fwd, &ends) {
-        rep.in_need = rep.in_need.max(rep.clk_arr.get(&to).copied().unwrap_or(0) + HOLD - t);
+    for ((to, port), (t, _)) in min_paths(ports.map(|n| n.id), &fwd, &ends) {
+        let h = hold_of.get(&(to, port)).copied().unwrap_or(HOLD);
+        rep.in_need = rep.in_need.max(rep.clk_arr.get(&to).copied().unwrap_or(0) + h - t);
     }
     rep.violating_endpoints = rep.violating.iter().map(|v| v.to).collect::<HashSet<_>>().len();
     rep.violating.sort_by_key(|p| (p.slack, p.from, p.to));
@@ -156,6 +173,20 @@ pub fn analyze(
 }
 
 type Ends = HashMap<NetId, Vec<(u32, &'static str, i32)>>;
+
+/// Pin names as `&'static str` (flops use literals; macro pin names are
+/// interned once per distinct name).
+fn intern(s: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static SET: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = SET.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+    if let Some(v) = set.get(s) {
+        return v;
+    }
+    let v: &'static str = Box::leak(s.to_string().into_boxed_str());
+    set.insert(v);
+    v
+}
 
 /// Shortest path from any source net to every flop D/E pin: (delay, gates).
 fn min_paths(

@@ -27,7 +27,8 @@ pub struct PinRef {
 /// What the design says about every cell pin.
 pub struct PinMap {
     pub inputs: HashMap<u32, Vec<PinRef>>,
-    pub outputs: HashMap<u32, PinRef>,
+    /// cell id -> output pins (one for gates and flops, RD1/RD2 bits for macros)
+    pub outputs: HashMap<u32, Vec<PinRef>>,
     /// cell id -> (name, type)
     pub cells: HashMap<u32, (String, String)>,
     pub net_names: HashMap<NetId, String>,
@@ -35,6 +36,9 @@ pub struct PinMap {
     pub ports: Vec<(String, NetId, BlockPos)>,
     pub paths: HashMap<NetId, Vec<Vec<Pos3>>>,
     pub origin: Pos3,
+    /// register-file macros: (cell id, per plane per word per bit the
+    /// world position of the storage repeater)
+    pub mems: Vec<(u32, [Vec<Vec<BlockPos>>; 2])>,
 }
 
 fn to_world(p: Pos3, origin: Pos3) -> BlockPos {
@@ -56,6 +60,7 @@ impl PinMap {
         let mut m = PinMap {
             inputs: HashMap::new(),
             outputs: HashMap::new(),
+            mems: Vec::new(),
             cells: HashMap::new(),
             net_names: HashMap::new(),
             ports: Vec::new(),
@@ -84,6 +89,16 @@ impl PinMap {
             let (Some(d), Some(at)) = (lib.get(&c.cell_type), pl.cell_positions.get(&c.id)) else {
                 continue;
             };
+            if let Some(info) = lib.macros.get(&c.cell_type) {
+                let plane = |p: usize| -> Vec<Vec<BlockPos>> {
+                    info.meta.planes[p]
+                        .store
+                        .iter()
+                        .map(|w| w.iter().map(|q| to_world(*at + *q, origin)).collect())
+                        .collect()
+                };
+                m.mems.push((c.id, [plane(0), plane(1)]));
+            }
             m.cells.insert(c.id, (c.name.clone(), c.cell_type.clone()));
             for p in &d.ports {
                 let Some(&net) = c.connections.get(&p.name).and_then(|v| v.first()) else { continue };
@@ -92,7 +107,7 @@ impl PinMap {
                 match p.direction {
                     PortDirection::Input => m.inputs.entry(c.id).or_default().push(r),
                     PortDirection::Output => {
-                        m.outputs.insert(c.id, r);
+                        m.outputs.entry(c.id).or_default().push(r);
                     }
                 }
             }
@@ -100,7 +115,8 @@ impl PinMap {
         m
     }
     fn is_dff(&self, id: u32) -> bool {
-        self.cells[&id].1.contains("DFF")
+        let t = &self.cells[&id].1;
+        t.contains("DFF") || t.starts_with("$__AGNI_RF_")
     }
     fn name(&self, net: NetId) -> &str {
         self.net_names.get(&net).map(|s| s.as_str()).unwrap_or("")
@@ -139,6 +155,11 @@ pub struct LockstepPort<'a> {
     pub abs_cycle: usize,
     pub first_wrong: Option<usize>,
     pub wrong_cycles: usize,
+    /// samples at which a macro's stored contents differed from the gate model
+    pub mem_wrong_cycles: usize,
+    mem_checks: usize,
+    /// the current sample's content check failed
+    mem_bad: bool,
     prev_pin: HashMap<(u32, String), bool>,
     prev_gate: HashMap<NetId, bool>,
     trace: HashMap<u32, EdgeTrace>,
@@ -227,6 +248,9 @@ impl<'a> LockstepPort<'a> {
             abs_cycle: 0,
             first_wrong: None,
             wrong_cycles: 0,
+            mem_wrong_cycles: 0,
+            mem_checks: 0,
+            mem_bad: false,
             prev_pin: HashMap::new(),
             prev_gate: HashMap::new(),
             trace: HashMap::new(),
@@ -253,7 +277,7 @@ impl<'a> LockstepPort<'a> {
             for p in pm.inputs.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
                 add(p.pos, p.net, PinKind::Input, id);
             }
-            if let Some(o) = pm.outputs.get(&id) {
+            for o in pm.outputs.get(&id).map(|v| v.as_slice()).unwrap_or(&[]) {
                 add(o.pos, o.net, if pm.is_dff(id) { PinKind::Flop } else { PinKind::Output }, id);
             }
         }
@@ -261,6 +285,50 @@ impl<'a> LockstepPort<'a> {
             add(*p, *n, PinKind::Port, u32::MAX);
         }
         self.fast = v;
+    }
+
+    /// Content check: every storage repeater of every register-file macro
+    /// (both planes) against the gate model's memory. A mismatch counts as
+    /// a wrong cycle.
+    fn check_mems(&mut self) {
+        if self.pins.mems.is_empty() {
+            return;
+        }
+        let gate: HashMap<u32, Vec<u64>> =
+            self.gate.mem_contents().into_iter().map(|(c, d)| (c, d.to_vec())).collect();
+        let eng = &mut *self.mc.eng;
+        let mut bad = Vec::new();
+        let mut bits = 0usize;
+        for (cid, planes) in &self.pins.mems {
+            let data = &gate[cid];
+            for (p, plane) in planes.iter().enumerate() {
+                for (w, word) in plane.iter().enumerate() {
+                    for (b, pos) in word.iter().enumerate() {
+                        bits += 1;
+                        let want = data[w] >> b & 1 == 1;
+                        if eng.level_at(*pos) != want {
+                            bad.push((*cid, p, w, b, want));
+                        }
+                    }
+                }
+            }
+        }
+        if self.mem_checks == 0 {
+            println!("lockstep: register-file content check on {} storage bits per sample", bits);
+        }
+        self.mem_checks += 1;
+        if !bad.is_empty() {
+            self.mem_wrong_cycles += 1;
+            if self.mem_wrong_cycles <= 3 {
+                println!(
+                    "lockstep cycle {}: {} macro storage bits differ from the gate model, first (cell, plane, word, bit, want) {:?}",
+                    self.abs_cycle,
+                    bad.len(),
+                    &bad[..bad.len().min(8)]
+                );
+            }
+        }
+        self.mem_bad = !bad.is_empty();
     }
 
     /// Same check as the verbose path, without the diagnosis.
@@ -275,7 +343,7 @@ impl<'a> LockstepPort<'a> {
             p.seen |= 1 << mv as u8;
             any |= mv != p.dense.map_or(false, |d| self.gate.value_at(d));
         }
-        if any {
+        if any || self.mem_bad {
             self.wrong_cycles += 1;
             self.first_wrong.get_or_insert(self.abs_cycle);
         }
@@ -312,6 +380,7 @@ impl<'a> LockstepPort<'a> {
         self.mc.to_sample()?;
         self.mc_next_edge_hint = self.mc.next_edge();
         self.watch_done();
+        self.check_mems();
         if self.verbose_left == 0 && !self.watch_on {
             self.compare_fast();
             return Ok(());
@@ -345,23 +414,26 @@ impl<'a> LockstepPort<'a> {
                     }
                 }
             }
-            let Some(o) = pm.outputs.get(id) else { continue };
-            let mv = eng.level_at(o.pos);
-            pin.insert((*id, o.port.clone()), mv);
-            let gv = gv_of(o.net);
-            if mv != gv {
-                outs_wrong += 1;
-                if dff {
-                    flop_total += 1;
-                    // root flops: those that did not just inherit a wrong D
-                    let d = pm.inputs[id].iter().find(|p| p.port == "D").unwrap();
-                    let d_ok = self.prev_pin.get(&(*id, "D".to_string()))
-                        == self.prev_gate.get(&d.net);
-                    if d_ok {
-                        flop_wrong.push((*id, o.net, gv));
+            for o in pm.outputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                let mv = eng.level_at(o.pos);
+                pin.insert((*id, o.port.clone()), mv);
+                let gv = gv_of(o.net);
+                if mv != gv {
+                    outs_wrong += 1;
+                    if dff {
+                        flop_total += 1;
+                        // root flops: those that did not just inherit a wrong D
+                        // (macros have no single D: always reported)
+                        let d_ok = match pm.inputs[id].iter().find(|p| p.port == "D") {
+                            Some(d) => self.prev_pin.get(&(*id, "D".to_string())) == self.prev_gate.get(&d.net),
+                            None => true,
+                        };
+                        if d_ok {
+                            flop_wrong.push((*id, o.net, gv));
+                        }
+                    } else if in_ok {
+                        gate_root.push((*id, o.net, gv));
                     }
-                } else if in_ok {
-                    gate_root.push((*id, o.net, gv));
                 }
             }
         }
@@ -386,7 +458,7 @@ impl<'a> LockstepPort<'a> {
                         });
                     }
                 }
-                if let Some(o) = pm.outputs.get(id) {
+                for o in pm.outputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
                     let gv = gv_of(o.net);
                     if pin.get(&(*id, o.port.clone())) != Some(&gv) {
                         w.push(Watch {
@@ -407,7 +479,7 @@ impl<'a> LockstepPort<'a> {
             self.watch = w;
             self.watch_edge = self.mc_next_edge_hint;
         }
-        let any = outs_wrong + ins_wrong + ports_wrong.len() > 0;
+        let any = outs_wrong + ins_wrong + ports_wrong.len() > 0 || self.mem_bad;
         if any {
             self.wrong_cycles += 1;
         }
@@ -440,10 +512,14 @@ impl<'a> LockstepPort<'a> {
             );
             for (id, net, gv) in flop_wrong.iter().take(lim) {
                 let t = self.trace.get(id).cloned().unwrap_or_default();
-                let d = pm.inputs[id].iter().find(|p| p.port == "D").unwrap();
+                let at = pm.outputs[id].iter().find(|o| o.net == *net).map(|o| o.grid);
+                let Some(d) = pm.inputs[id].iter().find(|p| p.port == "D") else {
+                    println!("  macro {} {} output net {} '{}' at {:?}: gate={} mc={}", id, pm.cells[id].1, net, pm.name(*net), at, *gv as u8, !*gv as u8);
+                    continue;
+                };
                 println!(
                     "  flop {} net {} '{}' at {:?}: Q gate={} mc={} | D net {} '{}' before edge={:?} now={:?} | C rise +{:?} (sta {:?}), D changes +{:?}, predicted hold slack {:?}",
-                    id, net, pm.name(*net), pm.outputs[id].grid, *gv as u8, !*gv as u8,
+                    id, net, pm.name(*net), at, *gv as u8, !*gv as u8,
                     d.net, pm.name(d.net),
                     self.prev_pin.get(&(*id, "D".into())), pin.get(&(*id, "D".into())),
                     t.c_rise, self.clk_arr.get(id), t.d_changes, self.hold_slack.get(id)
@@ -452,7 +528,7 @@ impl<'a> LockstepPort<'a> {
             for (id, net, gv) in gate_root.iter().take(lim) {
                 println!(
                     "  gate-root {} {} net {} '{}' gate={} at {:?}; inputs (port, net, strength) {:?}",
-                    id, pm.cells[id].1, net, pm.name(*net), *gv as u8, pm.outputs[id].grid,
+                    id, pm.cells[id].1, net, pm.name(*net), *gv as u8, pm.outputs[id][0].grid,
                     pm.inputs[id].iter().map(|p| (p.port.as_str(), p.net, power(eng, p.pos))).collect::<Vec<_>>()
                 );
             }

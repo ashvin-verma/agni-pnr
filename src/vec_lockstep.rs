@@ -82,7 +82,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     eng.set_clock(&clk, period, high, p);
     let mut ids: Vec<u32> = pins.cells.keys().copied().collect();
     ids.sort();
-    let n_pins = pins.inputs.values().map(|v| v.len()).sum::<usize>() + pins.outputs.len();
+    let n_pins = pins.inputs.values().map(|v| v.len()).sum::<usize>() + pins.outputs.values().map(|v| v.len()).sum::<usize>();
 
     let t0 = std::time::Instant::now();
     let (mut wrong, mut first_wrong, mut gate_ok) = (0usize, None, 0usize);
@@ -110,7 +110,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
                     bad.push((*id, pr, false));
                 }
             }
-            if let Some(pr) = pins.outputs.get(id) {
+            for pr in pins.outputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
                 if eng.level_at(pr.pos) != g(pr.net) {
                     bad.push((*id, pr, in_ok));
                 }

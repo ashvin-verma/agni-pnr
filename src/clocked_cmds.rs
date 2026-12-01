@@ -195,7 +195,13 @@ fn hold_plan(
 ) -> HoldPlan {
     let an = |gate, launch| sim::hold::analyze(nl, lib, pl, rt, gate, launch);
     let zero = an(Some(1), 0);
-    let high = lib.dff_fall.then(|| high_override.unwrap_or(zero.high_for(margin) as u32));
+    // register-file macros have a proven minimum clock high time
+    let high = lib
+        .dff_fall
+        .then(|| high_override.unwrap_or((zero.high_for(margin).max(lib.macro_min_high())) as u32));
+    if let Some(h) = high.filter(|&h| (h as i32) < lib.macro_min_high()) {
+        println!("WARNING: clock high {} rt is below the register-file macro minimum {} rt", h, lib.macro_min_high());
+    }
     let h = high.unwrap_or(0) as i32;
     let lower = if h == 0 { zero.clone() } else { an(Some(1), h) };
     let nominal = an(None, h);
@@ -308,8 +314,9 @@ fn run_wb_mc(
                 let mut ls = sim::lockstep::LockstepPort::new(port, gate, pins, hold, n);
                 let r = wb::run(&mut ls, &prog, a.reset_cycles, a.cycles)?;
                 println!(
-                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
-                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}{}",
+                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong,
+                    if ls.pins.mems.is_empty() { String::new() } else { format!("; macro contents differ in {} samples", ls.mem_wrong_cycles) }
                 );
                 if ls.watch_enabled() {
                     ls.finish_watch();
@@ -568,8 +575,9 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                     sim::lockstep::LockstepPort::new(port, gate, pins, &hold, n);
                 let r = cpu_harness::run_port(&mut ls, a.reset_cycles, a.cycles)?;
                 println!(
-                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
-                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}{}",
+                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong,
+                    if ls.pins.mems.is_empty() { String::new() } else { format!("; macro contents differ in {} samples", ls.mem_wrong_cycles) }
                 );
                 if ls.watch_enabled() {
                     ls.finish_watch();
@@ -711,8 +719,9 @@ fn run_cpu_programs(
                 let mut ls = sim::lockstep::LockstepPort::new(port, new_gate()?, pins, hold, n);
                 let r = a.prog.run_all(&mut ls, progs, a.reset_cycles)?;
                 println!(
-                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}",
-                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}{}",
+                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong,
+                    if ls.pins.mems.is_empty() { String::new() } else { format!("; macro contents differ in {} samples", ls.mem_wrong_cycles) }
                 );
                 ls.toggle_report(a.prog.toggle_out.as_deref())?;
                 ok &= ls.wrong_cycles == 0;

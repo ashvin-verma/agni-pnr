@@ -26,6 +26,7 @@ pub fn export_problem(
     let max_depth = netlist
         .cells
         .iter()
+        .filter(|c| !celllib.macros.contains_key(&c.cell_type))
         .map(|c| cell_def_for(celllib, &c.cell_type).depth)
         .max()
         .unwrap_or(1);
@@ -51,10 +52,15 @@ pub fn export_problem(
                 })
             })
             .collect();
-        cells.push(json!({
+        let mut cj = json!({
             "name": c.name, "type": c.cell_type,
             "w": def.width, "d": def.depth, "pins": pins,
-        }));
+        });
+        if let Some(m) = celllib.macros.get(&c.cell_type) {
+            // sequential; outputs `delay` rt after the launch edge
+            cj["macro"] = json!({"seq": true, "delay": m.timing.access});
+        }
+        cells.push(cj);
     }
 
     // top-level ports (fixed terminals), in the placer's order
@@ -149,9 +155,16 @@ pub fn place_from_init(
         log::warn!("placement-init: {} cells missing from positions file", missing);
     }
 
-    let rows = abacus_legalize(&mut state, &target)?;
+    let macros: Vec<usize> = netlist
+        .cells
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| celllib.macros.contains_key(&c.cell_type))
+        .map(|(i, _)| i)
+        .collect();
+    let rows = abacus_legalize(&mut state, &target, &macros)?;
     state.recompute_all_hpwl();
-    if !placement_is_legal_fast(&state) {
+    if !placement_is_legal_fast(&state, &macros) || !macros_clear(&state, &macros) {
         bail!("abacus legalizer produced an illegal placement");
     }
     log::info!(
@@ -161,6 +174,9 @@ pub fn place_from_init(
         state.total_hpwl
     );
 
+    if refine_temp > 0.0 && !macros.is_empty() {
+        bail!("--refine-temp > 0 is not supported with hard macros (the slot annealer assumes one row pitch)");
+    }
     if refine_temp > 0.0 {
         let mut rows = rows;
         let max_depth = state.cells.iter().map(|c| c.depth).max().unwrap_or(1);
@@ -205,6 +221,9 @@ struct RowState {
     cells: Vec<usize>,
     clusters: Vec<Cluster>,
     used: i32, // sum of (width + spacing_x)
+    /// free x segment of the row (rows are split around fixed macros)
+    lo: i32,
+    hi: i32,
 }
 
 /// Abacus legalization (Spindler et al.): cells sorted by x are inserted
@@ -213,9 +232,18 @@ struct RowState {
 /// the row. Cell "width" includes the mandatory x-spacing, so abutting
 /// clusters satisfy the spacing rule. Rows that cannot hold the cell
 /// (capacity) are skipped, spilling to neighbouring rows.
-fn abacus_legalize(state: &mut PlacementState, target: &[(f64, f64)]) -> Result<Vec<Vec<usize>>> {
+fn abacus_legalize(
+    state: &mut PlacementState,
+    target: &[(f64, f64)],
+    macros: &[usize],
+) -> Result<Vec<Vec<usize>>> {
     let n = state.cells.len();
-    let max_depth = state.cells.iter().map(|c| c.depth).max().unwrap_or(1);
+    let mut is_macro = vec![false; n];
+    for &m in macros {
+        is_macro[m] = true;
+    }
+    // row pitch from the standard cells only: a macro spans many rows
+    let max_depth = (0..n).filter(|&i| !is_macro[i]).map(|i| state.cells[i].depth).max().unwrap_or(1);
     let pitch = max_depth + state.spacing_z;
     let nrows = row_count(state.max_z, max_depth, pitch);
     if nrows == 0 {
@@ -223,15 +251,59 @@ fn abacus_legalize(state: &mut PlacementState, target: &[(f64, f64)]) -> Result<
     }
     let cap = state.max_x + state.spacing_x; // last cell needs no trailing spacing
     let sx = state.spacing_x;
-    let mut rows: Vec<RowState> = (0..nrows)
-        .map(|_| RowState {
-            cells: Vec::new(),
-            clusters: Vec::new(),
-            used: 0,
-        })
-        .collect();
+    let sz = state.spacing_z;
 
-    let mut order: Vec<usize> = (0..n).collect();
+    // Fixed macros: at their global-placement target, x clamped into the die
+    // with one spacing of margin, z snapped to a row start (never row 0, so
+    // the north-facing input pins keep a routing channel). Every row whose
+    // band meets the macro (plus spacing) is split around it.
+    let mut blocked: Vec<Vec<(i32, i32)>> = vec![Vec::new(); nrows];
+    let mut placed: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for &m in macros {
+        let c = state.cells[m];
+        let (tx, tz) = target[m];
+        let mx = (tx.round() as i32).clamp(sx, (state.max_x - c.width - sx).max(sx));
+        let max_r = ((state.max_z - c.depth - sz) / pitch).max(1);
+        let mr = ((tz / f64::from(pitch)).round() as i32).clamp(1, max_r);
+        let mz = mr * pitch;
+        if mz + c.depth > state.max_z || mx + c.width > state.max_x {
+            bail!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z);
+        }
+        for &(ox, oz, ow, od) in &placed {
+            if mx < ox + ow + sx && ox < mx + c.width + sx && mz < oz + od + sz && oz < mz + c.depth + sz {
+                bail!("macros overlap (multiple macros need a macro placer)");
+            }
+        }
+        placed.push((mx, mz, c.width, c.depth));
+        state.positions[m] = (mx, mz);
+        for (r, b) in blocked.iter_mut().enumerate() {
+            let rz = r as i32 * pitch;
+            if rz < mz + c.depth + sz && mz - sz < rz + max_depth {
+                // left cells need x + width + sx <= mx; right cells x >= mx + w + sx
+                b.push((mx, mx + c.width + sx));
+            }
+        }
+        log::info!("placement-init: macro {} fixed at ({}, {}), {}x{}", m, mx, mz, c.width, c.depth);
+    }
+
+    // free segments per row: [lo, hi); a cell of padded width w at x is
+    // legal iff lo <= x and x + w <= hi
+    let mut rows: Vec<RowState> = Vec::new();
+    let mut segs_of_row: Vec<Vec<usize>> = vec![Vec::new(); nrows];
+    for r in 0..nrows {
+        let mut b = blocked[r].clone();
+        b.sort();
+        let mut lo = 0;
+        for (a, e) in b.into_iter().chain(std::iter::once((cap, cap))) {
+            if a > lo {
+                segs_of_row[r].push(rows.len());
+                rows.push(RowState { cells: Vec::new(), clusters: Vec::new(), used: 0, lo, hi: a });
+            }
+            lo = lo.max(e);
+        }
+    }
+
+    let mut order: Vec<usize> = (0..n).filter(|&i| !is_macro[i]).collect();
     order.sort_by(|&a, &b| target[a].0.partial_cmp(&target[b].0).unwrap().then(a.cmp(&b)));
 
     // x of the appended cell after collapse, without mutating the row
@@ -240,7 +312,7 @@ fn abacus_legalize(state: &mut PlacementState, target: &[(f64, f64)]) -> Result<
         let mut j = row.clusters.len();
         let mut x;
         loop {
-            x = (cur.q / cur.e).clamp(0.0, f64::from((cap - cur.w).max(0)));
+            x = (cur.q / cur.e).clamp(f64::from(row.lo), f64::from((row.hi - cur.w).max(row.lo)));
             if j == 0 {
                 break;
             }
@@ -286,14 +358,16 @@ fn abacus_legalize(state: &mut PlacementState, target: &[(f64, f64)]) -> Result<
                         continue;
                     }
                 }
-                let row = &rows[r];
-                if row.used + w > cap {
-                    continue;
-                }
-                let x = trial(row, tx, w);
-                let cost = (x - tx) * (x - tx) + dz * dz;
-                if best.map_or(true, |(_, bc)| cost < bc) {
-                    best = Some((r, cost));
+                for &si in &segs_of_row[r] {
+                    let row = &rows[si];
+                    if row.used + w > row.hi - row.lo {
+                        continue;
+                    }
+                    let x = trial(row, tx, w);
+                    let cost = (x - tx) * (x - tx) + dz * dz;
+                    if best.map_or(true, |(_, bc)| cost < bc) {
+                        best = Some((si, cost));
+                    }
                 }
             }
             if !any {
@@ -307,15 +381,15 @@ fn abacus_legalize(state: &mut PlacementState, target: &[(f64, f64)]) -> Result<
                 }
             }
         }
-        let Some((r, _)) = best else {
+        let Some((si, _)) = best else {
             bail!("abacus: no row can hold cell {} (area too small)", ci);
         };
-        let row = &mut rows[r];
+        let row = &mut rows[si];
         row.cells.push(ci);
         row.used += w;
         let mut cur = Cluster { x: tx, e: 1.0, q: tx, w, n: 1 };
         loop {
-            cur.x = (cur.q / cur.e).clamp(0.0, f64::from((cap - cur.w).max(0)));
+            cur.x = (cur.q / cur.e).clamp(f64::from(row.lo), f64::from((row.hi - cur.w).max(row.lo)));
             match row.clusters.last().copied() {
                 Some(prev) if prev.x + f64::from(prev.w) > cur.x => {
                     row.clusters.pop();
@@ -334,35 +408,73 @@ fn abacus_legalize(state: &mut PlacementState, target: &[(f64, f64)]) -> Result<
     }
 
     let mut out = Vec::with_capacity(nrows);
-    for (r, row) in rows.iter().enumerate() {
+    for (r, segs) in segs_of_row.iter().enumerate() {
         let z = r as i32 * pitch;
-        let mut k = 0usize;
-        for cl in &row.clusters {
-            let mut x = (cl.x.round() as i32).max(0);
-            for _ in 0..cl.n {
-                let ci = row.cells[k];
-                state.positions[ci] = (x, z);
-                x += state.cells[ci].width + sx;
-                k += 1;
+        let mut all = Vec::new();
+        for &si in segs {
+            let row = &rows[si];
+            let mut k = 0usize;
+            for cl in &row.clusters {
+                let mut x = (cl.x.round() as i32).max(row.lo);
+                for _ in 0..cl.n {
+                    let ci = row.cells[k];
+                    state.positions[ci] = (x, z);
+                    x += state.cells[ci].width + sx;
+                    k += 1;
+                }
             }
+            // guard against rounding-induced overlap between clusters
+            let mut cursor = row.lo;
+            for &ci in &row.cells {
+                let x = state.positions[ci].0.max(cursor);
+                state.positions[ci] = (x, z);
+                cursor = x + state.cells[ci].width + sx;
+            }
+            if cursor > row.hi {
+                bail!("abacus: row {} segment [{}, {}) overfull after rounding", r, row.lo, row.hi);
+            }
+            all.extend(row.cells.iter().copied());
         }
-        // guard against rounding-induced overlap between clusters
-        let mut cursor = 0;
-        for &ci in &row.cells {
-            let x = state.positions[ci].0.max(cursor);
-            state.positions[ci] = (x, z);
-            cursor = x + state.cells[ci].width + sx;
-        }
-        out.push(row.cells.clone());
+        out.push(all);
     }
     Ok(out)
 }
 
+/// Fixed macros must keep one spacing from every other cell.
+fn macros_clear(state: &PlacementState, macros: &[usize]) -> bool {
+    for &m in macros {
+        let (mx, mz) = state.positions[m];
+        let mc = state.cells[m];
+        for (i, &(x, z)) in state.positions.iter().enumerate() {
+            if i == m {
+                continue;
+            }
+            let c = state.cells[i];
+            if x < mx + mc.width + state.spacing_x
+                && mx < x + c.width + state.spacing_x
+                && z < mz + mc.depth + state.spacing_z
+                && mz < z + c.depth + state.spacing_z
+            {
+                log::warn!("cell {} at ({}, {}) overlaps macro {} at ({}, {})", i, x, z, m, mx, mz);
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// O(n log n) legality check (rows are disjoint in z by construction, so
 /// only bounds and same-row x spacing need checking).
-fn placement_is_legal_fast(state: &PlacementState) -> bool {
+fn placement_is_legal_fast(state: &PlacementState, macros: &[usize]) -> bool {
     let mut by_row: HashMap<i32, Vec<usize>> = HashMap::new();
     for (i, &(x, z)) in state.positions.iter().enumerate() {
+        if macros.contains(&i) {
+            let c = state.cells[i];
+            if x < 0 || z < 0 || x + c.width > state.max_x || z + c.depth > state.max_z {
+                return false;
+            }
+            continue;
+        }
         let c = state.cells[i];
         if x < 0 || z < 0 || x + c.width > state.max_x || z + c.depth > state.max_z {
             log::warn!("cell {} out of bounds at ({}, {})", i, x, z);

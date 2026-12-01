@@ -1,0 +1,14 @@
+# picorv32 with the register file kept as an unmapped $mem_v2 cell for the
+# register-file hard macro (flow: AGNI_MEM_MACRO=1). Otherwise as synth.ys.
+# Usage (from examples/picorv32/):
+#   yosys -p "read_verilog <path>/picorv32.v; script synth_macro.ys"
+
+synth -top picorv32 -run begin:fine
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX
+opt_clean
+stat
+select -assert-count 1 t:$mem_v2
+write_json picorv32_macro.json
