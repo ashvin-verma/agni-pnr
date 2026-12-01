@@ -405,13 +405,13 @@ fn last_change(tr: &[(u64, u64)]) -> usize {
     (1..tr.len()).filter(|&i| tr[i] != tr[i - 1]).last().unwrap_or(0)
 }
 
-fn rf_timing(abits: i32, bits: i32, high: i32) {
+fn rf_timing(abits: i32, bits: i32, high: i32, only: Option<&[&str]>) {
     let spec = RfSpec { abits, bits, delay_reps: 3 };
     let mut r = rf_rig(&spec);
     let words = 1u64 << abits;
     let mask = (1u64 << bits) - 1;
     // fill: word w = pattern
-    let pat = |w: u64| (w.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 7) & mask;
+    let pat = |w: u64| ((w + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 17) & mask;
     for w in 0..words {
         r.set("WE", true);
         r.set_bus("WA", abits, w);
@@ -442,46 +442,92 @@ fn rf_timing(abits: i32, bits: i32, high: i32) {
     r.set("WE", false);
     settle_cycle(&mut r);
 
-    // capture windows: per input pin, toggle at rise + off; record captured
+    // capture windows: per input pin, toggle at rise + off; a separate
+    // settle-based read checks what was captured
     let mut report: Vec<(String, i32, i32)> = Vec::new();
-    let pins: Vec<String> = r.def.ports.iter().filter(|p| p.name != "C" && p.direction == super::PortDirection::Input).map(|p| p.name.clone()).collect();
+    let pins: Vec<String> = r
+        .def
+        .ports
+        .iter()
+        .filter(|p| p.name != "C" && p.direction == super::PortDirection::Input)
+        .filter(|p| only.map_or(true, |o| o.contains(&p.name.as_str())))
+        .map(|p| p.name.clone())
+        .collect();
+    let read = |r: &mut RfRig, w: u64| -> u64 {
+        r.set("WE", false);
+        r.set_bus("RA1", abits, w);
+        settle_cycle(r);
+        r.read_bus("RD1", bits)
+    };
+    let write = |r: &mut RfRig, w: u64, d: u64| {
+        r.set("WE", true);
+        r.set_bus("WA", abits, w);
+        r.set_bus("WD", bits, d);
+        settle_cycle(r);
+        r.set("WE", false);
+        settle_cycle(r);
+    };
+    // a data value no word holds (so a write is always visible)
+    let marker = (0..=mask).map(|m| (!pat(1) ^ m) & mask).find(|m| (0..words).all(|w| pat(w) != *m)).unwrap();
     for pin in &pins {
+        let bit_of = |p: &str| -> u64 { p[p.find('[').unwrap() + 1..p.len() - 1].parse().unwrap() };
         let mut new_at = Vec::new();
         for off in -8..=8 {
-            // baseline state: WE=1 WA=1 WD=0 RA1=1 RA2=1, then toggle `pin`
-            r.set("WE", pin != "WE");
+            // known state: every word = pat(w), WE=0, all addresses 1
+            for w in [0u64, 1, 2, 3, 1 ^ (1 << 4.min(abits as u64 - 1)), 1 ^ 16 % words] {
+                if w < words {
+                    write(&mut r, w, pat(w));
+                }
+            }
             r.set_bus("WA", abits, 1);
-            r.set_bus("WD", bits, 0);
             r.set_bus("RA1", abits, 1);
             r.set_bus("RA2", abits, 1);
+            r.set_bus("WD", bits, pat(1));
             settle_cycle(&mut r);
-            // what to observe for each group
-            let base = (r.read_bus("RD1", bits), r.read_bus("RD2", bits));
-            let new_v = !current_level(&r, pin);
-            let (tr, _) = timed_edge(&mut r, &[(off, pin.clone(), new_v)], high, bits);
-            let fin = *tr.last().unwrap();
-            let captured = if pin.starts_with("WD") || pin == "WE" {
-                fin.0 != base.0
+            let mut ev: Vec<(i32, String, bool)> = Vec::new();
+            let captured;
+            if pin.starts_with("RA") {
+                let i = bit_of(pin);
+                let alt = 1 ^ (1 << i);
+                assert_ne!(pat(alt), pat(1));
+                ev.push((off, pin.clone(), !(1 >> i & 1 == 1)));
+                let (tr, _) = timed_edge(&mut r, &ev, high, bits);
+                let v = if pin.starts_with("RA1") { tr.last().unwrap().0 } else { tr.last().unwrap().1 };
+                assert!(v == pat(alt) || v == pat(1), "{} off {}: read {:x}", pin, off, v);
+                captured = v == pat(alt);
             } else if pin.starts_with("WA") {
-                // data 0 written to another word: word 1's ones survive? read word 1
+                let i = bit_of(pin);
+                let alt = 1 ^ (1 << i);
+                ev.push((-12, "WE".into(), true));
+                for k in 0..bits {
+                    ev.push((-12, format!("WD[{}]", k), marker >> k & 1 == 1));
+                }
+                ev.push((off, pin.clone(), !(1 >> i & 1 == 1)));
+                timed_edge(&mut r, &ev, high, bits);
                 r.set_bus("WA", abits, 1);
-                r.set("WE", false);
-                r.set_bus("RA1", abits, 1);
-                settle_cycle(&mut r);
-                // word 1 was written with 0 only if WA was NOT captured new
-                r.read_bus("RD1", bits) != 0
-            } else if pin.starts_with("RA1") {
-                fin.0 != base.0
+                let (a, o) = (read(&mut r, alt), read(&mut r, 1));
+                assert!((a == marker) != (o == marker), "{} off {}: alt {:x} one {:x}", pin, off, a, o);
+                captured = a == marker;
+            } else if pin.starts_with("WD") {
+                let i = bit_of(pin);
+                ev.push((-12, "WE".into(), true));
+                ev.push((off, pin.clone(), !(pat(1) >> i & 1 == 1)));
+                timed_edge(&mut r, &ev, high, bits);
+                let v = read(&mut r, 1);
+                captured = v == pat(1) ^ (1 << i);
+                assert!(captured || v == pat(1), "{} off {}: {:x}", pin, off, v);
             } else {
-                fin.1 != base.1
-            };
+                // WE: data = marker, toggled WE decides whether word 1 changes
+                for k in 0..bits {
+                    ev.push((-12, format!("WD[{}]", k), marker >> k & 1 == 1));
+                }
+                ev.push((off, "WE".into(), true));
+                timed_edge(&mut r, &ev, high, bits);
+                let v = read(&mut r, 1);
+                captured = v == marker;
+                assert!(captured || v == pat(1), "WE off {}: {:x}", off, v);
+            }
             new_at.push((off, captured));
-            // restore word 1 = pattern so the next point starts equal
-            r.set("WE", true);
-            r.set_bus("WA", abits, 1);
-            r.set_bus("WD", bits, pat(1) | 1);
-            settle_cycle(&mut r);
-            r.set("WE", false);
         }
         let setup = new_at.iter().filter(|(_, c)| *c).map(|(o, _)| *o).max();
         let hold = new_at.iter().filter(|(_, c)| !*c).map(|(o, _)| *o).min();
@@ -509,5 +555,75 @@ fn current_level(r: &RfRig, pin: &str) -> bool {
 
 #[test]
 fn mem_rf_4x4_timing() {
-    rf_timing(2, 4, 60);
+    rf_timing(2, 4, 60, None);
+}
+
+#[test]
+#[ignore] // ~minutes in the interpreted engine
+fn mem_rf_32x32() {
+    rf_random(5, 32, 60, 0xD1B54A32D192ED03);
+}
+
+#[test]
+#[ignore]
+fn mem_rf_32x32_timing() {
+    let pins = ["WD[0]", "WD[16]", "WD[31]", "WA[0]", "WA[4]", "WE", "RA1[0]", "RA1[4]", "RA2[0]", "RA2[4]"];
+    rf_timing(5, 32, 80, Some(&pins));
+}
+
+#[test]
+#[ignore]
+fn mem_debug_wa_edge() {
+    let (abits, bits, high) = (2, 4, 60);
+    let mut r = rf_rig(&RfSpec { abits, bits, delay_reps: 3 });
+    let off: i32 = std::env::var("OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let x0 = 4 + 8 * (1 + abits);
+    let z0 = 30;
+    let probes: Vec<(String, Pos3)> = vec![
+        ("wa0".into(), Pos3::new(12, 0, z0)),
+        ("nwa0".into(), Pos3::new(16, 0, z0)),
+        ("nwen".into(), Pos3::new(8, 0, z0)),
+        ("cd".into(), Pos3::new(2, 0, 16)),
+        ("LK0".into(), Pos3::new(x0, 2, z0)),
+        ("LK1".into(), Pos3::new(x0, 2, z0 + 6)),
+        ("LK2".into(), Pos3::new(x0, 2, z0 + 12)),
+        ("LK3".into(), Pos3::new(x0, 2, z0 + 18)),
+    ];
+    for w in 0..4u64 {
+        r.set("WE", true);
+        r.set_bus("WA", abits, w);
+        r.set_bus("WD", bits, w + 1);
+        settle_cycle(&mut r);
+    }
+    r.set("WE", false);
+    r.set_bus("WA", abits, 1);
+    settle_cycle(&mut r);
+    settle_cycle(&mut r);
+    r.set("WE", true);
+    r.set_bus("WD", bits, 0xA);
+    let mut last = String::new();
+    for t in -12..high + 80 {
+        if t == off {
+            r.set("WA[0]", false);
+        }
+        if t == 0 {
+            r.set("C", true);
+        }
+        if t == high {
+            r.set("C", false);
+        }
+        r.rig.tick();
+        let s: Vec<String> = probes.iter().map(|(n, p)| format!("{}={:2}", n, r.rig.level(*p))).collect();
+        let line = s.join(" ");
+        if line != last {
+            println!("t={:3} {}", t + 1, line);
+            last = line;
+        }
+    }
+    r.set("WE", false);
+    for w in 0..4u64 {
+        r.set_bus("RA1", abits, w);
+        settle_cycle(&mut r);
+        println!("word {} = {:x}", w, r.read_bus("RD1", bits));
+    }
 }
