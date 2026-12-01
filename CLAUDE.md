@@ -510,3 +510,22 @@ register file is 1,024 of them plus ~5.7k mux cells), 11,904 nets.
 - Only shapes with an MCHPRS proof are accepted: `mem::measured(abits, bits, tier)`. Tier proofs:
   `mem_rf_4x4_tier`, `mem_rf_4x4_tier_timing`, `mem_rf_tier_geometry`, ignored
   `mem_rf_32x32_tier{,_timing}` and `RF_TIER=12 mem_rf_clocked_sweep`.
+- Results (tmp/tier, binary from 65cb994, defaults + AGNI_MEM_MACRO=1, new gpl runs for tier;
+  edge rows are the 5457e5e runs in tmp/rfm). All: 0 failed, 0 HARD, 0 router/hold violations,
+  lockstep + register-file content check clean, CHECK PASS in MCHPRS.
+
+  | run | mode | die (gpl area) | schem | reg2reg | high | period | time / peak |
+  |---|---|---|---|---|---|---|---|
+  | picorv32 s11 | edge | 1872x1872 | 1870x12x1867 | 604 | 108 | 959 | 408 s / 878 MB |
+  | picorv32 s11 | tier | 1808x1792 | 1807x21x1789 | 486 | 75 | **773** | 274 s / 934 MB |
+  | VexRiscv s1 | edge | 1968x1968 | | 642 | 75 | 897 | 478 s / 958 MB |
+  | VexRiscv s1 | tier | 1904x1888 | 1882x21x1874 | 553 | 70 | **791** | 369 s / 1056 MB |
+  | VexRiscv s2 | edge | 1968x1968 | 1955x12x1952 | 570 | 73 | 804 | ~450 s |
+  | VexRiscv s2 | tier | 1904x1888 | 1887x21x1874 | 526 | 62 | **736** | 381 s / 1060 MB |
+
+  picorv32 s11 without the macro is 775 rt (reg2reg 504, high 69; rerun with the new binary: same route
+  hash a2959afbd36e9a92, 617 s / 1780 MB). Edge mode with the new binary on
+  the old placement is bit-identical (route hash 96c2337261ab5e09, 959 rt).
+- Open: the riser strips are fixed north/south of the body, so a macro can only be placed with
+  both strips inside the die; the clock still enters through one C pin riser (no spine from below).
+  Only one macro per design (Abacus refuses overlaps).
