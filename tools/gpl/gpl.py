@@ -250,6 +250,10 @@ def main():
                     help="weight of the critical driver->sink distances (0 = off)")
     ap.add_argument("--timing-span", type=float, default=0.2,
                     help="slack window, as a fraction of the period, that counts as critical")
+    ap.add_argument("--macro-snap-it", type=int, default=100,
+                    help="iteration at which hard macros move to the nearer west/east die edge and "
+                         "stay fixed (pins are on their north/south faces; mid-die a macro walls off "
+                         "north-south routes); <0 = leave them free")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
     a = ap.parse_args()
@@ -370,6 +374,8 @@ def main():
 
     t_start = time.time()
     best = None
+    macro_idx = torch.nonzero(is_macro).flatten()
+    macro_fix = None
     for it in range(a.iters):
         if a.timing_w > 0 and it >= 100 and it % 10 == 0:
             T_now, n_crit = run_sta(True)
@@ -383,6 +389,14 @@ def main():
         with torch.no_grad():
             pos[:, 0] = torch.max(torch.min(pos[:, 0], lim_hi[:, 0]), lim_lo[:, 0])
             pos[:, 1] = torch.max(torch.min(pos[:, 1], lim_hi[:, 1]), lim_lo[:, 1])
+            if macro_idx.numel() and a.macro_snap_it >= 0 and it >= a.macro_snap_it:
+                if macro_fix is None:
+                    macro_fix = pos[macro_idx].clone()
+                    hw = half[macro_idx, 0]
+                    lo, hi = hw + sx, W - hw - sx
+                    macro_fix[:, 0] = torch.where(macro_fix[:, 0] - lo < hi - macro_fix[:, 0], lo, hi)
+                    print(f"[gpl] it {it}: macros fixed at the die edge, centers {macro_fix.cpu().tolist()}", flush=True)
+                pos[macro_idx] = macro_fix
         o = float(ovf)
         if it % 5 == 0 or True:
             # lambda schedule: grow while overflow above target
@@ -394,7 +408,7 @@ def main():
                 h = float(hpwl(px, pz, pin_net, n_nets))
             print(f"[gpl] it {it:5d}  hpwl {h:12.0f}  ovf {o:.3f}  pin_ovf {pin_ovf:.3f}  "
                   f"lam {lam:.2e}  gamma {gamma:.1f}  t {time.time()-t_start:.1f}s", flush=True)
-        if it > 100 and o < a.stop_overflow and it % 10 == 0:
+        if it > 100 and o < a.stop_overflow and it % 10 == 0 and (macro_fix is None or it > a.macro_snap_it + 100):
             # require a few more iterations of wl refinement at stable overflow
             stable = getattr(main, "_stable", 0) + 1
             main._stable = stable
