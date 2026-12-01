@@ -2069,13 +2069,31 @@ fn route_guarded(
             placement.cell_positions.get(&cell.id),
             celllib.get(&cell.cell_type),
         ) {
-            for x in 0..celldef.width {
-                // y=-1 included: cell components' support blocks live
-                // there, and foreign wires below would break them
-                for y in -1..celldef.height {
-                    for z in 0..celldef.depth {
-                        let p = *pos + Pos3::new(x, y, z);
-                        grid.mark_cell_interior(p);
+            match celllib.macros.get(&cell.cell_type).filter(|m| m.tier > 0) {
+                // tier macro: the body is below the routing grid; only its
+                // riser strips (keep-out) are closed, from the grid bottom
+                // up to the pin layer + 1. The logic over the body is free.
+                Some(m) => {
+                    for r in &m.keepout {
+                        for x in r[0]..=r[2] {
+                            for z in r[1]..=r[3] {
+                                for y in bounds.y0..=1 {
+                                    grid.mark_cell_interior(*pos + Pos3::new(x, y, z));
+                                }
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for x in 0..celldef.width {
+                        // y=-1 included: cell components' support blocks live
+                        // there, and foreign wires below would break them
+                        for y in -1..celldef.height {
+                            for z in 0..celldef.depth {
+                                let p = *pos + Pos3::new(x, y, z);
+                                grid.mark_cell_interior(p);
+                            }
+                        }
                     }
                 }
             }

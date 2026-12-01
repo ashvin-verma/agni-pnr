@@ -99,7 +99,15 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let mut footprint: i64 = 0;
     for cell in &netlist.cells {
         let def = cell_def_for(celllib, &cell.cell_type);
-        footprint += i64::from(def.width + spacing_x) * i64::from(def.depth + spacing_z);
+        match celllib.macros.get(&cell.cell_type).filter(|m| m.tier > 0) {
+            // tier macro: the logic tier only loses the riser strips
+            Some(m) => {
+                for r in &m.keepout {
+                    footprint += i64::from(r[2] - r[0] + 1 + spacing_x) * i64::from(r[3] - r[1] + 1 + spacing_z);
+                }
+            }
+            None => footprint += i64::from(def.width + spacing_x) * i64::from(def.depth + spacing_z),
+        }
     }
     let port_bits: i64 = netlist
         .ports

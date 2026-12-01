@@ -59,6 +59,12 @@ pub fn export_problem(
         if let Some(m) = celllib.macros.get(&c.cell_type) {
             // sequential; outputs `delay` rt after the launch edge
             cj["macro"] = json!({"seq": true, "delay": m.timing.access});
+            if m.tier > 0 {
+                // body under the logic tier: gpl gives it density only on
+                // the riser strips and never snaps it to a die edge
+                cj["macro"]["tier"] = json!(m.tier);
+                cj["macro"]["keepout"] = json!(m.keepout);
+            }
         }
         cells.push(cj);
     }
@@ -162,9 +168,24 @@ pub fn place_from_init(
         .filter(|(_, c)| celllib.macros.contains_key(&c.cell_type))
         .map(|(i, _)| i)
         .collect();
-    let rows = abacus_legalize(&mut state, &target, &macros)?;
+    // per macro, the footprint rectangles closed to standard cells: the
+    // whole body for a flat macro, the riser strips for a tier macro
+    let keep: Vec<Vec<[i32; 4]>> = macros
+        .iter()
+        .map(|&i| {
+            let t = &netlist.cells[i].cell_type;
+            let m = &celllib.macros[t];
+            if m.tier > 0 {
+                m.keepout.clone()
+            } else {
+                let c = state.cells[i];
+                vec![[0, 0, c.width - 1, c.depth - 1]]
+            }
+        })
+        .collect();
+    let rows = abacus_legalize(&mut state, &target, &macros, &keep)?;
     state.recompute_all_hpwl();
-    if !placement_is_legal_fast(&state, &macros) || !macros_clear(&state, &macros) {
+    if !placement_is_legal_fast(&state, &macros) || !macros_clear(&state, &macros, &keep) {
         bail!("abacus legalizer produced an illegal placement");
     }
     log::info!(
@@ -236,6 +257,7 @@ fn abacus_legalize(
     state: &mut PlacementState,
     target: &[(f64, f64)],
     macros: &[usize],
+    keep: &[Vec<[i32; 4]>],
 ) -> Result<Vec<Vec<usize>>> {
     let n = state.cells.len();
     let mut is_macro = vec![false; n];
@@ -259,7 +281,7 @@ fn abacus_legalize(
     // band meets the macro (plus spacing) is split around it.
     let mut blocked: Vec<Vec<(i32, i32)>> = vec![Vec::new(); nrows];
     let mut placed: Vec<(i32, i32, i32, i32)> = Vec::new();
-    for &m in macros {
+    for (mi, &m) in macros.iter().enumerate() {
         let c = state.cells[m];
         let (tx, tz) = target[m];
         let mx = (tx.round() as i32).clamp(sx, (state.max_x - c.width - sx).max(sx));
@@ -276,14 +298,20 @@ fn abacus_legalize(
         }
         placed.push((mx, mz, c.width, c.depth));
         state.positions[m] = (mx, mz);
-        for (r, b) in blocked.iter_mut().enumerate() {
-            let rz = r as i32 * pitch;
-            if rz < mz + c.depth + sz && mz - sz < rz + max_depth {
-                // left cells need x + width + sx <= mx; right cells x >= mx + w + sx
-                b.push((mx, mx + c.width + sx));
+        for k in &keep[mi] {
+            let (x0, z0, x1, z1) = (mx + k[0], mz + k[1], mx + k[2] + 1, mz + k[3] + 1);
+            for (r, b) in blocked.iter_mut().enumerate() {
+                let rz = r as i32 * pitch;
+                if rz < z1 + sz && z0 - sz < rz + max_depth {
+                    // left cells need x + width + sx <= x0; right cells x >= x1 + sx
+                    b.push((x0, x1 + sx));
+                }
             }
         }
-        log::info!("placement-init: macro {} fixed at ({}, {}), {}x{}", m, mx, mz, c.width, c.depth);
+        log::info!(
+            "placement-init: macro {} fixed at ({}, {}), {}x{}, rows closed over {:?}",
+            m, mx, mz, c.width, c.depth, keep[mi]
+        );
     }
 
     // free segments per row: [lo, hi); a cell of padded width w at x is
@@ -441,20 +469,20 @@ fn abacus_legalize(
 }
 
 /// Fixed macros must keep one spacing from every other cell.
-fn macros_clear(state: &PlacementState, macros: &[usize]) -> bool {
-    for &m in macros {
+fn macros_clear(state: &PlacementState, macros: &[usize], keep: &[Vec<[i32; 4]>]) -> bool {
+    for (mi, &m) in macros.iter().enumerate() {
         let (mx, mz) = state.positions[m];
-        let mc = state.cells[m];
         for (i, &(x, z)) in state.positions.iter().enumerate() {
             if i == m {
                 continue;
             }
             let c = state.cells[i];
-            if x < mx + mc.width + state.spacing_x
-                && mx < x + c.width + state.spacing_x
-                && z < mz + mc.depth + state.spacing_z
-                && mz < z + c.depth + state.spacing_z
-            {
+            let hit = keep[mi].iter().any(|k| {
+                let (x0, z0, x1, z1) = (mx + k[0], mz + k[1], mx + k[2] + 1, mz + k[3] + 1);
+                x < x1 + state.spacing_x && x0 < x + c.width + state.spacing_x
+                    && z < z1 + state.spacing_z && z0 < z + c.depth + state.spacing_z
+            });
+            if hit && !macros.contains(&i) {
                 log::warn!("cell {} at ({}, {}) overlaps macro {} at ({}, {})", i, x, z, m, mx, mz);
                 return false;
             }

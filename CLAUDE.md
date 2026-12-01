@@ -490,3 +490,23 @@ register file is 1,024 of them plus ~5.7k mux cells), 11,904 nets.
 - 3D evidence (`examples/vexriscv/route_stats.py` on an AGNI_DUMP_ROUTES dump): cells cover
   6.7% of the die, every layer < 8% filled, top 1% of nets carry 49% of the wire; the long
   nets are clk and the register-file read-address/select nets spanning the whole die.
+
+## Register-file macro on its own tier (2026-12-01, branch macro-tier)
+
+`AGNI_MEM_MACRO=1` maps 32x32 2R1W memories to the generated macro (`celllib/mem.rs regfile`).
+`AGNI_MACRO_PLACE=tier` (default) | `edge` picks how it is placed:
+- **tier**: `RfSpec.tier = TIER_D` (12). The flat body moves 12 blocks down (top at y -6, one air
+  block under the lowest routed support at -4) and every pin gets a staircase riser up to y 0:
+  inputs (north face, z 0): pin, repeater, 12-step descending staircase, repeater, old pin;
+  outputs (south face): 12-step climbing staircase, repeater, pin. Footprint 388 x 20 x 259.
+  Riser repeaters add 2 rt to C and inputs, 1 to outputs (setup/hold unchanged).
+  `logic_keepout(def)` = the bounding boxes of block z-runs at y >= `LOGIC_TIER_MIN_Y` (-5): for
+  the tier macro two 8-deep riser strips; the logic tier over the body is free. Router marks only
+  those strips (grid bottom .. y 1) as cell interior; Abacus closes rows only over them;
+  `effective_area` counts only them; gpl gets `macro.tier/keepout`, puts density only on the
+  strips and does not edge-snap, so wirelength centres the macro under its cells.
+- **edge**: the flat macro (388 x 8 x 229) walls off every routing layer, gpl snaps it to the
+  nearer west/east die edge at it 100 (`--macro-snap-it`). Unchanged from 5457e5e.
+- Only shapes with an MCHPRS proof are accepted: `mem::measured(abits, bits, tier)`. Tier proofs:
+  `mem_rf_4x4_tier`, `mem_rf_4x4_tier_timing`, `mem_rf_tier_geometry`, ignored
+  `mem_rf_32x32_tier{,_timing}` and `RF_TIER=12 mem_rf_clocked_sweep`.

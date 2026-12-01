@@ -159,13 +159,14 @@ impl CellLibrary {
     /// timing proof (only reachable with AGNI_MEM_MACRO=1).
     fn add_regfile(&mut self, t: &str) {
         let (abits, bits) = mem::parse_name(t).unwrap_or_else(|| panic!("bad macro name {}", t));
-        let timing = mem::measured(abits, bits).unwrap_or_else(|| {
-            panic!("{}: no MCHPRS timing proof for this shape (see celllib/mem_tests.rs)", t)
+        let tier = mem::macro_tier();
+        let timing = mem::measured(abits, bits, tier).unwrap_or_else(|| {
+            panic!("{} (tier {}): no MCHPRS timing proof for this shape (see celllib/mem_tests.rs)", t, tier)
         });
         if !self.dff_fall {
             panic!("{}: the register-file macro needs the falling-launch flops (large design or AGNI_DFF=fall)", t);
         }
-        let (mut def, meta) = mem::regfile(&mem::RfSpec { abits, bits, delay_reps: 3 });
+        let (mut def, meta) = mem::regfile(&mem::RfSpec { abits, bits, delay_reps: 3, tier });
         assert_eq!(def.name, t);
         def.delay_ticks = timing.access as u32;
         for port in def.ports.iter_mut() {
@@ -174,12 +175,14 @@ impl CellLibrary {
                 PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
             }
         }
+        let keepout = mem::logic_keepout(&def);
         log::info!(
-            "macro {}: {}x{}x{} blocks, access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt",
-            t, def.width, def.height, def.depth, timing.access, timing.setup, timing.hold, timing.min_high
+            "macro {}: {}x{}x{} blocks, access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, {}",
+            t, def.width, def.height, def.depth, timing.access, timing.setup, timing.hold, timing.min_high,
+            if tier > 0 { format!("tier {} below the logic, keep-out {:?}", tier, keepout) } else { "flat (edge mode)".into() }
         );
         self.cells.insert(t.to_string(), def);
-        self.macros.insert(t.to_string(), mem::MacroInfo { timing, meta: std::sync::Arc::new(meta) });
+        self.macros.insert(t.to_string(), mem::MacroInfo { timing, meta: std::sync::Arc::new(meta), tier, keepout });
     }
 
     /// Sequential cell: flops and macros (all inputs but C are captured on

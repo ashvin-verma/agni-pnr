@@ -368,6 +368,10 @@ pub struct RfSpec {
     pub bits: i32,
     /// delay-4 repeaters in the write-window delay chain
     pub delay_reps: i32,
+    /// 0 = flat (the body spans the pin layer and the routing layers);
+    /// D > 0 = tier: the body sits D blocks below the pin layer and every
+    /// pin is brought up to y = 0 by a staircase riser (see `tierize`)
+    pub tier: i32,
 }
 
 /// Everything the tests and the flow need besides the CellDef.
@@ -612,18 +616,138 @@ pub fn regfile(spec: &RfSpec) -> (CellDef, RfMeta) {
     }
 
     let width = east_end + 2;
+    let mut meta_planes = planes;
+    let mut height = 8;
+    let mut depth = depth;
+    if spec.tier > 0 {
+        let (nb, d_new) = tierize(&b, &mut ports, &mut meta_planes, &mut flop_c, spec.tier, depth);
+        b = nb;
+        depth = d_new;
+        height = spec.tier + 8;
+    }
     let blocks = b.finish();
     let def = CellDef {
         name: format!("$__AGNI_RF_{}x{}_", words, bits),
         width,
-        height: 8,
+        height,
         depth,
         delay_ticks: 0,
         ports,
         blocks,
     };
-    let [p0, p1]: [PlaneIo; 2] = planes.try_into().unwrap();
+    let [p0, p1]: [PlaneIo; 2] = meta_planes.try_into().unwrap();
     (def, RfMeta { planes: [p0, p1], flop_c, words })
+}
+
+/// Tier geometry: the flat body moves to y - D and z + `TIER_ZN(D)`; every
+/// input pin gets a riser going north and up, every output pin one going
+/// south and up, so all pins are at y = 0 on the north (z = 0) and south
+/// (z = depth - 1) faces, like a standard cell. Riser of an input pin at x:
+///   z=0 pin wire (y 0), z=1 repeater (input north), z=2 wire (y 0),
+///   z=2+k wire at y=-k (k = 1..D, descending staircase), z=3+D repeater at
+///   y=-D, z=4+D the old pin (body z = 0)
+/// so the router needs strength 1 at the pin and the old pin gets 15.
+/// Output riser from the old pin (body z = d0-1, strength 15): climbing
+/// staircase z+k at y=-D+k (k = 1..D), then a repeater and the new pin wire
+/// at y = 0 (drive 15). Rises at x pitch >= 2 never touch each other; only
+/// the top few steps (y >= -5) are inside the routing grid (y >= -4) and
+/// need a keep-out strip in the logic tier (`logic_keepout`).
+fn tierize(
+    b: &Builder,
+    ports: &mut [CellPort],
+    planes: &mut [PlaneIo],
+    flop_c: &mut [(String, Pos3)],
+    d: i32,
+    d0: i32,
+) -> (Builder, i32) {
+    let zn = d + 4;
+    let sh = Pos3::new(0, -d, zn);
+    let mut nb = Builder::default();
+    for (k, s) in &b.blocks {
+        nb.put(Pos3::new(k.0, k.1, k.2) + sh, s);
+    }
+    for (k, n) in &b.nets {
+        nb.nets.insert((k.0, k.1 - d, k.2 + zn), n.clone());
+    }
+    for pl in planes.iter_mut() {
+        for v in [&mut pl.wbl_in, &mut pl.lk_in, &mut pl.rsn_in, &mut pl.rbl_out] {
+            for q in v.iter_mut() {
+                *q = *q + sh;
+            }
+        }
+        for w in pl.store.iter_mut() {
+            for q in w.iter_mut() {
+                *q = *q + sh;
+            }
+        }
+        pl.z_end += zn;
+    }
+    for (_, q) in flop_c.iter_mut() {
+        *q = *q + sh;
+    }
+    let depth = zn + d0 + d + 2;
+    for p in ports.iter_mut() {
+        let x = p.position.x;
+        assert_eq!(p.position.y, 0);
+        match p.direction {
+            PortDirection::Input => {
+                assert_eq!(p.position.z, 0);
+                let (t, r) = (format!("t:{}", p.name), format!("r:{}", p.name));
+                nb.wn(x, 0, 0, &t);
+                nb.rep(x, 0, 1, "north", 1);
+                nb.wn(x, 0, 2, &r);
+                for k in 1..=d {
+                    nb.wn(x, -k, 2 + k, &r);
+                }
+                nb.rep(x, -d, 3 + d, "north", 1);
+                p.position = Pos3::new(x, 0, 0);
+            }
+            PortDirection::Output => {
+                assert_eq!(p.position.z, d0 - 1);
+                let z_old = zn + d0 - 1;
+                let o = nb.nets.get(&(x, -d, z_old)).cloned().expect("output pin wire");
+                for k in 1..=d {
+                    nb.wn(x, -d + k, z_old + k, &o);
+                }
+                nb.rep(x, 0, z_old + d + 1, "north", 1);
+                nb.wn(x, 0, z_old + d + 2, &format!("p{}", o));
+                assert_eq!(z_old + d + 2, depth - 1);
+                p.position = Pos3::new(x, 0, depth - 1);
+            }
+        }
+    }
+    (nb, depth)
+}
+
+/// Lowest y the logic tier uses: routed wires go down to y = -3 on supports
+/// at -4, and one block of air keeps them apart from anything below.
+pub const LOGIC_TIER_MIN_Y: i32 = -5;
+
+/// Footprint rectangles `(x0, z0, x1, z1)` (inclusive, cell-relative) that
+/// standard cells and routes must keep out of: the bounding box of each
+/// z-run of blocks at y >= `LOGIC_TIER_MIN_Y`. A flat macro gives its whole
+/// footprint; a tier macro only its two riser strips.
+pub fn logic_keepout(def: &CellDef) -> Vec<[i32; 4]> {
+    let mut by_z: BTreeMap<i32, (i32, i32)> = BTreeMap::new();
+    for bp in &def.blocks {
+        if bp.pos.y >= LOGIC_TIER_MIN_Y {
+            let e = by_z.entry(bp.pos.z).or_insert((bp.pos.x, bp.pos.x));
+            e.0 = e.0.min(bp.pos.x);
+            e.1 = e.1.max(bp.pos.x);
+        }
+    }
+    let mut out: Vec<[i32; 4]> = Vec::new();
+    for (z, (x0, x1)) in by_z {
+        match out.last_mut() {
+            Some(r) if r[3] + 1 == z => {
+                r[0] = r[0].min(x0);
+                r[2] = r[2].max(x1);
+                r[3] = z;
+            }
+            _ => out.push([x0, z, x1, z]),
+        }
+    }
+    out
 }
 
 fn in_port_at(name: &str, x: i32, z: i32) -> CellPort {
@@ -667,10 +791,21 @@ pub struct RfTiming {
 /// Guard added to every measured edge.
 const GUARD: i32 = 4;
 
-pub fn measured(abits: i32, bits: i32) -> Option<RfTiming> {
+pub fn measured(abits: i32, bits: i32, tier: i32) -> Option<RfTiming> {
     // (abits, bits, access after fall, setup, hold, min high), measured
     const M: [(i32, i32, i32, i32, i32, i32); 2] = [(2, 4, 30, 1, 5, 30), (5, 32, 78, 1, 25, 50)];
-    M.iter().find(|m| m.0 == abits && m.1 == bits).map(|m| RfTiming {
+    // the same, tier geometry (TIER_D): C and inputs +2 rt of riser
+    // repeaters, outputs +1. 32x32: clock arrival 3..28 rt, access 80 /
+    // write-first 81, window setup 1 / hold 25; clocked high 48 passes,
+    // 45 fails, low >= 82 (high 80: period 162 passes, 160 fails).
+    // 4x4: access 27 / 33, setup 1 / hold 5, high 20..60 pass.
+    const MT: [(i32, i32, i32, i32, i32, i32); 2] = [(2, 4, 33, 1, 5, 30), (5, 32, 81, 1, 25, 50)];
+    let table: &[(i32, i32, i32, i32, i32, i32)] = match tier {
+        0 => &M,
+        TIER_D => &MT,
+        _ => return None,
+    };
+    table.iter().find(|m| m.0 == abits && m.1 == bits).map(|m| RfTiming {
         access: m.2 + GUARD,
         setup: m.3 + GUARD,
         hold: m.4 + GUARD,
@@ -694,4 +829,24 @@ pub fn parse_name(t: &str) -> Option<(i32, i32)> {
 pub struct MacroInfo {
     pub timing: RfTiming,
     pub meta: std::sync::Arc<RfMeta>,
+    /// 0 = flat (edge mode), else the body's depth below the pin layer
+    pub tier: i32,
+    /// cell-relative (x0, z0, x1, z1) rectangles closed to the logic tier
+    pub keepout: Vec<[i32; 4]>,
+}
+
+/// Depth of the macro body below the pin layer in tier mode: the body's
+/// top (body y 6) lands at -6, one air block under the lowest routed
+/// support (y -4) plus `LOGIC_TIER_MIN_Y`.
+pub const TIER_D: i32 = 12;
+
+/// Macro placement mode: `AGNI_MACRO_PLACE=tier` (default) puts the body
+/// on its own tier under the logic; `edge` keeps the flat body, which gpl
+/// snaps to the nearer west/east die edge.
+pub fn macro_tier() -> i32 {
+    match std::env::var("AGNI_MACRO_PLACE").as_deref() {
+        Ok("edge") => 0,
+        Ok("tier") | Err(_) => TIER_D,
+        Ok(v) => panic!("AGNI_MACRO_PLACE={}: expected tier or edge", v),
+    }
 }

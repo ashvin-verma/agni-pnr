@@ -297,8 +297,8 @@ impl RfRig {
 
 /// Random 1W2R traffic, settle-based (functional), against a write-first
 /// model; also checks that no output moves while C is high.
-fn rf_random(abits: i32, bits: i32, cycles: usize, seed: u64) {
-    let spec = RfSpec { abits, bits, delay_reps: 3 };
+fn rf_random(abits: i32, bits: i32, cycles: usize, seed: u64, tier: i32) {
+    let spec = RfSpec { abits, bits, delay_reps: 3, tier };
     let mut r = rf_rig(&spec);
     println!(
         "macro {}: {} x {} x {} blocks, {} blocks placed",
@@ -348,7 +348,7 @@ fn rf_random(abits: i32, bits: i32, cycles: usize, seed: u64) {
 
 #[test]
 fn mem_rf_4x4() {
-    rf_random(2, 4, 200, 0x9E3779B97F4A7C15);
+    rf_random(2, 4, 200, 0x9E3779B97F4A7C15, 0);
 }
 
 /// One tick-accurate clock edge: C rises at t=0, falls at t=`high`; `ev`
@@ -405,8 +405,8 @@ fn last_change(tr: &[(u64, u64)]) -> usize {
     (1..tr.len()).filter(|&i| tr[i] != tr[i - 1]).last().unwrap_or(0)
 }
 
-fn rf_timing(abits: i32, bits: i32, high: i32, only: Option<&[&str]>) {
-    let spec = RfSpec { abits, bits, delay_reps: 3 };
+fn rf_timing(abits: i32, bits: i32, high: i32, only: Option<&[&str]>, tier: i32) {
+    let spec = RfSpec { abits, bits, delay_reps: 3, tier };
     let mut r = rf_rig(&spec);
     let words = 1u64 << abits;
     let mask = (1u64 << bits) - 1;
@@ -555,27 +555,78 @@ fn current_level(r: &RfRig, pin: &str) -> bool {
 
 #[test]
 fn mem_rf_4x4_timing() {
-    rf_timing(2, 4, 60, None);
+    rf_timing(2, 4, 60, None, 0);
 }
 
 #[test]
 #[ignore] // ~minutes in the interpreted engine
 fn mem_rf_32x32() {
-    rf_random(5, 32, 60, 0xD1B54A32D192ED03);
+    rf_random(5, 32, 60, 0xD1B54A32D192ED03, 0);
+}
+
+#[test]
+#[ignore] // ~minutes in the interpreted engine
+fn mem_rf_32x32_tier() {
+    rf_random(5, 32, 60, 0xD1B54A32D192ED03, TIER_D);
 }
 
 #[test]
 #[ignore]
 fn mem_rf_32x32_timing() {
     let pins = ["WD[0]", "WD[16]", "WD[31]", "WA[0]", "WA[4]", "WE", "RA1[0]", "RA1[4]", "RA2[0]", "RA2[4]"];
-    rf_timing(5, 32, 80, Some(&pins));
+    rf_timing(5, 32, 80, Some(&pins), 0);
+}
+
+#[test]
+#[ignore]
+fn mem_rf_32x32_tier_timing() {
+    let pins = ["WD[0]", "WD[16]", "WD[31]", "WA[0]", "WA[4]", "WE", "RA1[0]", "RA1[4]", "RA2[0]", "RA2[4]"];
+    rf_timing(5, 32, 80, Some(&pins), TIER_D);
+}
+
+#[test]
+fn mem_rf_4x4_tier() {
+    rf_random(2, 4, 200, 0x9E3779B97F4A7C15, TIER_D);
+}
+
+#[test]
+fn mem_rf_4x4_tier_timing() {
+    rf_timing(2, 4, 60, None, TIER_D);
+}
+
+/// Tier geometry: pins at y = 0 on the north / south faces, the body under
+/// `LOGIC_TIER_MIN_Y`, and the logic tier loses only two riser strips.
+#[test]
+fn mem_rf_tier_geometry() {
+    for (ab, bits) in [(2, 4), (5, 32)] {
+        let (flat, _) = regfile(&RfSpec { abits: ab, bits, delay_reps: 3, tier: 0 });
+        let (def, _) = regfile(&RfSpec { abits: ab, bits, delay_reps: 3, tier: TIER_D });
+        let kf = logic_keepout(&flat);
+        assert!(kf.len() == 1 && kf[0][1] == 0 && kf[0][3] == flat.depth - 1, "flat keep-out {:?}", kf);
+        for p in &def.ports {
+            assert_eq!(p.position.y, 0);
+            let z = if p.direction == super::PortDirection::Input { 0 } else { def.depth - 1 };
+            assert_eq!(p.position.z, z, "{}", p.name);
+        }
+        let ko = logic_keepout(&def);
+        println!("{}: tier {}x{}x{} (flat {}x{}x{}), keep-out {:?}", def.name, def.width, def.height, def.depth,
+            flat.width, flat.height, flat.depth, ko);
+        assert_eq!(ko.len(), 2, "{:?}", ko);
+        assert_eq!(ko[0][1], 0);
+        assert_eq!(ko[1][3], def.depth - 1);
+        for r in &ko {
+            assert!(r[3] - r[1] < 8, "strip too deep: {:?}", r);
+        }
+        let ymax = def.blocks.iter().filter(|b| b.pos.z > ko[0][3] && b.pos.z < ko[1][1]).map(|b| b.pos.y).max();
+        assert!(ymax.unwrap() < LOGIC_TIER_MIN_Y);
+    }
 }
 
 #[test]
 #[ignore]
 fn mem_debug_wa_edge() {
     let (abits, bits, high) = (2, 4, 60);
-    let mut r = rf_rig(&RfSpec { abits, bits, delay_reps: 3 });
+    let mut r = rf_rig(&RfSpec { abits, bits, delay_reps: 3, tier: 0 });
     let off: i32 = std::env::var("OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
     let x0 = 4 + 8 * (1 + abits);
     let z0 = 30;
@@ -713,7 +764,8 @@ fn mem_rf_clocked_sweep() {
         })
         .collect();
     let cycles = ev("RF_CYCLES", 60) as usize;
-    let mut r = rf_rig(&RfSpec { abits, bits, delay_reps: 3 });
+    let tier = ev("RF_TIER", 0);
+    let mut r = rf_rig(&RfSpec { abits, bits, delay_reps: 3, tier });
     for (h, p) in pts {
         let res = rf_clocked(&mut r, cycles, 0x5EED ^ (h as u64) << 8 ^ p as u64, h, p, 4);
         println!("{}x{} high {:3} period {:3}: {}", 1 << abits, bits, h, p,
@@ -725,8 +777,8 @@ fn mem_rf_clocked_sweep() {
 /// wire tree needs strength <= 15 at the pin (the router's sink minimum).
 #[test]
 fn mem_rf_pin_strengths() {
-    for (ab, bits) in [(2, 4), (5, 32)] {
-        let (def, _) = regfile(&RfSpec { abits: ab, bits, delay_reps: 3 });
+    for (ab, bits, tier) in [(2, 4, 0), (5, 32, 0), (2, 4, TIER_D), (5, 32, TIER_D)] {
+        let (def, _) = regfile(&RfSpec { abits: ab, bits, delay_reps: 3, tier });
         let worst = def
             .ports
             .iter()

@@ -276,7 +276,14 @@ def main():
     # padded footprint = what the legalizer actually reserves (x: w+spacing,
     # z: one full row pitch; a hard macro reserves its whole body + spacing)
     is_macro = torch.tensor(["macro" in c for c in P["cells"]], device=dev)
+    # tier macros (body under the logic tier) block only their riser strips
+    tier_keep = {i: c["macro"]["keepout"] for i, c in enumerate(P["cells"])
+                 if "macro" in c and c["macro"].get("tier", 0) > 0}
+    is_edge_macro = torch.tensor(["macro" in c and i not in tier_keep for i, c in enumerate(P["cells"])],
+                                 device=dev)
     mass = torch.where(is_macro, (w + sx) * (d + sz), (w + sx) * pitch)
+    for i, ko in tier_keep.items():
+        mass[i] = float(sum((r[2] - r[0] + 1 + sx) * (r[3] - r[1] + 1 + sz) for r in ko))
     # bins must be at least ~2 padded cells wide / 1.5 rows tall, else a single
     # cell overflows its own bin (tiny designs)
     nbx = int(max(2, min(a.bins, W / (2.0 * float((w + sx).mean())))))
@@ -288,6 +295,19 @@ def main():
     pc_cell, pc_off, pc_mass = [], [], []
     wl_, dl_, ml_ = w.cpu().tolist(), d.cpu().tolist(), mass.cpu().tolist()
     for i in range(n):
+        if i in tier_keep:
+            # particles over each strip, offsets relative to the cell center
+            for r in tier_keep[i]:
+                rw, rd = r[2] - r[0] + 1 + sx, r[3] - r[1] + 1 + sz
+                kx = max(1, math.ceil(rw / bins.bw))
+                kz = max(1, math.ceil(rd / bins.bh))
+                for ix in range(kx):
+                    for iz in range(kz):
+                        pc_cell.append(i)
+                        pc_off.append((r[0] + (ix + 0.5) / kx * rw - wl_[i] / 2,
+                                       r[1] + (iz + 0.5) / kz * rd - dl_[i] / 2))
+                        pc_mass.append(rw * rd / (kx * kz))
+            continue
         kx = max(1, math.ceil((wl_[i] + sx) / bins.bw)) if P["cells"][i].get("macro") else 1
         kz = max(1, math.ceil((dl_[i] + sz) / bins.bh)) if P["cells"][i].get("macro") else 1
         for ix in range(kx):
@@ -374,7 +394,7 @@ def main():
 
     t_start = time.time()
     best = None
-    macro_idx = torch.nonzero(is_macro).flatten()
+    macro_idx = torch.nonzero(is_edge_macro).flatten()
     macro_fix = None
     for it in range(a.iters):
         if a.timing_w > 0 and it >= 100 and it % 10 == 0:
