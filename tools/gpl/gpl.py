@@ -149,7 +149,7 @@ class Timing:
     """Placement-time STA (same model as src/sim/timing.rs with distance-based
     wire delay): per driver->sink arc criticality for --timing-w."""
 
-    def __init__(self, D, dev, tier=None):
+    def __init__(self, D, dev, tier=None, via_rt=VIA_RT):
         P = D["P"]
         cells, ports, nets = P["cells"], P["ports"], P["nets"]
         self.n = len(cells)
@@ -185,7 +185,8 @@ class Timing:
         # layer of every cell, virtual input-port cell n and the clock port on layer 0
         lt = np.zeros(self.n + 1, int) if tier is None else np.append(np.asarray(tier, int), 0)
         self.lt = lt
-        self.via = VIA_RT * (lt[self.sc] != lt[np.maximum(self.dc, 0)]) * (self.dc >= 0)
+        self.via_rt = via_rt
+        self.via = via_rt * (lt[self.sc] != lt[np.maximum(self.dc, 0)]) * (self.dc >= 0)
         self.clk_port = clk_port
         # virtual cell n drives the input ports
         flop = np.append(flop, True)
@@ -215,7 +216,7 @@ class Timing:
         clk = np.zeros(self.n + 1)
         if self.clk_port is not None:
             clk[: self.n] = (np.abs(cell_x - px[self.clk_port]) + np.abs(cell_z - pz[self.clk_port])) / BLOCKS_PER_RT
-            clk[: self.n] += VIA_RT * (self.lt[: self.n] != 0)
+            clk[: self.n] += self.via_rt * (self.lt[: self.n] != 0)
         at = np.where(self.flop, clk + self.delay, -1e9)
         for a in self.levels:
             np.maximum.at(at, self.dc[a], at[self.sc[a]] + wd[a] + self.delay[self.dc[a]])
@@ -267,6 +268,8 @@ def main():
                     help="iteration at which hard macros move to the nearer west/east die edge and "
                          "stay fixed (pins are on their north/south faces; mid-die a macro walls off "
                          "north-south routes); <0 = leave them free")
+    ap.add_argument("--via-rt", type=float, default=VIA_RT,
+                    help="stacked layers: placement-STA delay of a layer change")
     ap.add_argument("--fm-tol", type=float, default=0.02,
                     help="stacked layers: allowed padded-mass imbalance between layers")
     ap.add_argument("--compile", action="store_true")
@@ -368,7 +371,7 @@ def main():
     opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
 
     pin_total_cap = None
-    timing = Timing(D, dev, part) if a.timing_w > 0 else None
+    timing = Timing(D, dev, part, a.via_rt) if a.timing_w > 0 else None
 
     def run_sta(update):
         with torch.no_grad():
