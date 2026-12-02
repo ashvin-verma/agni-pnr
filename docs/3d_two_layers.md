@@ -1,6 +1,6 @@
 # Two logic layers (3D cell stacking): study and options
 
-Phase 1 report, branch `logic-3d` (from master b0fe6bc). No implementation code yet.
+Phase 1 report (sections 0-6) and phase 2 results (section 7), branch `logic-3d` (from master b0fe6bc).
 Numbers marked **[M]** were measured in earlier runs (logs cited). Numbers marked **[E]** are
 estimates made for this report.
 
@@ -217,3 +217,73 @@ at a time, which keeps the C placement.
 Kill or reconsider: if step 0 already gets most of the period, or if step 4's router needs
 more than 2 GB or more than 2× the 2D time with no route-quality gain, stop and report before
 step 5.
+
+## 7. Phase 2 results (2026-12-02)
+
+Implemented: C + V2 + C1 at P = 12 behind `AGNI_3D=1` (commits 12a53b7, 602d702).
+- FM bipartition (`tools/gpl/fm.py`).
+- gpl with one density map per layer and a 2 rt via term in placement STA (`--via-rt`).
+- Abacus and the slot annealer per layer (rows interleave layers).
+- Port bits alternate layers: bit k goes on layer k % 2.
+- The router grid goes up to y = `routing_layers + 12`. A layer change is an ordinary staircase.
+- `effective_area` divides the target by the layer count. `AGNI_DIE_SCALE` (copied from branch
+  die-shrink 039fb87) scales the die sides.
+
+Checks:
+- Flag off gives the same routes as master on the 7-design suite (sorted route-dump md5). It
+  also gives the same route hash on picorv32 s11 (a2a45e903d8a38ea, 773 rt).
+- `AGNI_3D=1`: suite 7/7 at gate level and in MCHPRS.
+- `cargo test --release`: 108 passed, 11 ignored. This includes `stack_pitch`: P = 12 is
+  isolated, P = 11 shorts.
+- Every row below passed all of these: 0 failed, 0 HARD, 0 router or hold violations, lockstep
+  and the register-file content check clean, CHECK PASS in MCHPRS.
+
+All runs use `AGNI_MEM_MACRO=1`. Logs are in `tmp/3d/` (gitignored). "tw" is the gpl
+`--timing-w` value.
+
+| run | die per layer | tw | reg2reg | high | period | crossings | wire blocks | time / peak |
+|---|---|---|---|---|---|---|---|---|
+| picorv32 s11 2D tier baseline | 1808x1792 | 1 | 486 | 75 | 773 | - | 967k | 270 s / 935 MB |
+| picorv32 s11 2D control, scale 0.6 (other agent) | 1648x1088 | 1 | 477 | 71 | 698 | - | | |
+| picorv32 s11 3D, scale 1 | 1280x1264 | 1 | 623 | 56 | 849 | 476 | 861k | 338 s / 708 MB |
+| picorv32 s11 3D, scale 1 | 1280x1264 | 5 | 472 | 59 | 664 | 476 | 864k | 317 s / 709 MB |
+| picorv32 s11 2D, scale 0.6 | 1648x1088 | 5 | 307 | 57 | **538** | - | 870k | 195 s / 660 MB |
+| picorv32 s11 3D, scale 0.8 | 1024x1024 | 5 | 354 | 57 | **567** | 476 | 733k | 201 s / 513 MB |
+| picorv32 s12 2D, scale 0.6 | 1648x1088 | 5 | 369 | 68 | **584** | - | 868k | 222 s / 665 MB |
+| picorv32 s12 3D, scale 0.8 | 1024x1024 | 5 | 358 | 61 | **547** | 493 | 740k | 196 s / 512 MB |
+| VexRiscv s1 2D tier baseline | 1904x1888 | 1 | 553 | 70 | 791 | - | | 369 s / 1056 MB |
+| VexRiscv s1 2D control, scale 0.75 (other agent) | | 1 | | | 645 | - | | |
+| VexRiscv s1 2D, scale 0.75 | 1440x1424 | 5 | 316 | 73 | **590** | - | 1039k | 243 s / 767 MB |
+| VexRiscv s1 3D, scale 0.8 | 1088x1088 | 5 | 337 | 54 | **533** | 509 | 879k | 312 s / 623 MB |
+
+Findings:
+- The 3D die had the same padding as the 2D one: 10/3 of the padded cell area, split over the
+  two layers. Scale 0.8 is the smallest 3D die where gpl converges. At 0.7 the padded
+  utilization is 2.14 and the overflow stays at 0.16. 2D can go to 0.6 because there the macro
+  and the port row set the die shape.
+- The largest lever is the gpl timing weight, not 3D. `--timing-w 5` takes 2D picorv32 from 698
+  to 538 rt, and 3D (scale 1) from 849 to 664 rt.
+- With matched settings (shrunk die, tw 5), 3D and 2D tie on picorv32. Seed 11: 3D 567, 2D 538.
+  Seed 12: 3D 547, 2D 584. The means are 557 and 561, inside the seed-to-seed spread of about
+  ±25 rt.
+- On VexRiscv s1, 3D is 10% faster: 533 vs 590 rt. That is one seed only.
+- 3D does win on resources: 43% less footprint per layer, 15-16% fewer wire blocks, 20-25% less
+  peak RAM, and the same or lower runtime.
+- Why the period does not drop more: the critical paths of picorv32 are chains of about 64 gates
+  with about 4-5k blocks of wire, in both 2D and 3D. A smaller die does not shorten the gate
+  delay. 2D also uses more useful clock skew: clock arrival reaches about 200 rt, against about
+  160 rt in 3D. With zero skew, the placement-STA floors are equal (494 vs 496).
+
+Open issues:
+- FM ignores timing. A timing-aware partition is the obvious next lever: keep a critical chain
+  in one layer, or split it so the chain folds. The gpl via term is only a 2 rt penalty.
+- gpl does not converge at 3D scale 0.7 or below. A die that dense needs a better initial
+  spread or a target density per layer.
+- Port bits alternate layers, which halves the port row. A design whose die is set by its port
+  row still pays for that row.
+- Only picorv32 and VexRiscv, both with the macro, were measured. picorv32 without the macro,
+  SERV and SHA-256 have not been run with `AGNI_3D=1`.
+- The macro stays on layer 0, because its riser strips are 2D keep-outs. Layer-1 cells may sit
+  above the macro body.
+- tw 5 is not the gpl default. The 2D rows above use it too, so the 3D comparison is against an
+  improved 2D, not against the 698 / 645 controls.
