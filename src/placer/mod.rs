@@ -141,10 +141,104 @@ impl Default for AnnealConfig {
     }
 }
 
-/// Simple row-based placer — baseline.
-/// Placement area in blocks. Uses the configured chunk area, auto-grown
-/// when the design cannot fit at ~40% utilization (or the port row is
-/// wider than the area). Grown sizes are rounded up to whole chunks.
+/// Default padded utilisation of the die for large designs (see
+/// `effective_area`). Measured on picorv32 / VexRiscv with the register-file
+/// macro: 0.7-0.96 legalizes and routes, >= 1.16 fails Abacus; the old fixed
+/// 10/3 rule gave about 0.5.
+pub const DEFAULT_TARGET_UTIL: f64 = 0.8;
+
+/// Times the die has been grown by `DIE_GROW_FACTOR` per side after a
+/// legalization ran out of room (`with_die_growth`). Process-wide: one
+/// process places one design.
+static DIE_GROW_STEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const DIE_GROW_FACTOR: f64 = 1.1;
+const DIE_GROW_MAX_STEPS: u32 = 8;
+
+/// A legalizer found no room for every cell: the die is too small.
+#[derive(Debug)]
+pub struct AreaTooSmall(pub String);
+
+impl std::fmt::Display for AreaTooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for AreaTooSmall {}
+
+/// Run a placement step; while it fails with `AreaTooSmall`, grow the die by
+/// 10% per side and retry (at most `DIE_GROW_MAX_STEPS` times).
+fn with_die_growth<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    use std::sync::atomic::Ordering;
+    loop {
+        match f() {
+            Err(e)
+                if e.downcast_ref::<AreaTooSmall>().is_some()
+                    && DIE_GROW_STEPS.load(Ordering::Relaxed) < DIE_GROW_MAX_STEPS =>
+            {
+                let k = DIE_GROW_STEPS.fetch_add(1, Ordering::Relaxed) + 1;
+                log::warn!(
+                    "legalization failed ({}); growing the die by {:.0}% per side and retrying (grow step {})",
+                    e,
+                    (DIE_GROW_FACTOR - 1.0) * 100.0,
+                    k
+                );
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Target padded utilisation for large designs: `AGNI_TARGET_UTIL` (0 = the
+/// old fixed 10/3 rule), default `DEFAULT_TARGET_UTIL`.
+fn target_util() -> Option<f64> {
+    let u = std::env::var("AGNI_TARGET_UTIL")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(DEFAULT_TARGET_UTIL);
+    (u > 0.0).then_some(u)
+}
+
+/// Padded mass the legalizer reserves, counted as gpl counts it (its
+/// `padded util`): a standard cell takes (width + spacing_x) x row pitch, a
+/// flat macro its body plus spacing, a tier macro only its riser strips.
+fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i64 {
+    let max_depth = netlist
+        .cells
+        .iter()
+        .filter(|c| !celllib.macros.contains_key(&c.cell_type))
+        .map(|c| cell_def_for(celllib, &c.cell_type).depth)
+        .max()
+        .unwrap_or(1);
+    let pitch = i64::from(max_depth + sz);
+    netlist
+        .cells
+        .iter()
+        .map(|cell| {
+            let def = cell_def_for(celllib, &cell.cell_type);
+            match celllib.macros.get(&cell.cell_type) {
+                Some(m) if m.tier > 0 => m
+                    .keepout
+                    .iter()
+                    .map(|r| i64::from(r[2] - r[0] + 1 + sx) * i64::from(r[3] - r[1] + 1 + sz))
+                    .sum(),
+                Some(_) => i64::from(def.width + sx) * i64::from(def.depth + sz),
+                None => i64::from(def.width + sx) * pitch,
+            }
+        })
+        .sum()
+}
+
+/// Placement area in blocks (per layer).
+///
+/// Small designs (`celllib::is_large` false): the configured chunk area,
+/// auto-grown to 10/3 of the padded cell footprint (~30% utilization).
+/// Large designs: sized so the padded mass (`padded_mass`, gpl's measure)
+/// fills `AGNI_TARGET_UTIL` (default 0.8) of each layer. Either way the die
+/// is never narrower than the port row and sides are rounded up to whole
+/// chunks. `AGNI_DIE_SCALE=<f>` scales the old 10/3 die instead (explicit
+/// override), and a failed legalization grows the die 10% per side
+/// (`with_die_growth`).
 pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) -> (i32, i32) {
     let spacing_x = config.cell_spacing_x.max(MIN_CELL_SPACING);
     let spacing_z = config.cell_spacing_z.max(MIN_CELL_SPACING);
@@ -171,8 +265,22 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let per_row = (port_bits + tiers() as i64 - 1) / tiers() as i64;
     let port_span = (per_row * i64::from(port_pitch()) + 4) as i32;
 
-    // ~30% utilization for routing channels; stacked layers share the die
-    let target = footprint * 10 / 3 / tiers() as i64;
+    let die_scale = std::env::var("AGNI_DIE_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|f| *f > 0.0);
+    let util = if die_scale.is_none() && crate::celllib::is_large(netlist.nets.len()) {
+        target_util()
+    } else {
+        None
+    };
+    let mass = padded_mass(netlist, celllib, spacing_x, spacing_z);
+    let target = match util {
+        // padded mass at the target utilisation, per layer
+        Some(u) => (mass as f64 / u / tiers() as f64).ceil() as i64,
+        // ~30% utilization for routing channels; stacked layers share the die
+        None => footprint * 10 / 3 / tiers() as i64,
+    };
     let cfg_x = config.max_chunks_x * config.chunk_size;
     let cfg_z = config.max_chunks_z * config.chunk_size;
 
@@ -182,20 +290,45 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let need_x = round_chunk(side.max(port_span).max(cfg_x));
     let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z));
 
-    // Experiment: AGNI_DIE_SCALE=<f> scales both die sides (unset = unchanged),
-    // never below the port row. Same knob as branch die-shrink (039fb87).
-    let (need_x, need_z) = match std::env::var("AGNI_DIE_SCALE").ok().and_then(|s| s.parse::<f64>().ok()) {
-        Some(f) if f > 0.0 => (
+    // AGNI_DIE_SCALE=<f> scales both sides of the 10/3 die, never below the
+    // port row. Same knob as branch die-shrink (039fb87).
+    let (need_x, need_z) = match die_scale {
+        Some(f) => (
             round_chunk(((f64::from(need_x) * f).ceil() as i32).max(port_span)),
             round_chunk((f64::from(need_z) * f).ceil() as i32),
         ),
-        _ => (need_x, need_z),
+        None => (need_x, need_z),
+    };
+
+    // grown after a failed legalization
+    let grow = DIE_GROW_STEPS.load(std::sync::atomic::Ordering::Relaxed);
+    let g = DIE_GROW_FACTOR.powi(grow as i32);
+    let (need_x, need_z) = if grow > 0 {
+        (
+            round_chunk((f64::from(need_x) * g).ceil() as i32),
+            round_chunk((f64::from(need_z) * g).ceil() as i32),
+        )
+    } else {
+        (need_x, need_z)
     };
 
     if need_x > cfg_x || need_z > cfg_z {
+        let rule = match (util, die_scale) {
+            (Some(u), _) => format!("target {}", u),
+            (None, Some(f)) => format!("AGNI_DIE_SCALE {}", f),
+            (None, None) => "10/3 rule".to_string(),
+        };
         log::info!(
-            "placement area auto-grown from {}x{} to {}x{} blocks ({} cells, {} port bits)",
-            cfg_x, cfg_z, need_x, need_z, netlist.cells.len(), port_bits
+            "placement area auto-grown from {}x{} to {}x{} blocks ({} cells, {} port bits); padded util {:.3} per layer ({}{})",
+            cfg_x,
+            cfg_z,
+            need_x,
+            need_z,
+            netlist.cells.len(),
+            port_bits,
+            mass as f64 / tiers() as f64 / (f64::from(need_x) * f64::from(need_z)),
+            rule,
+            if grow > 0 { format!(", grown x{:.2} per side", g) } else { String::new() }
         );
     }
     (need_x, need_z)
@@ -277,7 +410,17 @@ pub fn place(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) ->
 }
 
 /// Simulated annealing placer — optimize HPWL globally, then legalize and detail-place.
+/// A die too small to legalize grows 10% per side and the placer reruns.
 pub fn place_annealing(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    config: &PlacerConfig,
+    anneal: &AnnealConfig,
+) -> Result<Placement> {
+    with_die_growth(|| place_annealing_once(netlist, celllib, config, anneal))
+}
+
+fn place_annealing_once(
     netlist: &Netlist,
     celllib: &CellLibrary,
     config: &PlacerConfig,
@@ -749,7 +892,7 @@ fn legalize_rows(state: &mut PlacementState) -> Result<Vec<Vec<usize>>> {
     let row_pitch = max_depth + state.spacing_z;
     let available_rows = row_count(state.max_z, max_depth, row_pitch) * state.tiers;
     if available_rows == 0 {
-        bail!("placement area has no legal rows");
+        return Err(AreaTooSmall("placement area has no legal rows".into()).into());
     }
 
     let min_rows = minimum_row_count(state);
@@ -771,7 +914,7 @@ fn legalize_rows(state: &mut PlacementState) -> Result<Vec<Vec<usize>>> {
         }
     }
 
-    bail!("legalizer could not place all cells within bounds")
+    Err(AreaTooSmall("legalizer could not place all cells within bounds".into()).into())
 }
 
 fn try_legalize_rows(
