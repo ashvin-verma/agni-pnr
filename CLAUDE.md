@@ -56,7 +56,7 @@ Requires: `yosys`, `iverilog`, `vvp` (all installed via brew).
 Working at scale — picorv32 (11,531 cells, 11,566 nets) goes through the full flow in ~90s:
 synth → post-synth sim green → place (slot anneal, ~7s) → route (0 failed nets, ~75s) → post-PnR CPU sim (`sim-cpu`) runs the testbench_ez program, CHECK PASS.
 
-- **Placer**: slot-based annealing over row permutations (every state legal, no lossy legalization), incremental per-net HPWL deltas, auto-sized area (~30% util), move budget scales with cell count. `examples/picorv32/` has the flow scripts.
+- **Placer**: slot-based annealing over row permutations (every state legal, no lossy legalization), incremental per-net HPWL deltas, auto-sized area (~30% util on small designs; large designs: see "Die size and timing weight defaults"), move budget scales with cell count. `examples/picorv32/` has the flow scripts.
 - **Router**: flat-grid A* (epoch-stamped scratch), multi-source tree routing per net (critical for clk's 1601 sinks), weighted heuristic (x1.5), pin-access reservation with I/O escape lanes + unused-claim release, PathFinder-style negotiated congestion (soft routing with eviction, escalating penalties, frozen mega-trees).
 - **Simulator** (`src/sim/redstone.rs`): levelized two-phase eval, edge-triggered `$_DFF_P_`, routing failures floor nets to 0. `src/sim/cpu_harness.rs` is a bus-functional model of picorv32's memory interface. `.tv` files support a `clock:` header for clocked vectors.
 
@@ -450,7 +450,7 @@ Period = (reg2reg + clock high) x 1.25. Both parts were cut on picorv32:
 - **High time from hold analysis** (`sim/hold.rs`, `hold_plan` in `clocked_cmds.rs`): the smallest
   high with min-path hold slack >= `--hold-margin-rt` (16) at 1 rt per gate: 65-89 rt instead of
   skew + 8 = ~450. The input delay is bounded the same way. The report prints the true worst slack.
-- **Timing-driven placement** (`tools/gpl/gpl.py --timing-w 1 --timing-span 0.2`, default; 0 = off):
+- **Timing-driven placement** (`tools/gpl/gpl.py --timing-w 5 --timing-span 0.2`, default since 2026-12-02, was 1; 0 = off):
   placement STA every 10 iterations, critical driver->sink distances added to the objective.
   reg2reg 840 -> ~520 at +0-1% HPWL. Two chip-spanning register-select nets were the whole problem.
 - **Timing re-route** (`AGNI_TIMING_ROUTE=1`, off; +4-6 min): after a complete route, nets on the
@@ -529,3 +529,45 @@ register file is 1,024 of them plus ~5.7k mux cells), 11,904 nets.
 - Open: the riser strips are fixed north/south of the body, so a macro can only be placed with
   both strips inside the die; the clock still enters through one C pin riser (no spine from below).
   Only one macro per design (Abacus refuses overlaps).
+
+## Die size and timing weight defaults (2026-12-02, branch defaults-tw5-die)
+
+Two defaults changed, both for large designs only (`celllib::is_large`, > 500 nets; the 7-design
+suite routes bit-identically to master, sorted route-dump md5):
+- **Die = padded utilisation 0.8 per layer** (`effective_area`, `DEFAULT_TARGET_UTIL`). Padded mass
+  is counted as gpl counts it (`padded_mass`: (w + spacing_x) x row pitch per standard cell, body +
+  spacing for a flat macro, riser strips for a tier macro); `AGNI_3D=1` divides it over the layers.
+  The old rule (10/3 of the (w+8)(d+8) footprint) gave padded util ~0.47-0.53. Knobs:
+  `AGNI_TARGET_UTIL=u` (0 = old rule), `AGNI_DIE_SCALE=f` still scales the OLD die (override).
+  The die is never narrower than the port row (picorv32: 1648 wide).
+- **Auto-grow**: a legalizer that runs out of room (`AreaTooSmall`: Abacus "no row can hold cell",
+  macro does not fit, row legalizer) grows the die 10% per side and retries, up to 8 times
+  (`with_die_growth`, warns "growing the die"). Never triggered in the runs below.
+- **gpl `--timing-w 5`** (was 1).
+- **`observe_period` counts input-launched paths** (`StaReport.in_settle`). SHA-256 s2 failed
+  lockstep in 1 of 297 cycles: reset_n -> NOT -> OR -> OR -> a 512-sink DFFE enable net reached
+  its far E pins after the global sample (legal for capture: in2reg subtracts the late flops' clock
+  arrival). Same route, period 822 -> 847, lockstep clean. The STA lines print both bounds.
+
+Results (logs: `tmp/defaults/` in the branch worktree, gitignored; `run.sh` = place-export + gpl +
+route + sign-off + MCHPRS check, `rr.sh` = re-route a run's gpl placement). All new-default rows:
+0 failed after sink repair, 0 HARD, 0 router / 0 hold violations, lockstep clean, CHECK PASS
+(register-file content check too with the macro). Period = the run period in rt.
+
+| design | die old -> new | padded util | period old -> new (gpl seeds) | reg2reg / high (new) | hard-pass failed (new) | time / peak (new) |
+|---|---|---|---|---|---|---|
+| picorv32 + macro | 1808x1792 -> 1648x1312 | 0.53 -> 0.795 | s1 780, s11 773 -> s1/2/3 **650 / 622 / 632**, s11 627 | 360-420 / 58-85 | 44-52 | 202-251 s / 740 MB (was 935) |
+| VexRiscv + macro | 1904x1888 -> 1456x1456 | 0.47 -> 0.798 | s1 791, s2 736 -> **546 / 541 / 526** | 307-334 / 58-72 | 14-23 | 234-275 s / 770 MB (was 1060) |
+| SERV (seq_synth) | 1984² -> 1520² | 0.47 -> 0.800 | s1 668 -> **585 / 552 / 577** | 299-331 / 53-61 | 40-45 | 252-277 s / 684 MB |
+| SHA-256 (seq_synth) | 3024² -> 2304² | 0.46 -> 0.800 | s1 1398 -> **844 / 847 / 823** | 476-486 / 76-106 | 37-58 | 631-732 s / 1.6 GB (was 2.0) |
+| picorv32, no macro | 2800² -> 2192x2176 | ~0.5 -> 0.798 | s11 775 -> s1 **763** | 368 / 72 | 41 | 444 s / 1317 MB (was 1780) |
+| picorv32 + macro, `AGNI_3D=1` | 1280x1264/layer (scale 1) -> 1040² | 0.795/layer | s11 849 (tw 1), 664 (tw 5) -> s1/2 **504 / 511** | 311-323 / 56-66 | 15-26 | 216-247 s / 570 MB |
+
+Old numbers: picorv32 s1 = this binary with `AGNI_TARGET_UTIL=0 --timing-w 1` (route 5362c8e6cf749894);
+the rest are the earlier tables (tier macro, VexRiscv, SERV/SHA "e" runs of 2026-11-29, docs/3d_two_layers.md),
+measured with the old `observe_period`. Only SHA-256 and picorv32 without the macro had the input-path bound
+binding (h2 847 vs 822, n1 763 vs 701 under the old rule); every other rerun kept its period and route hash.
+
+Timing weight on picorv32 + macro s1 (same die): tw 3 685, tw 5 650, tw 8 560 rt. No cliff at 5;
+higher looks better (see open items). Util 0.95 (`AGNI_TARGET_UTIL=0.95`, 1648x1104) on s11: 606 vs 627 at 0.8.
+GPU gpl is not reproducible at a fixed seed, so the earlier s11 538 (scale 0.6, tw 5) did not repeat.
