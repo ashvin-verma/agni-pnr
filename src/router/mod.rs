@@ -1464,7 +1464,7 @@ pub(crate) mod prof {
     pub static FULL_RUNS: AtomicU64 = AtomicU64::new(0);
     pub static FULL_OK: AtomicU64 = AtomicU64::new(0);
     pub static FULL_CAP: AtomicU64 = AtomicU64::new(0);
-    pub static POPS_BY_Y: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+    pub static POPS_BY_Y: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
     pub fn on() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *E.get_or_init(|| std::env::var("AGNI_PROF").map(|v| v == "1").unwrap_or(false))
@@ -2048,7 +2048,18 @@ fn route_guarded(
     if spine::enabled() && spine::balance_on() {
         min_z -= 24;
     }
-    let bounds = GridBounds::new(min_x, max_x, min_z, max_z, config.routing_layers);
+    // stacked logic layers (AGNI_3D): the grid grows by the highest cell
+    // base y, so a layer at +12 gets its own -4..7 band and one unified grid
+    // carries both; a net changes layer by an ordinary staircase climb
+    let top_base = placement
+        .cell_positions
+        .values()
+        .chain(placement.port_positions.values())
+        .map(|p| p.y)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let bounds = GridBounds::new(min_x, max_x, min_z, max_z, config.routing_layers + top_base);
     let mut grid = OccupancyGrid::new(bounds);
     grid.lever_guard = lever_guard;
     grid.log_layout();
@@ -5302,7 +5313,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
         iterations += 1;
         if prof_on {
             prof::add(&prof::POPS, 1);
-            let yi = (current.pos.y - grid.base().bounds.y0).clamp(0, 15) as usize;
+            let yi = (current.pos.y - grid.base().bounds.y0).clamp(0, 31) as usize;
             prof::add(&prof::POPS_BY_Y[yi], 1);
         }
         if iterations as usize > iter_cap {

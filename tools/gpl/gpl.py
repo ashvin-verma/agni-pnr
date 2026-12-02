@@ -13,7 +13,11 @@ Objective:  WA-wirelength(pin positions)
                        the pin-count OVERFLOW above a per-bin cap) ]
 Optimizer: Adam on cell centers, lambda grows until overflow < target.
 
-2.5D now (x, z); `dims` is kept explicit so a tier axis can be added.
+Stacked logic layers (problem "tiers": 2, from `place-export` with AGNI_3D=1):
+cells are first split between the layers by an area-balanced FM min-cut
+(tools/gpl/fm.py), then placed in one (x, z) die with one density map per
+layer; a driver->sink arc between layers costs VIA_RT in placement STA. The
+output gets "tiers": {cell name: layer}.
 """
 import argparse
 import json
@@ -22,6 +26,8 @@ import time
 
 import numpy as np
 import torch
+
+import fm
 
 
 def load(path, dev):
@@ -132,6 +138,8 @@ def hpwl(px, pz, pin_net, n_nets):
 GATE_RT = {"$_NOT_": 1, "$_AND_": 2, "$_OR_": 1, "$_XOR_": 4, "$_MUX_": 4, "$_NAND_": 1,
            "$_NOR_": 2, "$_PROBE_": 0}
 BLOCKS_PER_RT = 13.5
+# a layer change: 12-level staircase + about two repeaters
+VIA_RT = 2.0
 # input ports change this long after the clock lever rises, less the clock
 # high time (hold plan of the routed picorv32: input delay ~190, high ~75)
 IN_RT = 115.0
@@ -141,7 +149,7 @@ class Timing:
     """Placement-time STA (same model as src/sim/timing.rs with distance-based
     wire delay): per driver->sink arc criticality for --timing-w."""
 
-    def __init__(self, D, dev):
+    def __init__(self, D, dev, tier=None, via_rt=VIA_RT):
         P = D["P"]
         cells, ports, nets = P["cells"], P["ports"], P["nets"]
         self.n = len(cells)
@@ -174,6 +182,11 @@ class Timing:
                     dst_cell.append(ci)
         self.src, self.dst = np.array(src), np.array(dst)
         self.sc, self.dc = np.array(src_cell), np.array(dst_cell)
+        # layer of every cell, virtual input-port cell n and the clock port on layer 0
+        lt = np.zeros(self.n + 1, int) if tier is None else np.append(np.asarray(tier, int), 0)
+        self.lt = lt
+        self.via_rt = via_rt
+        self.via = via_rt * (lt[self.sc] != lt[np.maximum(self.dc, 0)]) * (self.dc >= 0)
         self.clk_port = clk_port
         # virtual cell n drives the input ports
         flop = np.append(flop, True)
@@ -199,10 +212,11 @@ class Timing:
         self.dev = dev
 
     def sta(self, px, pz, cell_x, cell_z):
-        wd = (np.abs(px[self.src] - px[self.dst]) + np.abs(pz[self.src] - pz[self.dst])) / BLOCKS_PER_RT
+        wd = (np.abs(px[self.src] - px[self.dst]) + np.abs(pz[self.src] - pz[self.dst])) / BLOCKS_PER_RT + self.via
         clk = np.zeros(self.n + 1)
         if self.clk_port is not None:
             clk[: self.n] = (np.abs(cell_x - px[self.clk_port]) + np.abs(cell_z - pz[self.clk_port])) / BLOCKS_PER_RT
+            clk[: self.n] += self.via_rt * (self.lt[: self.n] != 0)
         at = np.where(self.flop, clk + self.delay, -1e9)
         for a in self.levels:
             np.maximum.at(at, self.dc[a], at[self.sc[a]] + wd[a] + self.delay[self.dc[a]])
@@ -254,6 +268,10 @@ def main():
                     help="iteration at which hard macros move to the nearer west/east die edge and "
                          "stay fixed (pins are on their north/south faces; mid-die a macro walls off "
                          "north-south routes); <0 = leave them free")
+    ap.add_argument("--via-rt", type=float, default=VIA_RT,
+                    help="stacked layers: placement-STA delay of a layer change")
+    ap.add_argument("--fm-tol", type=float, default=0.02,
+                    help="stacked layers: allowed padded-mass imbalance between layers")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
     a = ap.parse_args()
@@ -284,6 +302,17 @@ def main():
     mass = torch.where(is_macro, (w + sx) * (d + sz), (w + sx) * pitch)
     for i, ko in tier_keep.items():
         mass[i] = float(sum((r[2] - r[0] + 1 + sx) * (r[3] - r[1] + 1 + sz) for r in ko))
+    tiers = int(P.get("tiers", 1))
+    if tiers > 2:
+        raise SystemExit("gpl: at most 2 layers")
+    if tiers == 2:
+        nets_c = [[ci for ci, _ in net["eps"] if ci >= 0] for net in P["nets"]]
+        fixed_t = {i: 0 for i, c in enumerate(P["cells"]) if "macro" in c}
+        part = fm.partition(n, nets_c, mass.cpu().tolist(), fixed_t, tol=a.fm_tol, seed=a.seed,
+                            log=lambda m: print(m, flush=True))
+    else:
+        part = [0] * n
+    cell_tier = torch.tensor(part, dtype=torch.long, device=dev)
     # bins must be at least ~2 padded cells wide / 1.5 rows tall, else a single
     # cell overflows its own bin (tiny designs)
     nbx = int(max(2, min(a.bins, W / (2.0 * float((w + sx).mean())))))
@@ -317,15 +346,19 @@ def main():
                                (iz + 0.5) / kz * (dl_[i] + sz) - (dl_[i] + sz) / 2))
                 pc_mass.append(ml_[i] / (kx * kz))
     pc_cell = torch.tensor(pc_cell, dtype=torch.long, device=dev)
+    pc_tier = cell_tier[pc_cell]
+    pc_sel = [pc_tier == t for t in range(tiers)]
     pc_off = torch.tensor(pc_off, dtype=torch.float32, device=dev)
     pc_mass = torch.tensor(pc_mass, dtype=torch.float32, device=dev)
     cap_mass = a.target_density * bin_area
     total_mass = mass.sum()
     util = float(total_mass / (W * Z))
     n_mov_pins = int(movable_pin.sum())
+    pin_tier = torch.where(fixed, torch.zeros_like(cidx), cell_tier[cidx])
+    pin_sel = [(~fixed) & (pin_tier == t) for t in range(tiers)]
     pin_mass = float(mass.mean()) / max(1.0, n_mov_pins / n)
     print(f"[gpl] {n} cells, {n_nets} nets, {len(pin_cell)} pins, area {W:.0f}x{Z:.0f}, "
-          f"padded util {util:.3f}, bins {nbx}x{nbz}, dev {dev}", flush=True)
+          f"padded util {util:.3f}, bins {nbx}x{nbz}, layers {tiers}, dev {dev}", flush=True)
 
     # init: centered blob + noise (center = origin + (w/2, d/2))
     cx = torch.full((n,), W / 2, device=dev) + (torch.rand(n, device=dev) - .5) * a.noise * W
@@ -338,7 +371,7 @@ def main():
     opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
 
     pin_total_cap = None
-    timing = Timing(D, dev) if a.timing_w > 0 else None
+    timing = Timing(D, dev, part, a.via_rt) if a.timing_w > 0 else None
 
     def run_sta(update):
         with torch.no_grad():
@@ -355,29 +388,38 @@ def main():
         nonlocal pin_total_cap
         px, pz = pins_xy(p)
         wl = wa_wirelength(px, pz, pin_net, n_nets, gamma)
+        # one density (and pin-density) map per layer: stacked layers share
+        # (x, z) but each has its own rows
         with torch.no_grad():
             pp = p[pc_cell].detach() + pc_off
-            rho = bins.splat(pp[:, 0], pp[:, 1], pc_mass)
-            phi = bins.poisson(rho)
-            ovf = torch.clamp(rho - cap_mass, min=0).sum() / total_mass
+            phis, ovf = [], 0.0
+            for sel in pc_sel:
+                rho = bins.splat(pp[sel, 0], pp[sel, 1], pc_mass[sel])
+                phis.append(bins.poisson(rho))
+                ovf = ovf + torch.clamp(rho - cap_mass, min=0).sum() / total_mass
             if lam_p > 0:
-                pc = bins.splat(px[~fixed], pz[~fixed], torch.ones(n_mov_pins, device=dev))
                 if pin_total_cap is None:
                     # pins per bin if cells were spread at exactly the target density
                     pin_total_cap = a.pin_cap * n_mov_pins / float(total_mass) * cap_mass
-                over = torch.clamp(pc - pin_total_cap, min=0) * pin_mass
-                phi_p = bins.poisson(over)
-                pin_ovf = float(over.sum() / pin_mass / n_mov_pins)
+                phi_ps, over_sum = [], 0.0
+                for sel in pin_sel:
+                    pc = bins.splat(px[sel], pz[sel], torch.ones(int(sel.sum()), device=dev))
+                    over = torch.clamp(pc - pin_total_cap, min=0) * pin_mass
+                    phi_ps.append(bins.poisson(over))
+                    over_sum = over_sum + over.sum()
+                pin_ovf = float(over_sum / pin_mass / n_mov_pins)
             else:
-                phi_p, pin_ovf = None, 0.0
+                phi_ps, pin_ovf = None, 0.0
         pp = p[pc_cell] + pc_off
-        den = (pc_mass * bins.sample(phi, pp[:, 0], pp[:, 1])).sum()
+        den = 0.0
+        for sel, phi in zip(pc_sel, phis):
+            den = den + (pc_mass[sel] * bins.sample(phi, pp[sel, 0], pp[sel, 1])).sum()
         loss = wl + lam_d * den
         if a.timing_w > 0:
             loss = loss + a.timing_w * timing.loss(px, pz)
-        if phi_p is not None:
-            m = movable_pin * pin_mass
-            loss = loss + lam_p * (m * bins.sample(phi_p, px, pz)).sum()
+        if phi_ps is not None:
+            for sel, phi_p in zip(pin_sel, phi_ps):
+                loss = loss + lam_p * (pin_mass * bins.sample(phi_p, px[sel], pz[sel])).sum()
         return loss, wl, ovf, pin_ovf, px, pz
 
     # --- lambda calibration: balance gradient norms at start
@@ -448,6 +490,8 @@ def main():
           f"time {dt:.1f}s peak GPU mem {mem:.0f} MiB", flush=True)
     out = {"area": P["area"], "hpwl_continuous": h, "gpu_seconds": dt,
            "cells": {nm: [float(orig[i, 0]), float(orig[i, 1])] for i, nm in enumerate(D["names"])}}
+    if tiers > 1:
+        out["tiers"] = {nm: int(part[i]) for i, nm in enumerate(D["names"])}
     json.dump(out, open(a.out, "w"))
 
 

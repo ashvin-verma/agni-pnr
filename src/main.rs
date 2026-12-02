@@ -435,6 +435,11 @@ pub(crate) fn pnr_best_spacing(
         } else {
             placer::place(netlist, celllib, &placer_config)?
         };
+        if placer::tiers() > 1 {
+            let (per, crossing) = placer::layer_stats(netlist, &placement);
+            log::info!("3D: cells per layer {:?}, {} nets cross layers (pitch {})", per, crossing, placer::TIER_PITCH);
+            println!("3D: cells per layer {:?}, {} nets cross layers", per, crossing);
+        }
         let routing = router::route(netlist, celllib, &placement, router_config)?;
         let failed = routing.stats.failed_nets;
         log::info!(

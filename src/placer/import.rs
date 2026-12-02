@@ -110,6 +110,8 @@ pub fn export_problem(
         "num_rows": num_rows,
         "port_row_z": PORT_ROW_Z,
         "target_utilization": 0.3,
+        "tiers": tiers(),
+        "tier_pitch": TIER_PITCH,
         "cell_area_fraction": cell_area as f64 / footprint_area.max(1) as f64,
         "cells": cells,
         "ports": ports,
@@ -160,6 +162,21 @@ pub fn place_from_init(
     if missing > 0 {
         log::warn!("placement-init: {} cells missing from positions file", missing);
     }
+    // stacked layers: gpl writes "tiers": {cell name: layer}
+    if state.tiers > 1 {
+        let tv = v["tiers"]
+            .as_object()
+            .context("AGNI_3D=1: positions file has no 'tiers' (run gpl on a problem exported with AGNI_3D=1)")?;
+        for (i, c) in netlist.cells.iter().enumerate() {
+            let t = tv.get(&c.name).and_then(|t| t.as_u64()).unwrap_or(0);
+            if t as usize >= state.tiers {
+                bail!("cell {} on layer {} (only {} layers)", c.name, t, state.tiers);
+            }
+            state.tier[i] = t as u8;
+        }
+    } else if v.get("tiers").is_some() {
+        bail!("positions file has layers ('tiers') but AGNI_3D is not set");
+    }
 
     let macros: Vec<usize> = netlist
         .cells
@@ -183,6 +200,9 @@ pub fn place_from_init(
             }
         })
         .collect();
+    for &m in &macros {
+        state.tier[m] = 0;
+    }
     let rows = abacus_legalize(&mut state, &target, &macros, &keep)?;
     state.recompute_all_hpwl();
     if !placement_is_legal_fast(&state, &macros) || !macros_clear(&state, &macros, &keep) {
@@ -271,6 +291,9 @@ fn abacus_legalize(
     if nrows == 0 {
         bail!("placement area has no legal rows");
     }
+    // stacked layers: row index r * tiers + t (the slot annealer's order);
+    // macros and their keep-out are on layer 0 only
+    let tiers = state.tiers;
     let cap = state.max_x + state.spacing_x; // last cell needs no trailing spacing
     let sx = state.spacing_x;
     let sz = state.spacing_z;
@@ -317,17 +340,19 @@ fn abacus_legalize(
     // free segments per row: [lo, hi); a cell of padded width w at x is
     // legal iff lo <= x and x + w <= hi
     let mut rows: Vec<RowState> = Vec::new();
-    let mut segs_of_row: Vec<Vec<usize>> = vec![Vec::new(); nrows];
+    let mut segs_of_row: Vec<Vec<usize>> = vec![Vec::new(); nrows * tiers];
     for r in 0..nrows {
-        let mut b = blocked[r].clone();
-        b.sort();
-        let mut lo = 0;
-        for (a, e) in b.into_iter().chain(std::iter::once((cap, cap))) {
-            if a > lo {
-                segs_of_row[r].push(rows.len());
-                rows.push(RowState { cells: Vec::new(), clusters: Vec::new(), used: 0, lo, hi: a });
+        for t in 0..tiers {
+            let mut b = if t == 0 { blocked[r].clone() } else { Vec::new() };
+            b.sort();
+            let mut lo = 0;
+            for (a, e) in b.into_iter().chain(std::iter::once((cap, cap))) {
+                if a > lo {
+                    segs_of_row[r * tiers + t].push(rows.len());
+                    rows.push(RowState { cells: Vec::new(), clusters: Vec::new(), used: 0, lo, hi: a });
+                }
+                lo = lo.max(e);
             }
-            lo = lo.max(e);
         }
     }
 
@@ -386,7 +411,7 @@ fn abacus_legalize(
                         continue;
                     }
                 }
-                for &si in &segs_of_row[r] {
+                for &si in &segs_of_row[r * tiers + usize::from(state.tier[ci])] {
                     let row = &rows[si];
                     if row.used + w > row.hi - row.lo {
                         continue;
@@ -435,8 +460,9 @@ fn abacus_legalize(
         row.clusters.push(cur);
     }
 
-    let mut out = Vec::with_capacity(nrows);
-    for (r, segs) in segs_of_row.iter().enumerate() {
+    let mut out = Vec::with_capacity(nrows * tiers);
+    for (ri, segs) in segs_of_row.iter().enumerate() {
+        let r = ri / tiers;
         let z = r as i32 * pitch;
         let mut all = Vec::new();
         for &si in segs {
@@ -473,7 +499,8 @@ fn macros_clear(state: &PlacementState, macros: &[usize], keep: &[Vec<[i32; 4]>]
     for (mi, &m) in macros.iter().enumerate() {
         let (mx, mz) = state.positions[m];
         for (i, &(x, z)) in state.positions.iter().enumerate() {
-            if i == m {
+            // stacked layers: the keep-out closes layer 0 only
+            if i == m || state.tier[i] != 0 {
                 continue;
             }
             let c = state.cells[i];
@@ -494,7 +521,7 @@ fn macros_clear(state: &PlacementState, macros: &[usize], keep: &[Vec<[i32; 4]>]
 /// O(n log n) legality check (rows are disjoint in z by construction, so
 /// only bounds and same-row x spacing need checking).
 fn placement_is_legal_fast(state: &PlacementState, macros: &[usize]) -> bool {
-    let mut by_row: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut by_row: HashMap<(i32, u8), Vec<usize>> = HashMap::new();
     for (i, &(x, z)) in state.positions.iter().enumerate() {
         if macros.contains(&i) {
             let c = state.cells[i];
@@ -508,7 +535,7 @@ fn placement_is_legal_fast(state: &PlacementState, macros: &[usize]) -> bool {
             log::warn!("cell {} out of bounds at ({}, {})", i, x, z);
             return false;
         }
-        by_row.entry(z).or_default().push(i);
+        by_row.entry((z, state.tier[i])).or_default().push(i);
     }
     for (_, mut v) in by_row {
         v.sort_by_key(|&i| state.positions[i].0);

@@ -27,6 +27,59 @@ const TOP_LEVEL_PORT_CELL_ID: CellId = u32::MAX;
 /// other.
 pub const PORT_ROW_Z: i32 = -5;
 
+/// Vertical pitch between stacked logic layers (`AGNI_3D=1`). One layer uses
+/// y -4..7 (supports at -4, wires up to `routing_layers` - 1 = 7), so layer 1
+/// at +12 uses 8..19 and the two share no block: the closest pair is a
+/// layer-0 wire at 7 under a layer-1 support at 8 under a layer-1 wire at 9
+/// (wire / solid / wire, isolated in MCHPRS: `prim_tests::stack_pitch`).
+pub const TIER_PITCH: i32 = 12;
+
+/// Number of stacked logic layers: 2 with `AGNI_3D=1`, else 1.
+pub fn tiers() -> usize {
+    match std::env::var("AGNI_3D").as_deref() {
+        Ok("1") => 2,
+        Ok("0") | Err(_) => 1,
+        Ok(v) => panic!("AGNI_3D={}: expected 0 or 1", v),
+    }
+}
+
+/// Stacked layers: (cells per layer, nets with endpoints on more than one
+/// layer, top-level ports included).
+pub fn layer_stats(netlist: &Netlist, placement: &Placement) -> (Vec<usize>, usize) {
+    let layer = |id: &CellId| {
+        placement.cell_positions.get(id).map_or(0, |p| (p.y / TIER_PITCH).max(0) as usize)
+    };
+    let mut per = vec![0usize; 1];
+    for c in &netlist.cells {
+        let t = layer(&c.id);
+        if per.len() <= t {
+            per.resize(t + 1, 0);
+        }
+        per[t] += 1;
+    }
+    let crossing = netlist
+        .nets
+        .iter()
+        .filter(|n| {
+            let mut m = 0u32;
+            for (id, name) in n.driver.iter().chain(n.sinks.iter()) {
+                m |= 1u32
+                    << if *id == TOP_LEVEL_PORT_CELL_ID {
+                        placement.port_positions.get(name).map_or(0, |p| (p.y / TIER_PITCH).max(0) as usize)
+                    } else {
+                        layer(id)
+                    };
+            }
+            m.count_ones() > 1
+        })
+        .count();
+    (per, crossing)
+}
+
+/// Placement-time cost (blocks) of a net spanning both layers: a 12-level
+/// staircase plus about two repeaters' worth of wire.
+const VIA_COST: i32 = 24;
+
 #[derive(Debug, Clone)]
 pub struct Placement {
     pub cell_positions: HashMap<CellId, Pos3>,
@@ -114,9 +167,12 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
         .iter()
         .map(|p| p.net_ids.len().max(1) as i64)
         .sum();
-    let port_span = (port_bits * i64::from(port_pitch()) + 4) as i32;
+    // stacked layers: port bits alternate between the layers' port rows
+    let per_row = (port_bits + tiers() as i64 - 1) / tiers() as i64;
+    let port_span = (per_row * i64::from(port_pitch()) + 4) as i32;
 
-    let target = footprint * 10 / 3; // ~30% utilization for routing channels
+    // ~30% utilization for routing channels; stacked layers share the die
+    let target = footprint * 10 / 3 / tiers() as i64;
     let cfg_x = config.max_chunks_x * config.chunk_size;
     let cfg_z = config.max_chunks_z * config.chunk_size;
 
@@ -126,7 +182,8 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let need_x = round_chunk(side.max(port_span).max(cfg_x));
     let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z));
 
-    // Experiment: AGNI_DIE_SCALE=<f> scales both die sides (unset = unchanged). Never below the port row.
+    // Experiment: AGNI_DIE_SCALE=<f> scales both die sides (unset = unchanged),
+    // never below the port row. Same knob as branch die-shrink (039fb87).
     let (need_x, need_z) = match std::env::var("AGNI_DIE_SCALE").ok().and_then(|s| s.parse::<f64>().ok()) {
         Some(f) if f > 0.0 => (
             round_chunk(((f64::from(need_x) * f).ceil() as i32).max(port_span)),
@@ -177,6 +234,8 @@ pub fn place(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) ->
     // one physical position per port BIT — multi-bit ports use the same
     // "name[i]" endpoint names the netlist parser assigns
     let mut port_x = 0;
+    let n_tiers = tiers() as i32;
+    let mut port_bit = 0i32;
     for port in &netlist.ports {
         let multi_bit = port.net_ids.len() > 1;
         for bit_idx in 0..port.net_ids.len().max(1) {
@@ -191,8 +250,14 @@ pub fn place(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) ->
             // (z-1/z+1) can never adjoin a cell pin's stubs — at z=-2 the
             // two stub sets met in the single z=-1 row and either shorted
             // (pre-isolation-fix) or sealed every pin (post-fix).
-            port_positions.insert(endpoint_name, Pos3::new(port_x, 0, PORT_ROW_Z));
-            port_x += port_pitch();
+            // stacked layers: bit k goes to layer k % tiers, so each layer's
+            // port row is 1/tiers as wide (the row sets the die width)
+            let t = port_bit % n_tiers;
+            port_positions.insert(endpoint_name, Pos3::new(port_x, t * TIER_PITCH, PORT_ROW_Z));
+            port_bit += 1;
+            if t == n_tiers - 1 {
+                port_x += port_pitch();
+            }
         }
     }
 
@@ -268,11 +333,14 @@ struct NetBBox {
     max_x: i32,
     min_z: i32,
     max_z: i32,
+    /// bit t set = an endpoint on layer t (ports are on layer 0)
+    tmask: u8,
 }
 
 impl NetBBox {
     fn hpwl(self) -> i32 {
-        (self.max_x - self.min_x) + (self.max_z - self.min_z)
+        let via = if self.tmask == 3 { VIA_COST } else { 0 };
+        (self.max_x - self.min_x) + (self.max_z - self.min_z) + via
     }
 }
 
@@ -294,6 +362,10 @@ struct PlacementState {
     total_hpwl: i64,
     net_marks: Vec<u32>,
     mark_epoch: u32,
+    /// stacked layers (1 = 2D) and each cell's layer; row r is physical row
+    /// r / tiers on layer r % tiers
+    tiers: usize,
+    tier: Vec<u8>,
     max_x: i32,
     max_z: i32,
     spacing_x: i32,
@@ -367,8 +439,18 @@ impl PlacementState {
             nets.push(endpoints);
         }
 
+        let tier: Vec<u8> = netlist
+            .cells
+            .iter()
+            .map(|c| {
+                let y = placement.cell_positions.get(&c.id).map_or(0, |p| p.y);
+                (y / TIER_PITCH).max(0) as u8
+            })
+            .collect();
         let mut state = Self {
             cells,
+            tiers: tiers(),
+            tier,
             anchor_positions: positions.clone(),
             positions,
             nets,
@@ -390,7 +472,7 @@ impl PlacementState {
     fn recompute_all_hpwl(&mut self) {
         self.total_hpwl = 0;
         for net_idx in 0..self.nets.len() {
-            let bbox = compute_net_bbox(&self.nets[net_idx], &self.positions);
+            let bbox = compute_net_bbox(&self.nets[net_idx], &self.positions, &self.tier);
             let hpwl = bbox.hpwl();
             self.net_bboxes[net_idx] = bbox;
             self.net_hpwl[net_idx] = hpwl;
@@ -427,7 +509,7 @@ impl PlacementState {
 
         let mut delta = 0i64;
         for &net_idx in affected_nets.iter() {
-            let bbox = compute_net_bbox(&self.nets[net_idx], &self.positions);
+            let bbox = compute_net_bbox(&self.nets[net_idx], &self.positions, &self.tier);
             let hpwl = bbox.hpwl();
             delta += i64::from(hpwl - self.net_hpwl[net_idx]);
             updates.push(NetUpdate {
@@ -449,18 +531,22 @@ impl PlacementState {
 
     fn to_cell_position_map(&self) -> HashMap<CellId, Pos3> {
         let mut positions = HashMap::with_capacity(self.cells.len());
-        for (cell, &(x, z)) in self.cells.iter().zip(&self.positions) {
-            positions.insert(cell.id, Pos3::new(x, 0, z));
+        for (i, (cell, &(x, z))) in self.cells.iter().zip(&self.positions).enumerate() {
+            positions.insert(cell.id, Pos3::new(x, i32::from(self.tier[i]) * TIER_PITCH, z));
         }
         positions
     }
 }
 
-/// Repack a row left-to-right and write the resulting positions.
-fn repack_row(state: &mut PlacementState, row: &[usize], row_z: i32) {
+/// Repack row `r` left-to-right and write the resulting positions (and,
+/// with stacked layers, the row's layer).
+fn repack_row(state: &mut PlacementState, row: &[usize], r: usize, row_pitch: i32) {
+    let row_z = (r / state.tiers) as i32 * row_pitch;
+    let t = (r % state.tiers) as u8;
     let mut cursor = 0i32;
     for &cell_idx in row {
         state.positions[cell_idx] = (cursor, row_z);
+        state.tier[cell_idx] = t;
         cursor += state.cells[cell_idx].width + state.spacing_x;
     }
 }
@@ -508,7 +594,8 @@ fn run_slot_anneal(
     let mut best_rows = rows.clone();
     let mut affected_nets = Vec::new();
     let mut updates = Vec::new();
-    let mut saved_positions: Vec<(usize, (i32, i32))> = Vec::new();
+    let mut saved_positions: Vec<(usize, (i32, i32), u8)> = Vec::new();
+    let mut best_tier = state.tier.clone();
 
     // scale effort with design size (~50-100 total moves per cell)
     let moves_per_step = anneal.moves_per_step.max(n_cells / 25);
@@ -545,7 +632,7 @@ fn run_slot_anneal(
             saved_positions.clear();
             for &r in &[row_a, row_b] {
                 for &cell_idx in &rows[r] {
-                    saved_positions.push((cell_idx, state.positions[cell_idx]));
+                    saved_positions.push((cell_idx, state.positions[cell_idx], state.tier[cell_idx]));
                 }
                 if row_a == row_b {
                     break;
@@ -581,17 +668,17 @@ fn run_slot_anneal(
             let mut delta = 0i64;
 
             if fits {
-                repack_row(state, &rows[row_a].clone(), row_a as i32 * row_pitch);
+                repack_row(state, &rows[row_a].clone(), row_a, row_pitch);
                 if row_a != row_b {
-                    repack_row(state, &rows[row_b].clone(), row_b as i32 * row_pitch);
+                    repack_row(state, &rows[row_b].clone(), row_b, row_pitch);
                 }
 
                 // only cells whose position actually changed affect nets
                 // (equal-width swaps move just the two swapped cells)
                 let moved: Vec<usize> = saved_positions
                     .iter()
-                    .filter(|&&(c, old)| state.positions[c] != old)
-                    .map(|&(c, _)| c)
+                    .filter(|&&(c, old, t)| state.positions[c] != old || state.tier[c] != t)
+                    .map(|&(c, _, _)| c)
                     .collect();
                 delta = state.evaluate_delta(&moved, &mut affected_nets, &mut updates);
                 if delta <= 0 || rng.next_f64() < (-(delta as f64) / temp).exp() {
@@ -614,8 +701,9 @@ fn run_slot_anneal(
                     rows[row_a][slot_a] = rows[row_b][slot_b];
                     rows[row_b][slot_b] = tmp;
                 }
-                for &(cell_idx, pos) in &saved_positions {
+                for &(cell_idx, pos, t) in &saved_positions {
                     state.positions[cell_idx] = pos;
+                    state.tier[cell_idx] = t;
                 }
             } else {
                 // resync slot lookup for the touched rows
@@ -630,6 +718,7 @@ fn run_slot_anneal(
                 if state.total_hpwl < best_hpwl {
                     best_hpwl = state.total_hpwl;
                     best_positions.clone_from(&state.positions);
+                    best_tier.clone_from(&state.tier);
                     best_rows.clone_from(rows);
                 }
             }
@@ -639,6 +728,7 @@ fn run_slot_anneal(
     }
 
     state.positions = best_positions;
+    state.tier = best_tier;
     *rows = best_rows;
     state.recompute_all_hpwl();
 
@@ -657,7 +747,7 @@ fn legalize_rows(state: &mut PlacementState) -> Result<Vec<Vec<usize>>> {
 
     let max_depth = state.cells.iter().map(|cell| cell.depth).max().unwrap_or(1);
     let row_pitch = max_depth + state.spacing_z;
-    let available_rows = row_count(state.max_z, max_depth, row_pitch);
+    let available_rows = row_count(state.max_z, max_depth, row_pitch) * state.tiers;
     if available_rows == 0 {
         bail!("placement area has no legal rows");
     }
@@ -705,7 +795,7 @@ fn try_legalize_rows(
         let mut best: Option<(usize, i32, i32)> = None;
 
         for row_idx in 0..num_rows {
-            let row_z = row_idx as i32 * row_pitch;
+            let row_z = (row_idx / state.tiers) as i32 * row_pitch;
             if row_z + cell.depth > state.max_z {
                 continue;
             }
@@ -742,8 +832,9 @@ fn try_legalize_rows(
             return None;
         };
 
-        let row_z = row_idx as i32 * row_pitch;
+        let row_z = (row_idx / state.tiers) as i32 * row_pitch;
         state.positions[cell_idx] = (x, row_z);
+        state.tier[cell_idx] = (row_idx % state.tiers) as u8;
         rows[row_idx].push(cell_idx);
         next_x[row_idx] = x + cell.width + state.spacing_x;
     }
@@ -882,7 +973,7 @@ fn build_endpoint(
     })
 }
 
-fn compute_net_bbox(net: &[NetEndpoint], positions: &[(i32, i32)]) -> NetBBox {
+fn compute_net_bbox(net: &[NetEndpoint], positions: &[(i32, i32)], tier: &[u8]) -> NetBBox {
     if net.is_empty() {
         return NetBBox::default();
     }
@@ -891,14 +982,19 @@ fn compute_net_bbox(net: &[NetEndpoint], positions: &[(i32, i32)]) -> NetBBox {
     let mut max_x = i32::MIN;
     let mut min_z = i32::MAX;
     let mut max_z = i32::MIN;
+    let mut tmask = 0u8;
 
     for endpoint in net {
         let (x, z) = match endpoint {
             NetEndpoint::Cell { cell_idx, offset } => {
                 let origin = positions[*cell_idx];
+                tmask |= 1 << tier[*cell_idx];
                 (origin.0 + offset.x, origin.1 + offset.z)
             }
-            NetEndpoint::Port { pos } => (pos.x, pos.z),
+            NetEndpoint::Port { pos } => {
+                tmask |= 1 << (pos.y / TIER_PITCH).clamp(0, 7);
+                (pos.x, pos.z)
+            }
         };
 
         min_x = min_x.min(x);
@@ -912,6 +1008,7 @@ fn compute_net_bbox(net: &[NetEndpoint], positions: &[(i32, i32)]) -> NetBBox {
         max_x,
         min_z,
         max_z,
+        tmask,
     }
 }
 
@@ -927,6 +1024,9 @@ fn placement_is_legal(state: &PlacementState) -> bool {
         let (ax, az) = state.positions[a];
         let cell_a = state.cells[a];
         for b in (a + 1)..state.cells.len() {
+            if state.tier[a] != state.tier[b] {
+                continue;
+            }
             let (bx, bz) = state.positions[b];
             let cell_b = state.cells[b];
             let x_overlap = ax < bx + cell_b.width + state.spacing_x
