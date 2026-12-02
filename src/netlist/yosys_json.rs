@@ -223,6 +223,11 @@ fn lower_memories(cells: &HashMap<String, YosysCell>) -> Result<HashMap<String, 
     let on = std::env::var("AGNI_MEM_MACRO").map_or(false, |v| v == "1");
     let mut out = HashMap::with_capacity(cells.len());
     for (name, c) in cells {
+        // a memory without write ports is a ROM: always lowered
+        if c.cell_type == "$mem_v2" && param_int(c, "WR_PORTS").ok() == Some(0) {
+            out.insert(name.clone(), lower_rom(name, c)?);
+            continue;
+        }
         if !on || c.cell_type != "$mem_v2" {
             out.insert(name.clone(), c.clone());
             continue;
@@ -243,6 +248,87 @@ fn param_bits(c: &YosysCell, k: &str) -> String {
 fn param_int(c: &YosysCell, k: &str) -> Result<u64> {
     let b = param_bits(c, k);
     u64::from_str_radix(&b, 2).with_context(|| format!("$mem_v2 parameter {} = {:?}", k, b))
+}
+
+/// A `$mem_v2` with no write port (`initial $readmemh(...)` + a clocked
+/// read) becomes one `$__AGNI_ROM_{words}x{bits}_{hash}` macro cell
+/// (`celllib::rom`) with ports C, A[i], D[b] and the contents in its INIT
+/// parameter. Only the shape the macro implements is accepted: one
+/// synchronous posedge read port, RD_EN tied 1, no read resets, SIZE =
+/// 2^ABITS, OFFSET 0, WIDTH <= 64, no constant address bits. A
+/// combinational-read ROM is rejected (the macro has no combinational arc).
+fn lower_rom(name: &str, c: &YosysCell) -> Result<YosysCell> {
+    let fail = |why: String| -> Result<YosysCell> { bail!("ROM {}: not supported by the ROM macro: {}", name, why) };
+    let size = param_int(c, "SIZE")?;
+    let width = param_int(c, "WIDTH")?;
+    let abits = param_int(c, "ABITS")?;
+    let rd = param_int(c, "RD_PORTS")?;
+    let offset = param_int(c, "OFFSET").unwrap_or(0);
+    if rd != 1 {
+        return fail(format!("{} read ports (need 1)", rd));
+    }
+    if abits == 0 || abits > 12 || size != 1 << abits || offset != 0 {
+        return fail(format!("SIZE {} ABITS {} OFFSET {} (need SIZE = 2^ABITS <= 4096, OFFSET 0)", size, abits, offset));
+    }
+    if width == 0 || width > 64 {
+        return fail(format!("WIDTH {} (need 1..64)", width));
+    }
+    let bit0 = |k: &str| param_bits(c, k).chars().last() == Some('1');
+    if !bit0("RD_CLK_ENABLE") {
+        return fail("combinational read (RD_CLK_ENABLE 0): only synchronous-read ROMs are supported".into());
+    }
+    if !bit0("RD_CLK_POLARITY") {
+        return fail("negedge read clock".into());
+    }
+    let conn = |k: &str| -> Vec<serde_json::Value> { c.connections.get(k).cloned().unwrap_or_default() };
+    let is_const = |v: &serde_json::Value, s: &str| matches!(v, serde_json::Value::String(x) if x == s);
+    if conn("RD_EN").iter().any(|b| !is_const(b, "1")) {
+        return fail("RD_EN must be tied 1".into());
+    }
+    for k in ["RD_ARST", "RD_SRST"] {
+        if conn(k).iter().any(|b| !is_const(b, "0")) {
+            return fail(format!("{} must be tied 0", k));
+        }
+    }
+    let (clk, ra, rdd) = (conn("RD_CLK"), conn("RD_ADDR"), conn("RD_DATA"));
+    let (ab, w) = (abits as usize, width as usize);
+    if clk.len() != 1 || ra.len() != ab || rdd.len() != w {
+        return fail("port widths do not match ABITS/WIDTH".into());
+    }
+    let mut init = param_bits(c, "INIT");
+    if init.len() < (size * width) as usize {
+        // pad short INIT (unset high words) with 0
+        init = format!("{}{}", "0".repeat((size * width) as usize - init.len()), init);
+    }
+    let mut connections = HashMap::new();
+    let mut port_directions = HashMap::new();
+    let mut add = |k: String, v: &serde_json::Value, out: bool| {
+        port_directions.insert(k.clone(), if out { "output" } else { "input" }.to_string());
+        connections.insert(k, vec![v.clone()]);
+    };
+    add("C".into(), &clk[0], false);
+    for i in 0..ab {
+        add(format!("A[{}]", i), &ra[i], false);
+    }
+    for b in 0..w {
+        add(format!("D[{}]", b), &rdd[b], true);
+    }
+    if let Some((k, _)) = connections
+        .iter()
+        .find(|(k, v)| port_directions[*k] == "input" && matches!(v[0], serde_json::Value::String(_)))
+    {
+        return fail(format!("input {} is a constant", k));
+    }
+    let h = crate::celllib::rom::contents_hash(&init);
+    let mut parameters = HashMap::new();
+    parameters.insert("MEMID".to_string(), c.parameters.get("MEMID").cloned().unwrap_or_default());
+    parameters.insert("INIT".to_string(), serde_json::Value::String(init));
+    Ok(YosysCell {
+        cell_type: format!("$__AGNI_ROM_{}x{}_{:016x}", size, width, h),
+        parameters,
+        port_directions,
+        connections,
+    })
 }
 
 fn lower_mem(name: &str, c: &YosysCell) -> Result<YosysCell> {

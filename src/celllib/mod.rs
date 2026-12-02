@@ -5,8 +5,12 @@ pub mod seq;
 mod complex;
 pub mod comparator;
 pub mod mem;
+pub mod rom;
+pub mod macro_sta;
 #[cfg(test)]
 mod mem_tests;
+#[cfg(test)]
+mod rom_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
@@ -147,12 +151,58 @@ impl CellLibrary {
         if std::env::var("AGNI_DFF").is_err() && is_large(nl.nets.len()) {
             lib.use_dff_fall();
         }
+        // ROM macros register their address in falling-launch flops, so the
+        // design's flops must launch on the fall too
+        if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_ROM_")) && !lib.dff_fall {
+            if std::env::var("AGNI_DFF").map_or(false, |v| v == "classic") {
+                panic!("ROM macros need the falling-launch flops (AGNI_DFF=classic was given)");
+            }
+            lib.use_dff_fall();
+        }
         for c in &nl.cells {
             if c.cell_type.starts_with("$__AGNI_RF_") && !lib.cells.contains_key(&c.cell_type) {
                 lib.add_regfile(&c.cell_type);
             }
+            if c.cell_type.starts_with("$__AGNI_ROM_") && !lib.cells.contains_key(&c.cell_type) {
+                let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
+                lib.add_rom(&c.cell_type, init);
+            }
         }
         lib
+    }
+
+    /// Generate a ROM macro from its `$mem_v2` INIT bits. Timing: static
+    /// analysis of the macro's blocks plus a redpiler spot check, cached by
+    /// shape (`rom::timing`). ROMs are always placed on the macro tier.
+    fn add_rom(&mut self, t: &str, init: &str) {
+        let (abits, bits) = rom::parse_name(t).unwrap_or_else(|| panic!("bad ROM macro name {}", t));
+        if mem::macro_tier() == 0 {
+            panic!("{}: ROM macros are tier-only (AGNI_MACRO_PLACE=edge is not supported)", t);
+        }
+        let tier = rom::ROM_TIER_D;
+        let words = 1usize << abits;
+        let data = rom::contents_from_init(init, words, bits as usize);
+        let timing = rom::timing(abits, bits, tier).unwrap_or_else(|e| panic!("{}: ROM timing failed: {:#}", t, e));
+        let (mut def, meta) = rom::rom(&rom::RomSpec { abits, bits, tier }, &data);
+        def.name = t.to_string();
+        def.delay_ticks = timing.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        let keepout = mem::logic_keepout(&def);
+        log::info!(
+            "macro {}: ROM {}x{}, {}x{}x{} blocks ({} placed), access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, tier {} below the logic, keep-out {:?}",
+            t, words, bits, def.width, def.height, def.depth, def.blocks.len(), timing.access, timing.setup, timing.hold,
+            timing.min_high, tier, keepout
+        );
+        self.cells.insert(t.to_string(), def);
+        self.macros.insert(
+            t.to_string(),
+            mem::MacroInfo { timing, kind: mem::MacroKind::Rom(std::sync::Arc::new(meta)), tier, keepout },
+        );
     }
 
     /// Generate a register-file macro. Panics on a shape without an MCHPRS
@@ -182,7 +232,7 @@ impl CellLibrary {
             if tier > 0 { format!("tier {} below the logic, keep-out {:?}", tier, keepout) } else { "flat (edge mode)".into() }
         );
         self.cells.insert(t.to_string(), def);
-        self.macros.insert(t.to_string(), mem::MacroInfo { timing, meta: std::sync::Arc::new(meta), tier, keepout });
+        self.macros.insert(t.to_string(), mem::MacroInfo { timing, kind: mem::MacroKind::Rf(std::sync::Arc::new(meta)), tier, keepout });
     }
 
     /// Sequential cell: flops and macros (all inputs but C are captured on

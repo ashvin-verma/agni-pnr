@@ -351,7 +351,7 @@ fn column(b: &mut Builder, x: i32, y: i32, z_a: i32, z_b: i32, z0: i32, words: i
 /// staircase along x in the storage row zb+2, then a diode repeater at
 /// (xl+2, c) pointing into the row (north for LK rows at zb, south for RSN
 /// rows at zb+4).
-fn row_tap(b: &mut Builder, xl: i32, c: i32, zb: i32, to_lk: bool, net: &str) {
+pub(crate) fn row_tap(b: &mut Builder, xl: i32, c: i32, zb: i32, to_lk: bool, net: &str) {
     b.wn(xl + 1, c - 1, zb + 2, net);
     b.wn(xl + 2, c, zb + 2, net);
     if to_lk {
@@ -652,7 +652,7 @@ pub fn regfile(spec: &RfSpec) -> (CellDef, RfMeta) {
 /// at y = 0 (drive 15). Rises at x pitch >= 2 never touch each other; only
 /// the top few steps (y >= -5) are inside the routing grid (y >= -4) and
 /// need a keep-out strip in the logic tier (`logic_keepout`).
-fn tierize(
+pub(crate) fn tierize(
     b: &Builder,
     ports: &mut [CellPort],
     planes: &mut [PlaneIo],
@@ -750,7 +750,7 @@ pub fn logic_keepout(def: &CellDef) -> Vec<[i32; 4]> {
     out
 }
 
-fn in_port_at(name: &str, x: i32, z: i32) -> CellPort {
+pub(crate) fn in_port_at(name: &str, x: i32, z: i32) -> CellPort {
     CellPort {
         name: name.into(),
         direction: PortDirection::Input,
@@ -761,7 +761,7 @@ fn in_port_at(name: &str, x: i32, z: i32) -> CellPort {
     }
 }
 
-fn out_port_at(name: &str, x: i32, z: i32) -> CellPort {
+pub(crate) fn out_port_at(name: &str, x: i32, z: i32) -> CellPort {
     CellPort {
         name: name.into(),
         direction: PortDirection::Output,
@@ -789,7 +789,7 @@ pub struct RfTiming {
 }
 
 /// Guard added to every measured edge.
-const GUARD: i32 = 4;
+pub const GUARD: i32 = 4;
 
 pub fn measured(abits: i32, bits: i32, tier: i32) -> Option<RfTiming> {
     // (abits, bits, access after fall, setup, hold, min high), measured
@@ -824,11 +824,20 @@ pub fn parse_name(t: &str) -> Option<(i32, i32)> {
     Some((w.trailing_zeros() as i32, b))
 }
 
+/// What a generated macro is (its layout metadata).
+#[derive(Debug, Clone)]
+pub enum MacroKind {
+    /// 2R1W register file (`regfile`)
+    Rf(std::sync::Arc<RfMeta>),
+    /// ROM (`rom::rom`), contents in the metadata
+    Rom(std::sync::Arc<super::rom::RomMeta>),
+}
+
 /// A generated macro as the flow uses it.
 #[derive(Debug, Clone)]
 pub struct MacroInfo {
     pub timing: RfTiming,
-    pub meta: std::sync::Arc<RfMeta>,
+    pub kind: MacroKind,
     /// 0 = flat (edge mode), else the body's depth below the pin layer
     pub tier: i32,
     /// cell-relative (x0, z0, x1, z1) rectangles closed to the logic tier

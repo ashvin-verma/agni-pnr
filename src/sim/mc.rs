@@ -328,6 +328,51 @@ impl McSim {
         Ok(sim)
     }
 
+    /// A world holding one block list (e.g. a generated macro on its own)
+    /// at `origin`: every named input wire becomes a lever, outputs are read
+    /// at their wire. Used by build-time macro spot checks.
+    pub fn from_blocks(
+        blocks: &[crate::celllib::BlockPlacement],
+        origin: BlockPos,
+        inputs: &[(String, crate::celllib::Pos3)],
+        outputs: &[(String, crate::celllib::Pos3)],
+    ) -> Result<Self> {
+        let (mut mx, mut my, mut mz) = (0, 0, 0);
+        for b in blocks {
+            anyhow::ensure!(
+                origin.x + b.pos.x >= 0 && origin.y + b.pos.y >= 1 && origin.z + b.pos.z >= 0,
+                "block {:?} below the world at origin {:?}",
+                b.pos,
+                origin
+            );
+            mx = mx.max(origin.x + b.pos.x);
+            my = my.max(origin.y + b.pos.y);
+            mz = mz.max(origin.z + b.pos.z);
+        }
+        let mut world = TestWorld::new(mx / 16 + 2, my / 16 + 2, mz / 16 + 2);
+        anyhow::ensure!(place_cell_blocks(&mut world, blocks, origin), "unparseable block in macro");
+        let at = |p: crate::celllib::Pos3| BlockPos::new(origin.x + p.x, origin.y + p.y, origin.z + p.z);
+        let inputs: HashMap<String, BlockPos> = inputs.iter().map(|(n, p)| (n.clone(), at(*p))).collect();
+        let outputs: HashMap<String, BlockPos> = outputs.iter().map(|(n, p)| (n.clone(), at(*p))).collect();
+        for &pos in inputs.values() {
+            world.set_block(
+                pos,
+                Block::Lever {
+                    face: mchprs_blocks::blocks::LeverFace::Floor,
+                    facing: mchprs_blocks::BlockDirection::North,
+                    powered: false,
+                },
+            );
+        }
+        for b in blocks {
+            let p = at(b.pos);
+            mchprs_redstone::update(world.get_block(p), &mut world, p);
+        }
+        let mut sim = Self { world, inputs, outputs, clock_pins: Vec::new() };
+        sim.settle(4000);
+        Ok(sim)
+    }
+
     /// One game tick: the same dispatch loop MCHPRS's server and its own
     /// integration tests use.
     pub fn tick(&mut self) {

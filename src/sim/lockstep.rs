@@ -89,9 +89,9 @@ impl PinMap {
             let (Some(d), Some(at)) = (lib.get(&c.cell_type), pl.cell_positions.get(&c.id)) else {
                 continue;
             };
-            if let Some(info) = lib.macros.get(&c.cell_type) {
+            if let Some(crate::celllib::mem::MacroKind::Rf(meta)) = lib.macros.get(&c.cell_type).map(|i| &i.kind) {
                 let plane = |p: usize| -> Vec<Vec<BlockPos>> {
-                    info.meta.planes[p]
+                    meta.planes[p]
                         .store
                         .iter()
                         .map(|w| w.iter().map(|q| to_world(*at + *q, origin)).collect())
@@ -116,7 +116,7 @@ impl PinMap {
     }
     fn is_dff(&self, id: u32) -> bool {
         let t = &self.cells[&id].1;
-        t.contains("DFF") || t.starts_with("$__AGNI_RF_")
+        t.contains("DFF") || t.starts_with("$__AGNI_RF_") || t.starts_with("$__AGNI_ROM_")
     }
     fn name(&self, net: NetId) -> &str {
         self.net_names.get(&net).map(|s| s.as_str()).unwrap_or("")
