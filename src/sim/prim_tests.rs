@@ -521,6 +521,29 @@ fn bus_density() {
     assert!(ok["lattice_3z_x_2layers_capped"]);
 }
 
+/// Stacked logic layers (`placer::TIER_PITCH` = 12): layer 0's top routed
+/// wire is at y 7 (on a support at 6), layer 1's lowest routed wire at 7 + 2
+/// on its support at 8. Every net runs 17 long with a repeater, directly
+/// above / diagonally above the other layer's nets; all must stay
+/// independent. Negative controls: at pitch 11 (layer-1 wires from y 8) the
+/// stack shorts, both straight above (dust on dust) and diagonally.
+#[test]
+fn stack_pitch() {
+    let over = bus(&[(0, 7), (2, 7), (4, 7), (0, 9), (2, 9), (4, 9)], false, 16, 8);
+    let diag = bus(&[(0, 7), (2, 7), (4, 7), (1, 9), (3, 9), (5, 9)], false, 16, 8);
+    let p11_over = bus(&[(0, 7), (0, 8)], false, 16, 8);
+    let p11_diag = bus(&[(0, 7), (1, 8)], false, 16, 8);
+    println!("STACK|pitch12_over|{:?}
+STACK|pitch12_diag|{:?}
+STACK|pitch11_over|{:?}
+STACK|pitch11_diag|{:?}",
+        over, diag, p11_over, p11_diag);
+    assert!(over.is_ok(), "{:?}", over);
+    assert!(diag.is_ok(), "{:?}", diag);
+    assert!(p11_over.is_err());
+    assert!(p11_diag.is_err());
+}
+
 // ---------------- 4. isolation / block probes ----------------
 
 fn kinds() -> Vec<(&'static str, Block)> {
