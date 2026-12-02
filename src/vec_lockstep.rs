@@ -55,7 +55,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
         // as sim-cpu-mc: every pin must be settled at the one compare instant
-        (None, true) => ((raw as f64 * a.clk.sta_margin).ceil() as u32).max(st.observe_period()),
+        (None, true) => ((raw as f64 * a.clk.sta_margin).ceil() as u32).max(st.observe_period(apply)),
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
     let launch = (st.launch > 0).then_some(st.launch);
@@ -67,9 +67,10 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         apply
     );
     println!(
-        "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw period {} rt; run period={} high={} apply={}",
+        "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw period {} rt; run period={} high={} apply={} (settled from {}: register paths {}, input paths {})",
         st.reg2reg, st.in2reg, st.clk2out, st.clk_arr_min, st.clk_arr_max, st.flops, raw,
-        period, high, apply
+        period, high, apply, st.observe_period(apply), st.settle + st.launch as i32 + 2,
+        apply as i32 + st.in_settle + 2
     );
 
     let mut gate = PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?;

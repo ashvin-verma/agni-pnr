@@ -579,6 +579,9 @@ pub struct StaReport {
     /// the clock lever. May exceed the period: a flop with a late clock may
     /// legally be fed after the next edge.
     pub settle: i32,
+    /// latest input-launched arrival at any pin, after the input change. May
+    /// exceed the period minus the input delay for the same reason.
+    pub in_settle: i32,
     pub clk_arr_min: i32,
     pub clk_arr_max: i32,
     pub flops: usize,
@@ -600,9 +603,14 @@ impl StaReport {
         (self.in2reg.max(SETUP) + 1).max(3) as u32
     }
     /// Period from which every pin has settled before the next edge: needed
-    /// to COMPARE every pin at one instant (lockstep), not to work.
-    pub fn observe_period(&self) -> u32 {
-        (self.settle + self.launch as i32 + 2).max(0) as u32
+    /// to COMPARE every pin at one instant (lockstep), not to work. Inputs
+    /// change `apply` rt after the rising edge; their paths count too (an
+    /// input-fed pin of a late-clocked flop may legally settle after the
+    /// next edge, like a register-fed one).
+    pub fn observe_period(&self, apply: u32) -> u32 {
+        (self.settle + self.launch as i32 + 2)
+            .max(apply as i32 + self.in_settle + 2)
+            .max(0) as u32
     }
     /// Raw (no margin) minimum period for `run_clocked_vectors`.
     pub fn suggested_period(&self) -> u32 {
@@ -781,6 +789,7 @@ pub fn sta(
         clk2out: 0,
         in2out: 0,
         settle: 0,
+        in_settle: 0,
         clk_arr_min: clk_arr.values().copied().min().unwrap_or(0),
         clk_arr_max: clk_arr.values().copied().max().unwrap_or(0),
         flops: clk_arr.len(),
@@ -812,6 +821,9 @@ pub fn sta(
             let d = drv(&mut cx, n.id, wd, pn);
             if d.0 > NEG / 2 {
                 r.settle = r.settle.max(d.0 + wire_delay(n.id, sink_pos(*cid, port)));
+            }
+            if d.1 > NEG / 2 {
+                r.in_settle = r.in_settle.max(d.1 + wire_delay(n.id, sink_pos(*cid, port)));
             }
             if *cid != u32::MAX || clock == Some(port.as_str()) {
                 continue;
