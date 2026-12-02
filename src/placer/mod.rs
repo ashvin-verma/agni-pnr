@@ -126,6 +126,15 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let need_x = round_chunk(side.max(port_span).max(cfg_x));
     let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z));
 
+    // Experiment: AGNI_DIE_SCALE=<f> scales both die sides (unset = unchanged). Never below the port row.
+    let (need_x, need_z) = match std::env::var("AGNI_DIE_SCALE").ok().and_then(|s| s.parse::<f64>().ok()) {
+        Some(f) if f > 0.0 => (
+            round_chunk(((f64::from(need_x) * f).ceil() as i32).max(port_span)),
+            round_chunk((f64::from(need_z) * f).ceil() as i32),
+        ),
+        _ => (need_x, need_z),
+    };
+
     if need_x > cfg_x || need_z > cfg_z {
         log::info!(
             "placement area auto-grown from {}x{} to {}x{} blocks ({} cells, {} port bits)",
