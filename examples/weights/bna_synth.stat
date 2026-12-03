@@ -1,0 +1,24 @@
+
+10. Printing statistics.
+
+=== bna ===
+
+        +----------Local Count, excluding submodules.
+        | 
+      562 wires
+      685 wire bits
+       15 public wires
+      138 public wire bits
+        7 ports
+       38 port bits
+      588 cells
+      123   $_AND_
+       40   $_DFF_P_
+        5   $_MUX_
+      217   $_NAND_
+       10   $_NOR_
+        8   $_NOT_
+       22   $_OR_
+      162   $_XOR_
+        1   $mem_v2
+

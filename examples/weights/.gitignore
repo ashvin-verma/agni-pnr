@@ -1,0 +1,5 @@
+# regenerate with run.sh; the 16x16 int8 hardwired netlists are 20 MB each
+*_synth.v
+hw8_synth.json
+hw8c_synth.json
+hw8_r2_synth.json

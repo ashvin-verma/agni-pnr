@@ -2,7 +2,7 @@
 # ROM example flow: place-export -> gpl (seed S) -> sim-mc-lockstep (route,
 # sign-off, MCHPRS run on a real clock, every pin vs gate level, vectors).
 # Usage: flow.sh DESIGN SEED OUTDIR [extra sim-mc-lockstep args]
-#   BIN (agni-pnr binary), PY (python with torch) from the environment;
+#   BIN (agni-pnr binary), PY (python with torch), DIR (default examples/rom) from the environment;
 #   CHUNKS=n sets the minimum die to n x n chunks (optional: a die too small
 #   for the ROM body is grown by the legalizer, with_die_growth).
 #   DESIGN may end in _rf (netlist <design>_rf_synth.json from RF=1 run.sh,
@@ -13,7 +13,8 @@
 # name: the peak is taken over every process of that name).
 D=$1; S=$2; O=$3; shift 3
 BIN=${BIN:-./target/release/agni-pnr}; PY=${PY:-python}
-N=examples/rom/${D}_synth.json; TV=examples/rom/${D%_rf}.tv
+DIR=${DIR:-examples/rom}
+N=$DIR/${D}_synth.json; TV=$DIR/${D%_rf}.tv
 mkdir -p $O
 G=""; [ -n "$CHUNKS" ] && G="--max-chunks-x $CHUNKS --max-chunks-z $CHUNKS"
 export RUST_LOG=info TEMP=$(cygpath -w $PWD/$O) TMP=$(cygpath -w $PWD/$O)
