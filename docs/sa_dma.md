@@ -137,7 +137,7 @@ PASS. Wall times were taken on a loaded machine (6-12 jobs sharing it).
 | **pico_dma4_rf** (int8 4x4) | 17,336 / 1,417 | 6 RF + 5 ROM | 2624² | 6.50-6.58M | s1 945 (375/132), s2 **900** (404/101), s3 1049 (449/140) | 4497 | 1123-1219 s / 2.2 GB |
 | pico_dma8_rf (int8 8x8) | 47,182 / 3,326 | 11 RF + 9 ROM | 4352² | 17.6M | s1 **SIGN-OFF FAIL** (0 failed nets, 2 HARD: ERC.SHORT.3 + DRC.SUP.1, one wire of net 32458 on net 2's wire at (663,1-2,601)); s2 **1574** (605/157) PASS | 7871 | 2889 s / 3.1 GB (s1), 4787 s / 6.1 GB (s2) |
 | **pico_tdma8n_rf** (ternary 8x8, PE_RST 0) | 16,531 / 2,510 | 11 RF + 9 ROM | 2608x2592 | 8.0-8.1M | s1 **860** (432/124), s2 928 (448/66) | 7871 | 1627-1774 s / 2.6 GB |
-| pico_tdma8_rf (ternary 8x8, PE resets) | 18,171 / 2,510 | 11 RF + 9 ROM | TBD | TBD | TBD | 7871 | TBD |
+| **pico_tdma8_rf** (ternary 8x8, PE resets) | 18,171 / 2,510 | 11 RF + 9 ROM | 2704x2688 | 8.2-8.8M | s1 1043 (486/107), s2 **924** (377/76) | 7871 | 1582-1783 s / 2.7 GB |
 
 Logs: `tmp/dma/d4/pico_dma4_rf_s{1,2,3}.log`, `tmp/dma/d8/pico_dma8_rf_s{1,2}.log`,
 `tmp/dma/t8n/pico_tdma8n_rf_s{1,2}.log`, `tmp/dma/t8/pico_tdma8_rf_s{1,2}.log`.
@@ -150,7 +150,8 @@ Logs: `tmp/dma/d4/pico_dma4_rf_s{1,2,3}.log`, `tmp/dma/d8/pico_dma8_rf_s{1,2}.lo
 | **pico_dma4** (int8 4x4, DMA) | 16 | **1** | 900 / 1049 | **0.0178 / 0.0153** (24-28x) |
 | pico_dma8 (int8 8x8, DMA) | 64 | 1 | 1574 | 0.041 |
 | pico_tsa8 (ternary 8x8, CPU-fed, ternary_sa.md) | 64 | 43 | 865 / 971 | 0.0017 / 0.0015 |
-| **pico_tdma8n** (ternary 8x8, DMA) | 64 | **1** | 860 / 928 | **0.074 / 0.069** (45-49x) |
+| pico_tdma8 (ternary 8x8, DMA, PE resets) | 64 | 1 | 924 / 1043 | 0.069 / 0.061 (40-46x) |
+| **pico_tdma8n** (ternary 8x8, DMA, PE_RST 0) | 64 | **1** | 860 / 928 | **0.074 / 0.069** (45-49x) |
 
 - **One vector per cycle** while a descriptor (or several with the same weight set) streams: the
   testbench's longest run is 24 back-to-back vectors (the two first descriptors).
@@ -164,8 +165,9 @@ Logs: `tmp/dma/d4/pico_dma4_rf_s{1,2,3}.log`, `tmp/dma/d8/pico_dma8_rf_s{1,2}.lo
   deeper queue, or a descriptor list in the buffer) close that gap; the array side is already at
   1/cycle.
 - **The ternary gap** (CPU-fed 0.0015 MAC/rt against a peak of 0.066-0.074): the DMA streams at
-  0.069-0.074 MAC/rt, i.e. it closes the whole gap while streaming (the period did not grow:
-  860-928 vs 865-971 rt). Averaged over this test program's DMA phase it reaches
+  0.061-0.069 MAC/rt with the PE resets (pico_tdma8, 924-1043 rt) and 0.069-0.074 without
+  (pico_tdma8n, 860-928 rt), i.e. it closes the whole gap while streaming; the DMA adds no
+  period over the CPU-fed SoC (865-971 rt). Averaged over this test program's DMA phase it reaches
   0.12 x 64 / 928 = 0.008 MAC/rt, 5x the CPU-fed rate, limited by descriptor issue, not the array.
 
 ## 6. Scaling with N
@@ -179,6 +181,10 @@ Logs: `tmp/dma/d4/pico_dma4_rf_s{1,2,3}.log`, `tmp/dma/d8/pico_dma8_rf_s{1,2}.lo
 | MAC/rt streaming | 0.015-0.018 | 0.041 | 0.069-0.074 |
 | route + sign-off / whole flow | 808-887 s / 19-20 min | 3481 s / 80 min | 961-1103 s / 27-30 min |
 | peak memory | 2.2 GB | 3.1-6.1 GB | 2.6 GB |
+
+**Cheaper ternary PE** (`PE_RST=0`): 18,171 -> 16,531 SoC cells (-1,640, 26 per PE, -9% of the SoC),
+8.2-8.8M -> 8.0-8.1M blocks, die 2704x2688 -> 2608x2592, period 924 / 1043 -> 860 / 928 rt on the same
+seeds; same vectors, lockstep clean.
 
 int8 8x8 quadruples the PEs (37.9k cells of 47k) and the period grows 1.6x (clock arrival 6..668 rt
 over a 4352-block die), so MAC/rt grows 2.5x. The ternary 8x8 has the int8 4x4's size and period at

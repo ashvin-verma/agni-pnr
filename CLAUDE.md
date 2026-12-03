@@ -686,6 +686,6 @@ Design note, prior-art survey and numbers: `docs/sa_dma.md`. One parameterised f
   `run.sh pico_dma4|pico_dma8|pico_tdma8|pico_tdma8n` (RF=1) runs RTL tb, synthesis, netlist-vs-RTL vectors.
 - Results (flow.sh, AGNI_MEM_MACRO=1, full bar): **pico_dma4_rf 900-1049 rt on s1-s3** (17.3k cells, 11 macros,
   2624², 2.2 GB); pico_dma8_rf s2 1574 rt (47.2k cells, 20 macros, 4352², 80 min / 6.1 GB; s1 had 2 HARD DRC:
-  one wire on a foreign wire, router side); **pico_tdma8n_rf 860 / 928 rt** (16.5k cells, 0.069-0.074 MAC/rt
-  streaming vs 0.0015 CPU-fed). Streaming MAC/rt vs CPU-fed: 24-28x (int8 4x4), 45-49x (ternary 8x8).
+  one wire on a foreign wire, router side); pico_tdma8_rf 924 / 1043 rt (18.2k cells); **pico_tdma8n_rf 860 / 928 rt** (16.5k cells, no PE x/sum
+  reset; 0.069-0.074 MAC/rt streaming vs 0.0015 CPU-fed). Streaming MAC/rt vs CPU-fed: 24-28x (int8 4x4), 45-49x (ternary 8x8).
 - sa4.v (pico_sa) skews rows 0 and 1 by the same amount; harmless for its sum-everything test, fixed in sa_dma.v.
