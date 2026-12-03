@@ -227,7 +227,8 @@ Implemented: C + V2 + C1 at P = 12 behind `AGNI_3D=1` (commits 12a53b7, 602d702)
 - Port bits alternate layers: bit k goes on layer k % 2.
 - The router grid goes up to y = `routing_layers + 12`. A layer change is an ordinary staircase.
 - `effective_area` divides the target by the layer count. `AGNI_DIE_SCALE` (copied from branch
-  die-shrink 039fb87) scales the die sides.
+  die-shrink 039fb87) scales the die sides. Since 2026-12-02 large designs size the die to a
+  padded utilisation per layer (`AGNI_TARGET_UTIL`, default 0.8), see CLAUDE.md.
 
 Checks:
 - Flag off gives the same routes as master on the 7-design suite (sorted route-dump md5). It
@@ -285,5 +286,5 @@ Open issues:
   SERV and SHA-256 have not been run with `AGNI_3D=1`.
 - The macro stays on layer 0, because its riser strips are 2D keep-outs. Layer-1 cells may sit
   above the macro body.
-- tw 5 is not the gpl default. The 2D rows above use it too, so the 3D comparison is against an
+- tw 5 was not the gpl default when these ran (it is since 2026-12-02). The 2D rows above use it too, so the 3D comparison is against an
   improved 2D, not against the 698 / 645 controls.

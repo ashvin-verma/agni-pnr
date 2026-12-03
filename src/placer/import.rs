@@ -109,7 +109,7 @@ pub fn export_problem(
         "max_depth": max_depth,
         "num_rows": num_rows,
         "port_row_z": PORT_ROW_Z,
-        "target_utilization": 0.3,
+        "padded_util": padded_mass(netlist, celllib, sx, sz) as f64 / tiers() as f64 / footprint_area.max(1) as f64,
         "tiers": tiers(),
         "tier_pitch": TIER_PITCH,
         "cell_area_fraction": cell_area as f64 / footprint_area.max(1) as f64,
@@ -122,7 +122,20 @@ pub fn export_problem(
 /// Legalize continuous positions (cell name -> origin [x, z], in an area of
 /// `area` stored in the file; rescaled if the current area differs) into
 /// the row/slot model; then optionally refine with the slot annealer.
+/// If the die is too small to legalize, it grows 10% per side and the
+/// (rescaled) positions are legalized again.
 pub fn place_from_init(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    config: &PlacerConfig,
+    init_path: &std::path::Path,
+    refine_temp: f64,
+    anneal: &AnnealConfig,
+) -> Result<Placement> {
+    with_die_growth(|| place_from_init_once(netlist, celllib, config, init_path, refine_temp, anneal))
+}
+
+fn place_from_init_once(
     netlist: &Netlist,
     celllib: &CellLibrary,
     config: &PlacerConfig,
@@ -289,7 +302,7 @@ fn abacus_legalize(
     let pitch = max_depth + state.spacing_z;
     let nrows = row_count(state.max_z, max_depth, pitch);
     if nrows == 0 {
-        bail!("placement area has no legal rows");
+        return Err(AreaTooSmall("placement area has no legal rows".into()).into());
     }
     // stacked layers: row index r * tiers + t (the slot annealer's order);
     // macros and their keep-out are on layer 0 only
@@ -312,7 +325,7 @@ fn abacus_legalize(
         let mr = ((tz / f64::from(pitch)).round() as i32).clamp(1, max_r);
         let mz = mr * pitch;
         if mz + c.depth > state.max_z || mx + c.width > state.max_x {
-            bail!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z);
+            return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
         }
         for &(ox, oz, ow, od) in &placed {
             if mx < ox + ow + sx && ox < mx + c.width + sx && mz < oz + od + sz && oz < mz + c.depth + sz {
@@ -435,7 +448,7 @@ fn abacus_legalize(
             }
         }
         let Some((si, _)) = best else {
-            bail!("abacus: no row can hold cell {} (area too small)", ci);
+            return Err(AreaTooSmall(format!("abacus: no row can hold cell {} (area too small)", ci)).into());
         };
         let row = &mut rows[si];
         row.cells.push(ci);
@@ -485,7 +498,7 @@ fn abacus_legalize(
                 cursor = x + state.cells[ci].width + sx;
             }
             if cursor > row.hi {
-                bail!("abacus: row {} segment [{}, {}) overfull after rounding", r, row.lo, row.hi);
+                return Err(AreaTooSmall(format!("abacus: row {} segment [{}, {}) overfull after rounding", r, row.lo, row.hi)).into());
             }
             all.extend(row.cells.iter().copied());
         }
