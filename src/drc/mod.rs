@@ -188,7 +188,7 @@ pub fn rule_info(id: &str) -> Option<&'static RuleInfo> {
 /// masking: 14% of pico_soc's torches exceed it, MCHPRS measures at most 2
 /// turn-offs per 30 rt).
 pub fn vanilla_rules() -> bool {
-    std::env::var("AGNI_VANILLA").map_or(true, |v| v != "0")
+    crate::config::get().signoff.vanilla_rules
 }
 
 /// Effective class of a rule (strict vanilla mode promotes VAN.BURN.1).

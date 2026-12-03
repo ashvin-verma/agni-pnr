@@ -339,7 +339,7 @@ After: **0 HARD**, 37 failed nets, 480s.
 
 Reference: `docs/config.md`. Every flow knob is a typed key in `src/config.rs` (`config::get()`);
 no `std::env::var` for a knob outside that module.
-- **Config**: `--config design.yaml` (repeatable), `--set key=value`, on every subcommand. The 92
+- **Config**: `--config design.yaml` (repeatable), `--set key=value`, on every subcommand. The 94
   `AGNI_*` env vars still work for one release as a deprecated override (warning per var; table in
   docs/config.md, `agni-pnr config --env-table`). Order: defaults < files < env < `--set`.
   Invalid values and unknown keys are errors.

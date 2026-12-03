@@ -184,9 +184,8 @@ fn target_util() -> Option<f64> {
     (u > 0.0).then_some(u)
 }
 
-/// Packing efficiency assumed for several macro footprints in the die
-/// (`effective_area`): the footprints with spacing fill at most this share.
-const MACRO_PACK: f64 = 0.5;
+// Packing efficiency assumed for several macro footprints in the die
+// (`effective_area`): config key `place.macro_pack` (0.5).
 
 /// Row pitch of the standard cells (macros span many rows).
 fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
@@ -274,7 +273,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     };
     // Several macros: their whole footprints must fit side by side (the
     // macro slots in `import::abacus_legalize`), whatever covers the logic
-    // tier. Floor: the padded footprints at MACRO_PACK, each side at least
+    // tier. Floor: the padded footprints at place.macro_pack, each side at least
     // the largest macro plus margins. One macro keeps the old rule.
     let macro_defs: Vec<&CellDef> = netlist
         .cells
@@ -289,7 +288,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
             .sum();
         let pitch = std_row_pitch(netlist, celllib, spacing_z);
         (
-            target.max((area as f64 / MACRO_PACK).ceil() as i64),
+            target.max((area as f64 / crate::config::get().place.macro_pack).ceil() as i64),
             macro_defs.iter().map(|d| d.width + 2 * spacing_x).max().unwrap_or(0),
             macro_defs.iter().map(|d| d.depth + pitch + spacing_z).max().unwrap_or(0),
         )

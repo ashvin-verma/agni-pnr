@@ -3,7 +3,7 @@
 The run layer (docs/arch_review.md, investment 1). Three parts:
 
 1. **`design.yaml`**: one typed configuration (`src/config.rs`) for every knob the flow reads.
-   It replaces the 92 `AGNI_*` environment variables, which still work for one transition
+   It replaces the 94 `AGNI_*` environment variables, which still work for one transition
    release as a deprecated override.
 2. **Run directory**: every command writes `manifest.json` (what ran, on what) and `metrics.json`
    (what came out).
@@ -56,7 +56,7 @@ test:
 | `design` | `top`, `netlist`, `verilog` and `synth_script` (provenance), `clock` |
 | `synthesis` | `dff` (auto / fall / classic), `cells.xor`, `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
 | `flow` | `large_nets` (the size gate, 500) |
-| `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
+| `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache` |
 | `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `lattice` |
 | `signoff` | `engine`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `period` (policy sta / fixed, `margin`, `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
@@ -79,9 +79,10 @@ CLI flags for these.
 | `mchprs-fork-vanilla` | the agni-parity MCHPRS fork in vanilla mode | not yet: error |
 | `vanilla` | a vanilla Minecraft server | not yet: error |
 
-`signoff.vanilla_rules` (default `false`) selects the vanilla-compatible router and DRC rule set
-from the vanilla-compat branch. Until that branch lands, `true` is an error. When it lands the
-default becomes `true` and vanilla becomes the main flow.
+`signoff.vanilla_rules` (default `true`, was `AGNI_VANILLA`, `0` = off) selects the vanilla rule
+set (`drc::vanilla_rules()`): VAN/ANA DRC classes, `McSim::load` pastes the settled vanilla
+schematic, torch burnout (VAN.BURN.2, interpreted engine) fails sign-off, and `build` also writes
+`<out>.vanilla.schem`. Vanilla is the main flow; `false` is the MCHPRS-only rule set.
 
 An engine or rule set this build does not have is an error at startup, never a fallback.
 
@@ -94,7 +95,7 @@ Errors (the run stops):
   reported "0 failed nets" for a CPU without a register file. The message names
   `synthesis.memories.regfile: macro`;
 - an invalid env value, unknown key, `place.layers` other than 1 or 2, `target_util` outside [0, 1],
-  `period.policy: fixed` without `period_rt`, an unavailable engine, `vanilla_rules: true`;
+  `period.policy: fixed` without `period_rt`, an unavailable engine, `macro_pack` outside (0, 1];
 - `signoff.period.in_lead_rt` with `test.kind: vectors` (that harness derives the input delay).
 
 Warnings (logged at start and stored in `manifest.json` as `config_warnings`): net sampling
@@ -118,6 +119,7 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 | `AGNI_LARGE_NETS` | `flow.large_nets` | integer |
 | `AGNI_3D` | `place.layers` | 1 -> 2, 0 -> 1 |
 | `AGNI_TARGET_UTIL` | `place.target_util` | number |
+| `AGNI_MACRO_PACK` | `place.macro_pack` | number |
 | `AGNI_DIE_SCALE` | `place.die_scale` | number |
 | `AGNI_SPACING_X` | `place.spacing_x` | integer |
 | `AGNI_SPACING_Z` | `place.spacing_z` | integer |
@@ -135,6 +137,7 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 | `AGNI_CORRIDOR_MIN` | `route.corridor_min` | integer |
 | `AGNI_CORRIDOR_OWNED` | `route.corridor_owned` | off0 |
 | `AGNI_BAND` | `route.band` | off0 |
+| `AGNI_VANILLA` | `signoff.vanilla_rules` | off0 |
 | `AGNI_HARD_BAND` | `route.hard_band` | off0 |
 | `AGNI_SINK_BOOST` | `route.sink_boost` | off0 |
 | `AGNI_MAX_ITER` | `route.max_iter` | integer |
@@ -238,6 +241,7 @@ ignored tests in `src/celllib/mem_tests.rs`. `TEMP`/`TMP` (the temp dir) are the
 | `hold_violations` | hold sign-off |
 | `reg2reg`, `raw_period`, `period`, `high` | STA and the clock used |
 | `lockstep_wrong` | cycles with any pin differing |
+| `burnouts` | VAN.BURN.2 measured torch burnouts (interpreted engine runs) |
 | `vectors` | vectors passed (`settle`, `vectors`) |
 | `check` | PASS / FAIL |
 | `seed`, `place_engine`, `positions_hash`, `gpl_s`, `signoff_argv` | `flow` |
@@ -296,7 +300,7 @@ Output: `OUT/results.json` (one row per run: metrics flattened), the table, and 
 **The cross-commit oracle is a QoR envelope, not bit-identical routes** (arch_review 6.8), because
 GPU gpl is not reproducible at a fixed seed. Per (design, config):
 - `check` may not go from all-PASS to any FAIL;
-- `failed_nets`, `drc_hard`, `router_violations`, `hold_violations`, `lockstep_wrong` may not go
+- `failed_nets`, `drc_hard`, `router_violations`, `hold_violations`, `lockstep_wrong`, `burnouts` may not go
   from 0 to non-zero;
 - the median over seeds of `period`, `wire_blocks`, `repeaters`, `wall_s`, `peak_rss_mb` must be at
   most the baseline's worst seed x (1 + tolerance); wall time and RSS may also always grow by

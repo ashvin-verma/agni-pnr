@@ -113,6 +113,8 @@ section!(
         layers: u32 = 1,
         /// padded utilisation per layer for large designs; 0 = old 10/3 rule. AGNI_TARGET_UTIL
         target_util: f64 = 0.8,
+        /// with >= 2 macros the die holds at least their padded footprints / macro_pack. AGNI_MACRO_PACK
+        macro_pack: f64 = 0.5,
         /// scales the old die rule; overrides target_util. AGNI_DIE_SCALE
         die_scale: Option<f64> = None,
         /// AGNI_SPACING_X / AGNI_SPACING_Z (placer default spacing)
@@ -287,8 +289,9 @@ section!(
     Signoff {
         /// the engine that is the truth for the in-world run
         engine: Engine = Engine::MchprsRedpiler,
-        /// route and check under the vanilla-Minecraft rule set (vanilla-compat branch)
-        vanilla_rules: bool = false,
+        /// route and check under the vanilla-Minecraft rule set (VAN/ANA DRC,
+        /// settled vanilla schem, torch-burnout sign-off). AGNI_VANILLA=0 turns it off
+        vanilla_rules: bool = true,
         /// DRC/ERC deck: auto (large designs), on, off. AGNI_DRC
         drc: Auto3 = Auto3::Auto,
         /// AGNI_DRC_STUB_DEPTH / AGNI_DRC_EXAMPLES
@@ -469,6 +472,7 @@ static ENV: &[(&str, &str, Kind)] = &[
     // placement
     ("AGNI_3D", "place.layers", Map(&[("1", "2"), ("0", "1")])),
     ("AGNI_TARGET_UTIL", "place.target_util", Float),
+    ("AGNI_MACRO_PACK", "place.macro_pack", Float),
     ("AGNI_DIE_SCALE", "place.die_scale", Float),
     ("AGNI_SPACING_X", "place.spacing_x", Int),
     ("AGNI_SPACING_Z", "place.spacing_z", Int),
@@ -488,6 +492,7 @@ static ENV: &[(&str, &str, Kind)] = &[
     ("AGNI_CORRIDOR_MIN", "route.corridor_min", Int),
     ("AGNI_CORRIDOR_OWNED", "route.corridor_owned", Off0),
     ("AGNI_BAND", "route.band", Off0),
+    ("AGNI_VANILLA", "signoff.vanilla_rules", Off0),
     ("AGNI_HARD_BAND", "route.hard_band", Off0),
     ("AGNI_SINK_BOOST", "route.sink_boost", Off0),
     ("AGNI_MAX_ITER", "route.max_iter", Int),
@@ -696,12 +701,12 @@ impl Config {
         if !(1..=2).contains(&self.place.layers) {
             bail!("place.layers = {}: 1 or 2", self.place.layers);
         }
-        if self.signoff.vanilla_rules {
-            bail!("signoff.vanilla_rules: the vanilla-Minecraft rule set is not in this build (branch vanilla-compat)");
-        }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {
             bail!("place.target_util = {}: expected 0 (old rule) or a fraction in (0, 1]", self.place.target_util);
+        }
+        if !(self.place.macro_pack > 0.0 && self.place.macro_pack <= 1.0) {
+            bail!("place.macro_pack = {}: expected a fraction in (0, 1]", self.place.macro_pack);
         }
         if self.signoff.period.policy == PeriodPolicy::Fixed && self.signoff.period.period_rt.is_none() {
             bail!("signoff.period.policy = fixed needs signoff.period.period_rt");
@@ -872,5 +877,12 @@ mod tests {
         assert_eq!(r.cfg.synthesis.memories.regfile, RegfileMap::Macro);
         assert!(resolve(&[], &["place.sede=1".into()], &env_of(&[])).is_err());
         assert!(resolve(&[], &["signoff.engine=vanilla".into()], &env_of(&[])).is_err());
+        // vanilla rules: on by default, AGNI_VANILLA=0 (or the key) turns them off
+        let d = resolve(&[], &[], &env_of(&[])).unwrap();
+        assert!(d.cfg.signoff.vanilla_rules);
+        assert_eq!(d.cfg.place.macro_pack, 0.5);
+        assert!(!resolve(&[], &[], &env_of(&[("AGNI_VANILLA", "0")])).unwrap().cfg.signoff.vanilla_rules);
+        assert!(resolve(&[], &[], &env_of(&[("AGNI_VANILLA", "1")])).unwrap().cfg.signoff.vanilla_rules);
+        assert!(resolve(&[], &["place.macro_pack=0".into()], &env_of(&[])).is_err());
     }
 }
