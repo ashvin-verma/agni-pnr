@@ -636,3 +636,29 @@ Any number of tier macros per design (register files and ROMs). Design note and 
   this branch (with `AGNI_MEM_MACRO=1`; without it the register file silently became 1x1x1 placeholders).
 - Open: small designs export gpl at spacing 8 but route at 4 (positions rescaled, legalizer moves macros);
   greedy macro slots, not a packer; pico_sa period bound by resetn input paths and clock skew.
+
+## Macro placement: legalize + anneal in gpl (2026-12-03, branch macro-placer)
+
+Research (the Partcl x HRT Macro Placement Challenge 2026, TILOS, DREAMPlace/RePlAce), design and
+numbers: `docs/macro_placement.md`. Lessons used: analytical placement, then legalization, then a
+local search on the real objective; fix the macros and re-place the cells around them.
+- **gpl `--macro-place sa`** (default; `push` = old): only with >= 2 macros, all tier macros. When gpl
+  converges, `tools/gpl/macro.py` legalizes the macros with exactly `abacus_legalize`'s rules
+  (greedy from 3 orders, least displacement; shelf packing if none fits), anneals them (shift/swap/
+  jump, every state legal) on HPWL of macro nets + `timing_w` x criticality-weighted arc length with
+  the cells fixed, pins them, and runs 300 more iterations (`--macro-refine-it`) so the cells follow.
+  Rust then never moves a macro on large designs. 0-1 macro and edge macros: old code path.
+- `--macro-hold-w` (off): clock-skew proxy in the SA cost. `AGNI_MACRO_PACK=f` (Rust, default 0.5):
+  multi-macro die floor = padded macro footprints / f.
+- Benchmark designs: `examples/rom/gen_rombank.py` -> `rombank16`, `rombank32` (16/32 ROMs, 3 shapes,
+  lanes in a ring), `rombank32b` (macro-bound die). `GPL_ARGS` passes gpl flags through `flow.sh`;
+  `tools/gpl/macro_metrics.py` tabulates runs.
+- Results (2 seeds each, every run 0 failed / 0 HARD / 0 router / 0 hold, lockstep clean, CHECK PASS):
+  routed wire -2..-18% on rombank16/32/32b (rombank32b: 13-14 legalizer moves of up to 574 blocks ->
+  0), +-0.7% on pico_soc_rf / pico_sa_rf. Period not better: reg2reg equal, but the hold-planned high
+  time grows on the ROM banks (rombank16 322-331 -> 353-357 rt), pico_sa s1 849 -> 827, s2 862 -> 926.
+  `AGNI_MACRO_PACK=0.7` on rombank32b: die 1632x1616 -> 1376², period 563-586 -> 489-540 rt.
+- 0-1 macro unchanged: route hashes pico_soc s11 0792423f99ace96e, picorv32+macro p11 38523fd3fb83e1eb
+  (`AGNI_MEM_MACRO=1`), from the repo root. Suite 7/7 both columns, `cargo test --release` 126 passed.
+- Open: hold/clock skew in the macro cost (needs routed clock arrival), packing default, small-design
+  spacing rescale (rom2 still gets one Rust move), N/S riser flip (needs a mirrored generator + proof).
