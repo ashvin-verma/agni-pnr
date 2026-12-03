@@ -199,10 +199,12 @@ fn target_util() -> Option<f64> {
     (u > 0.0).then_some(u)
 }
 
-/// Padded mass the legalizer reserves, counted as gpl counts it (its
-/// `padded util`): a standard cell takes (width + spacing_x) x row pitch, a
-/// flat macro its body plus spacing, a tier macro only its riser strips.
-fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i64 {
+/// Packing efficiency assumed for several macro footprints in the die
+/// (`effective_area`): the footprints with spacing fill at most this share.
+const MACRO_PACK: f64 = 0.5;
+
+/// Row pitch of the standard cells (macros span many rows).
+fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
     let max_depth = netlist
         .cells
         .iter()
@@ -210,7 +212,14 @@ fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i6
         .map(|c| cell_def_for(celllib, &c.cell_type).depth)
         .max()
         .unwrap_or(1);
-    let pitch = i64::from(max_depth + sz);
+    max_depth + sz
+}
+
+/// Padded mass the legalizer reserves, counted as gpl counts it (its
+/// `padded util`): a standard cell takes (width + spacing_x) x row pitch, a
+/// flat macro its body plus spacing, a tier macro only its riser strips.
+fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i64 {
+    let pitch = i64::from(std_row_pitch(netlist, celllib, sz));
     netlist
         .cells
         .iter()
@@ -281,14 +290,38 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
         // ~30% utilization for routing channels; stacked layers share the die
         None => footprint * 10 / 3 / tiers() as i64,
     };
+    // Several macros: their whole footprints must fit side by side (the
+    // macro slots in `import::abacus_legalize`), whatever covers the logic
+    // tier. Floor: the padded footprints at MACRO_PACK, each side at least
+    // the largest macro plus margins. One macro keeps the old rule.
+    let macro_defs: Vec<&CellDef> = netlist
+        .cells
+        .iter()
+        .filter(|c| celllib.macros.contains_key(&c.cell_type))
+        .map(|c| cell_def_for(celllib, &c.cell_type))
+        .collect();
+    let (target, min_x, min_z) = if macro_defs.len() >= 2 {
+        let area: i64 = macro_defs
+            .iter()
+            .map(|d| i64::from(d.width + spacing_x) * i64::from(d.depth + spacing_z))
+            .sum();
+        let pitch = std_row_pitch(netlist, celllib, spacing_z);
+        (
+            target.max((area as f64 / MACRO_PACK).ceil() as i64),
+            macro_defs.iter().map(|d| d.width + 2 * spacing_x).max().unwrap_or(0),
+            macro_defs.iter().map(|d| d.depth + pitch + spacing_z).max().unwrap_or(0),
+        )
+    } else {
+        (target, 0, 0)
+    };
     let cfg_x = config.max_chunks_x * config.chunk_size;
     let cfg_z = config.max_chunks_z * config.chunk_size;
 
     let round_chunk = |v: i32| ((v + config.chunk_size - 1) / config.chunk_size) * config.chunk_size;
 
     let side = (target as f64).sqrt().ceil() as i32;
-    let need_x = round_chunk(side.max(port_span).max(cfg_x));
-    let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z));
+    let need_x = round_chunk(side.max(port_span).max(cfg_x).max(min_x));
+    let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z).max(min_z));
 
     // AGNI_DIE_SCALE=<f> scales both sides of the 10/3 die, never below the
     // port row. Same knob as branch die-shrink (039fb87).

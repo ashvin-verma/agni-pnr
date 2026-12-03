@@ -438,6 +438,53 @@ def main():
     best = None
     macro_idx = torch.nonzero(is_edge_macro).flatten()
     macro_fix = None
+    # several macros: their whole footprints (tier macros: body + riser
+    # strips) must stay apart (the legalizer keeps one spacing between them;
+    # docs/multi_macro.md). Density only sees a tier macro's strips, so after
+    # every step overlapping footprints are pushed apart along the shallower
+    # axis (z with one extra row pitch for the legalizer's row snap). With
+    # 0-1 macros nothing changes.
+    all_mac = [i for i, c in enumerate(P["cells"]) if "macro" in c]
+    sep = None
+    if len(all_mac) >= 2:
+        sep_hw = [(wl_[i] + sx) / 2 for i in all_mac]
+        sep_hd = [(dl_[i] + sz + pitch) / 2 for i in all_mac]
+        sep_edge = [bool(is_edge_macro[i]) for i in all_mac]
+        sep_lo = [(wl_[i] / 2, dl_[i] / 2) for i in all_mac]
+        sep_hi = [(W - wl_[i] / 2, Z - dl_[i] / 2) for i in all_mac]
+
+        def sep(p, edge_fixed):
+            q = p[all_mac].detach().cpu().double().tolist()
+            k = len(all_mac)
+            mob = [0.0 if (edge_fixed and sep_edge[i]) else 1.0 for i in range(k)]
+            moved_any = False
+            for _ in range(50):
+                moved = False
+                for i in range(k):
+                    for j in range(i + 1, k):
+                        if mob[i] + mob[j] == 0:
+                            continue
+                        dx, dz = q[j][0] - q[i][0], q[j][1] - q[i][1]
+                        ox = sep_hw[i] + sep_hw[j] - abs(dx)
+                        oz = sep_hd[i] + sep_hd[j] - abs(dz)
+                        if ox <= 0 or oz <= 0:
+                            continue
+                        ax, o = (0, ox) if ox / W < oz / Z else (1, oz)
+                        d = (dx, dz)[ax]
+                        s = 1.0 if d > 0 or (d == 0 and i < j) else -1.0
+                        fi, fj = mob[i] / (mob[i] + mob[j]), mob[j] / (mob[i] + mob[j])
+                        q[i][ax] -= s * o * fi
+                        q[j][ax] += s * o * fj
+                        moved = True
+                for i in range(k):
+                    for ax in (0, 1):
+                        q[i][ax] = min(max(q[i][ax], sep_lo[i][ax]), sep_hi[i][ax])
+                if not moved:
+                    break
+                moved_any = True
+            if moved_any:
+                p[all_mac] = torch.tensor(q, dtype=p.dtype, device=p.device)
+            return moved_any
     for it in range(a.iters):
         if a.timing_w > 0 and it >= 100 and it % 10 == 0:
             T_now, n_crit = run_sta(True)
@@ -459,6 +506,8 @@ def main():
                     macro_fix[:, 0] = torch.where(macro_fix[:, 0] - lo < hi - macro_fix[:, 0], lo, hi)
                     print(f"[gpl] it {it}: macros fixed at the die edge, centers {macro_fix.cpu().tolist()}", flush=True)
                 pos[macro_idx] = macro_fix
+            if sep is not None:
+                sep(pos, macro_fix is not None)
         o = float(ovf)
         if it % 5 == 0 or True:
             # lambda schedule: grow while overflow above target

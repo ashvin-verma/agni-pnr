@@ -5,11 +5,15 @@
 #   BIN (agni-pnr binary), PY (python with torch) from the environment;
 #   CHUNKS=n sets the minimum die to n x n chunks (optional: a die too small
 #   for the ROM body is grown by the legalizer, with_die_growth).
+#   DESIGN may end in _rf (netlist <design>_rf_synth.json from RF=1 run.sh,
+#   register file kept for the macro): set AGNI_MEM_MACRO=1; the vectors are
+#   the plain design's.
 # Run from the repo root through tmp/heavy.sh. Prints exit code, wall time
-# and the peak working set of the agni-pnr process.
+# and the peak working set of the agni-pnr process (give BIN a unique file
+# name: the peak is taken over every process of that name).
 D=$1; S=$2; O=$3; shift 3
 BIN=${BIN:-./target/release/agni-pnr}; PY=${PY:-python}
-N=examples/rom/${D}_synth.json; TV=examples/rom/$D.tv
+N=examples/rom/${D}_synth.json; TV=examples/rom/${D%_rf}.tv
 mkdir -p $O
 G=""; [ -n "$CHUNKS" ] && G="--max-chunks-x $CHUNKS --max-chunks-z $CHUNKS"
 export RUST_LOG=info TEMP=$(cygpath -w $PWD/$O) TMP=$(cygpath -w $PWD/$O)

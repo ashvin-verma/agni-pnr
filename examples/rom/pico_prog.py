@@ -189,7 +189,119 @@ def expected(table):
     return out
 
 
+# ---- pico_sa (picorv32 + 4x4 systolic MAC array, pico_sa.v / sa4.v)
+
+SA_SETS = 16  # weight sets per row ROM (16 x 32)
+SA_N = 4
+
+
+def sa_weights():
+    """W[k][i][j]: signed int8 weight of PE (i, j) in set k (deterministic)."""
+    import random
+    rng = random.Random(2026)
+    w = [[[rng.randint(-128, 127) for _ in range(SA_N)] for _ in range(SA_N)] for _ in range(SA_SETS)]
+    w[15] = [[127, -128, 1, -1], [-128, 127, -1, 1], [64, -64, 0, 127], [-1, 0, -128, 2]]  # corners
+    return w
+
+
+def sa_jobs():
+    """(weight set, [activation vectors x[0..3]]) per job."""
+    import random
+    rng = random.Random(77)
+    vec = lambda: [rng.randint(-128, 127) for _ in range(SA_N)]
+    return [
+        (0, [vec() for _ in range(4)]),
+        (5, [vec() for _ in range(3)]),
+        (15, [[-128, -128, -128, -128], [127, 127, 127, 127], [-128, 127, -1, 0], vec()]),
+        (9, [vec() for _ in range(6)]),
+    ]
+
+
+def pack8(xs):
+    return sum((x & 0xFF) << (8 * k) for k, x in enumerate(xs))
+
+
+def program_sa():
+    a = Asm()
+    T = 64  # job table at word 64: per job [wsel, nvec, vec...]
+    jobs = sa_jobs()
+    table = []
+    for k, vs in jobs:
+        table += [k, len(vs)] + [pack8(v) for v in vs]
+    # x1 = MMIO, x2 = table pointer, x3 = jobs left, x7 = checksum
+    a.li(1, MMIO)
+    a.li(2, 4 * T)
+    a.addi(3, 0, len(jobs))
+    a.addi(7, 0, 0)
+    a.label("job")
+    a.lw(4, 2, 0)
+    a.sw(4, 1, 0x10)    # WSEL: weights load into the PEs
+    a.sw(0, 1, 0x18)    # CLR
+    a.lw(5, 2, 4)       # vectors in this job
+    a.addi(2, 2, 8)
+    a.label("vec")
+    a.lw(6, 2, 0)
+    a.sw(6, 1, 0x14)    # ACT: inject one activation vector
+    a.addi(2, 2, 4)
+    a.addi(5, 5, -1)
+    a.bne(5, 0, "vec")
+    for _ in range(4):  # let the last vector drain (3 + 3 + 1 cycles)
+        a.addi(0, 0, 0)
+    for j in range(SA_N):
+        a.lw(8, 1, 0x20 + 4 * j)
+        a.sw(8, 1, 0)   # column j result
+        a.add(7, 7, 8)
+    a.addi(3, 3, -1)
+    a.bne(3, 0, "job")
+    a.sw(7, 1, 0)       # checksum
+    a.li(18, 123456789)
+    a.sw(18, 1, 0)
+    a.label("spin")
+    a.jal(0, "spin")
+    a.link()
+    assert len(a.code) <= T, len(a.code)
+    img = a.code + [0] * (T - len(a.code)) + table
+    assert len(img) <= ROM_WORDS
+    img += [0] * (ROM_WORDS - len(img))
+    return img
+
+
+def expected_sa():
+    """Expected OUT stores, from the matrix arithmetic alone (not the RTL):
+    per job y[j] = sum over vectors v and rows i of x_v[i] * W[i][j]."""
+    m = 0xFFFFFFFF
+    w = sa_weights()
+    out, ck = [], 0
+    for k, vs in sa_jobs():
+        for j in range(SA_N):
+            y = sum(x[i] * w[k][i][j] for x in vs for i in range(SA_N))
+            assert -(1 << 23) <= y < (1 << 23)
+            out.append(y & m)
+            ck = (ck + y) & m
+    out.append(ck)
+    out.append(123456789)
+    return out
+
+
+def write_sa():
+    w = sa_weights()
+    for i in range(SA_N):
+        with open("sa_w%d.hex" % i, "w") as f:
+            f.write("\n".join("%08x" % pack8(w[k][i]) for k in range(SA_SETS)) + "\n")
+    img = program_sa()
+    with open("pico_sa.hex", "w") as f:
+        f.write("\n".join("%08x" % v for v in img) + "\n")
+    exp = expected_sa()
+    with open("pico_sa.exp", "w") as f:
+        f.write("\n".join("%08x" % v for v in exp) + "\n")
+    print("pico_sa.hex + sa_w0..3.hex: %d expected stores" % len(exp))
+
+
 if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["sa"]:
+        write_sa()
+        sys.exit(0)
     img, table = program()
     with open("pico_soc.hex", "w") as f:
         f.write("\n".join("%08x" % w for w in img) + "\n")

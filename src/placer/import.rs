@@ -315,23 +315,74 @@ fn abacus_legalize(
     // with one spacing of margin, z snapped to a row start (never row 0, so
     // the north-facing input pins keep a routing channel). Every row whose
     // band meets the macro (plus spacing) is split around it.
+    //
+    // Several macros: their whole footprints (body and riser strips) stay
+    // apart by one spacing, tier macros included. A riser strip runs from
+    // the pins at y 0 down to its own body, so it would pass through a
+    // neighbour's body, and two bodies on the macro tiers would collide
+    // (docs/multi_macro.md). Standard cells may still sit over any body.
+    // The largest macro goes first; a macro that meets an earlier one moves
+    // to the nearest free slot. With one macro this is the old rule exactly.
     let mut blocked: Vec<Vec<(i32, i32)>> = vec![Vec::new(); nrows];
     let mut placed: Vec<(i32, i32, i32, i32)> = Vec::new();
-    for (mi, &m) in macros.iter().enumerate() {
+    let mut by_size: Vec<usize> = (0..macros.len()).collect();
+    by_size.sort_by_key(|&mi| {
+        let c = state.cells[macros[mi]];
+        (std::cmp::Reverse(i64::from(c.width) * i64::from(c.depth)), mi)
+    });
+    for mi in by_size {
+        let m = macros[mi];
         let c = state.cells[m];
         let (tx, tz) = target[m];
-        let mx = (tx.round() as i32).clamp(sx, (state.max_x - c.width - sx).max(sx));
+        let x_hi = (state.max_x - c.width - sx).max(sx);
+        let mx = (tx.round() as i32).clamp(sx, x_hi);
         let max_r = ((state.max_z - c.depth - sz) / pitch).max(1);
         let mr = ((tz / f64::from(pitch)).round() as i32).clamp(1, max_r);
         let mz = mr * pitch;
         if mz + c.depth > state.max_z || mx + c.width > state.max_x {
             return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
         }
-        for &(ox, oz, ow, od) in &placed {
-            if mx < ox + ow + sx && ox < mx + c.width + sx && mz < oz + od + sz && oz < mz + c.depth + sz {
-                bail!("macros overlap (multiple macros need a macro placer)");
+        let clear = |x: i32, z: i32| {
+            placed
+                .iter()
+                .all(|&(ox, oz, ow, od)| !(x < ox + ow + sx && ox < x + c.width + sx && z < oz + od + sz && oz < z + c.depth + sz))
+        };
+        let (mx, mz) = if clear(mx, mz) {
+            (mx, mz)
+        } else {
+            // nearest free slot: x at the target, abutting an earlier macro
+            // on either side, or at a die edge; any row
+            let mut xs = vec![mx, sx, x_hi];
+            for &(ox, _, ow, _) in &placed {
+                xs.push(ox - c.width - sx);
+                xs.push(ox + ow + sx);
             }
-        }
+            xs.retain(|&x| (sx..=x_hi).contains(&x));
+            xs.sort_unstable();
+            xs.dedup();
+            let mut best: Option<(f64, i32, i32)> = None;
+            for r in 1..=max_r {
+                let z = r * pitch;
+                if z + c.depth > state.max_z {
+                    break;
+                }
+                for &x in xs.iter().filter(|&&x| clear(x, z)) {
+                    let cost = (f64::from(x) - tx).powi(2) + (f64::from(z) - tz).powi(2);
+                    if best.map_or(true, |(bc, _, _)| cost < bc) {
+                        best = Some((cost, x, z));
+                    }
+                }
+            }
+            let Some((_, x, z)) = best else {
+                return Err(AreaTooSmall(format!(
+                    "no room for macro {} ({}x{}) beside the other macros in the {}x{} die",
+                    m, c.width, c.depth, state.max_x, state.max_z
+                ))
+                .into());
+            };
+            log::info!("placement-init: macro {} moved from ({}, {}) to ({}, {}), clear of the other macros", m, mx, mz, x, z);
+            (x, z)
+        };
         placed.push((mx, mz, c.width, c.depth));
         state.positions[m] = (mx, mz);
         for k in &keep[mi] {
@@ -507,8 +558,23 @@ fn abacus_legalize(
     Ok(out)
 }
 
-/// Fixed macros must keep one spacing from every other cell.
+/// Fixed macros must keep one spacing from every other cell: standard cells
+/// from the keep-out, other macros from the whole footprint.
 fn macros_clear(state: &PlacementState, macros: &[usize], keep: &[Vec<[i32; 4]>]) -> bool {
+    for (k, &a) in macros.iter().enumerate() {
+        for &b in &macros[k + 1..] {
+            let ((ax, az), (bx, bz)) = (state.positions[a], state.positions[b]);
+            let (ca, cb) = (state.cells[a], state.cells[b]);
+            if ax < bx + cb.width + state.spacing_x
+                && bx < ax + ca.width + state.spacing_x
+                && az < bz + cb.depth + state.spacing_z
+                && bz < az + ca.depth + state.spacing_z
+            {
+                log::warn!("macro {} at ({}, {}) overlaps macro {} at ({}, {})", a, ax, az, b, bx, bz);
+                return false;
+            }
+        }
+    }
     for (mi, &m) in macros.iter().enumerate() {
         let (mx, mz) = state.positions[m];
         for (i, &(x, z)) in state.positions.iter().enumerate() {
