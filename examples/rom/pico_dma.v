@@ -6,6 +6,7 @@
 // Top-level wrappers pico_dma4 / pico_dma8 (int8) and pico_tdma4 / pico_tdma8 (ternary,
 // needs tsa.v) fix N, TERNARY and the file names.
 module pico_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter QD = 2, parameter TERNARY = 0,
+                  parameter PE_RST = 1,
                   parameter PROG = "pico_dma4.hex", parameter WPFX = "dma4")
   (input clk, input resetn,
    output reg [31:0] out, output reg [7:0] nstores, output trap);
@@ -29,7 +30,7 @@ module pico_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter
 
   wire io = mem_addr[28];
   wire req = mem_valid && !ready && io;
-  sd_dma #(.N(N), .DW(DW), .AW(AW), .QD(QD), .TERNARY(TERNARY), .WPFX(WPFX)) dma (.clk(clk), .resetn(resetn),
+  sd_dma #(.N(N), .DW(DW), .AW(AW), .QD(QD), .TERNARY(TERNARY), .PE_RST(PE_RST), .WPFX(WPFX)) dma (.clk(clk), .resetn(resetn),
     .sel(req), .we(mem_wstrb != 4'd0), .addr(mem_addr[13:0]), .wdata(mem_wdata), .rdata(dma_q));
 
   always @(posedge clk)

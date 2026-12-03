@@ -20,8 +20,9 @@ case $D in
     SRC="$D.v pico_tsa.v tsa.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"
     TBF="-DTOP=$D -DNAME=\"$D\""; TB=pico_tsa_tb.v
     NROM=$((1 + N)) ;;   # program + one weight ROM per row
-  pico_dma[0-9]*|pico_tdma[0-9]*) N=${D##*dma}
+  pico_dma[0-9]*|pico_tdma[0-9]*) N=${D##*dma}; N=${N%n}   # pico_tdma8n: PEs without x/sum reset
     case $D in pico_t*) $PY pico_prog.py tdma $N; TSRC=tsa.v ;; *) $PY pico_prog.py dma $N; TSRC= ;; esac
+    case $D in *n) cp pico_tdma$N.exp $D.exp ;; esac
     SRC="$D.v pico_dma.v sa_dma.v $TSRC ${PICORV32_V:?set PICORV32_V to picorv32.v}"
     TBF="-DTOP=$D -DNAME=\"$D\""; TB=pico_dma_tb.v
     # ROMs: program + one weight ROM per row; RAMs: N/4 activation banks + N result columns

@@ -33,7 +33,7 @@
 // (one vector per cycle across descriptors); a weight change drains the
 // array first (2N bubbles).
 module sd_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter QD = 2,
-                parameter TERNARY = 0, parameter WPFX = "dma4")
+                parameter TERNARY = 0, parameter PE_RST = 1, parameter WPFX = "dma4")
   (input clk, input resetn,
    input sel, input we, input [13:0] addr, input [31:0] wdata,
    output [31:0] rdata);
@@ -179,7 +179,7 @@ module sd_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter Q
   wire [N*PW-1:0] y;
   generate
     if (TERNARY) begin : tern
-      ts_array #(.N(N), .DW(DW), .PW(PW)) arr (.clk(clk), .resetn(resetn), .ld(ld2), .wd(wq),
+      ts_array #(.N(N), .DW(DW), .PW(PW), .PE_RST(PE_RST)) arr (.clk(clk), .resetn(resetn), .ld(ld2), .wd(wq),
         .xv(dv[0]), .x(act), .y(y));
     end else begin : int8
       sd_array #(.N(N), .DW(DW), .PW(PW)) arr (.clk(clk), .resetn(resetn), .ld(ld2), .wd(wq),

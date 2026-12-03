@@ -20,7 +20,9 @@
 // y_j = sum_i x[i] * W[i][j] is on y in cycle s + N + 1 + j. Idle cycles
 // carry x = 0. wd row i = {W[i][N-1], ..., W[i][0]} (2 bits each); ld loads
 // every PE. PW >= DW + clog2(N) + 1 holds every sum (|y| <= N * 2^(DW-1)).
-module ts_array #(parameter N = 4, parameter DW = 8, parameter PW = 11)
+// PE_RST 0: the PEs' x and partial-sum registers have no reset (only the
+// weight does): fewer cells; they flush within N cycles of idle (x = 0) input.
+module ts_array #(parameter N = 4, parameter DW = 8, parameter PW = 11, parameter PE_RST = 1)
   (input clk, input resetn, input ld, input [2*N*N-1:0] wd,
    input xv, input [N*DW-1:0] x, output [N*PW-1:0] y);
   wire [DW-1:0] xs [0:N-1][0:N];
@@ -37,7 +39,7 @@ module ts_array #(parameter N = 4, parameter DW = 8, parameter PW = 11)
       end
       assign xs[i][0] = sk[i];
       for (j = 0; j < N; j = j + 1) begin : col
-        ts_pe #(.DW(DW), .PW(PW)) pe (.clk(clk), .resetn(resetn), .ld(ld),
+        ts_pe #(.DW(DW), .PW(PW), .RST(PE_RST)) pe (.clk(clk), .resetn(resetn), .ld(ld),
           .wd(wd[2 * N * i + 2 * j +: 2]), .xi(xs[i][j]), .pi(ps[i][j]),
           .xo(xs[i][j + 1]), .po(ps[i + 1][j]));
       end
@@ -51,21 +53,31 @@ endmodule
 
 // One ternary PE: stationary 2-bit weight w; x passes east; the partial sum
 // passes south with +x, -x or 0 added.
-module ts_pe #(parameter DW = 8, parameter PW = 11)
+module ts_pe #(parameter DW = 8, parameter PW = 11, parameter RST = 1)
   (input clk, input resetn, input ld, input [1:0] wd,
    input [DW-1:0] xi, input [PW-1:0] pi,
    output reg [DW-1:0] xo, output reg [PW-1:0] po);
   reg [1:0] w;
   wire [DW-1:0] xm = w[0] ? (w[1] ? ~xi : xi) : {DW{1'b0}};
   wire cin = w[0] & w[1];
+  wire [PW-1:0] sum = pi + {{(PW - DW){xm[DW - 1]}}, xm} + {{(PW - 1){1'b0}}, cin};
   always @(posedge clk)
-    if (!resetn) begin
-      w <= 2'd0; xo <= {DW{1'b0}}; po <= {PW{1'b0}};
-    end else begin
-      if (ld) w <= wd;
-      xo <= xi;
-      po <= pi + {{(PW - DW){xm[DW - 1]}}, xm} + {{(PW - 1){1'b0}}, cin};
+    if (!resetn) w <= 2'd0;
+    else if (ld) w <= wd;
+  generate
+    if (RST) begin : r
+      always @(posedge clk)
+        if (!resetn) begin
+          xo <= {DW{1'b0}}; po <= {PW{1'b0}};
+        end else begin
+          xo <= xi; po <= sum;
+        end
+    end else begin : nr
+      always @(posedge clk) begin
+        xo <= xi; po <= sum;
+      end
     end
+  endgenerate
 endmodule
 
 // Weight ROM: 16 sets, synchronous read (one per array row).
