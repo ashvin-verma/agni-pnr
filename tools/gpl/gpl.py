@@ -447,7 +447,7 @@ def main():
     all_mac = [i for i, c in enumerate(P["cells"]) if "macro" in c]
     sep = None
     if len(all_mac) >= 2:
-        sep_hw = [(wl_[i] + sx) / 2 for i in all_mac]
+        sep_hw = [(wl_[i] + 2 * sx) / 2 for i in all_mac]  # 2 spacings: the legalizer clamps x >= sx
         sep_hd = [(dl_[i] + sz + pitch) / 2 for i in all_mac]
         sep_edge = [bool(is_edge_macro[i]) for i in all_mac]
         sep_lo = [(wl_[i] / 2, dl_[i] / 2) for i in all_mac]
