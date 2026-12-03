@@ -571,3 +571,28 @@ binding (h2 847 vs 822, n1 763 vs 701 under the old rule); every other rerun kep
 Timing weight on picorv32 + macro s1 (same die): tw 3 685, tw 5 650, tw 8 560 rt. No cliff at 5;
 higher looks better (see open items). Util 0.95 (`AGNI_TARGET_UTIL=0.95`, 1648x1104) on s11: 606 vs 627 at 0.8.
 GPU gpl is not reproducible at a fixed seed, so the earlier s11 538 (scale 0.6, tw 5) did not repeat.
+
+## On-die ROM and a self-contained CPU (2026-12-02, branch mem-rom)
+
+`$readmemh` ROMs become a generated tier macro; no env needed. Design notes and numbers: `docs/mem_rom.md`
+(section 7).
+- **Lowering** (`yosys_json::lower_rom`): any `$mem_v2` with `WR_PORTS 0` -> `$__AGNI_ROM_{words}x{bits}_{hash}`
+  (ports C, A, D; INIT kept). Synchronous posedge read only, no enable/reset, 2^n words <= 4096, width <= 64.
+  Combinational-read ROMs are an error. Synthesis: `examples/rom/run.sh` (`memory_map r:WR_PORTS>0`).
+- **Macro** (`celllib/rom.rs`): repeater-per-1-bit wired-OR cell on a 3x4 pitch, regfile-style decoder,
+  `tierize` at `ROM_TIER_D` 8 (body under the logic, pins on risers). The footprint does not depend on the
+  contents. Forces `dff_fall` (panics with `AGNI_DFF=classic`) and needs the tier mode.
+- **Timing per shape, at build time**: `celllib/macro_sta.rs` (STA over the macro's own blocks) + a redpiler
+  corner spot check (`rom::spot_check`); cached in `AGNI_MACRO_CACHE` (default `%TEMP%/agni_macro_cache`,
+  bump `rom::GEOMETRY_VERSION` when the layout changes). Access 41 / 58 / 126 rt for 32x16 / 64x32 / 256x32.
+- **Gate model**: `sim::redstone::Mem` with `write: None`; lockstep/clocked treat the ROM as a flop.
+- **Small designs**: the 10/3 die counts only the riser strips, so a big ROM does not fit at first; master's
+  auto-grow (`with_die_growth`) grows it (romseq: one step).
+- **Flow**: `examples/rom/flow.sh DESIGN SEED OUT` (place-export, gpl, `sim-mc-lockstep --sta`). Examples:
+  `romseq` (32x16 sequencer), `mac` (4-lane int8 MAC, 64x32 weights), `pico_soc` (picorv32 + 256x32
+  instruction ROM, stores -> `out`/`nstores`; `pico_prog.py` assembles the program and the `.exp`).
+- **Results** (rebased on 31042a9, all 0 failed / 0 HARD / 0 router / 0 hold, lockstep clean, CHECK PASS):
+  romseq s1 164 rt (31 s), mac s1 316 rt (976², 59 s / 242 MB), **pico_soc s11 815 rt** (2192x2176,
+  1506 cycles, the program's 32 stores ending in 123456789; only clk and resetn levers; 462 s / 1.56 GB).
+- Without a ROM nothing changes: picorv32 t11 route-bench hash 3fb4e9c5a5aa49d7 on this branch and on 31042a9.
+- Open: 1-D ROM access grows with depth (column mux next); one macro per design (no ROM + regfile macro yet).

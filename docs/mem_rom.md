@@ -1,6 +1,6 @@
 # Bigger memory macros and ROM: study and options
 
-Phase 1 report, branch `mem-rom` (from master 663c30f). No implementation code. The probes are
+Sections 0-6: phase 1 report, branch `mem-rom` (from master 663c30f), no implementation code. Section 7: phase 2 results. The probes are
 throwaway and live under `tmp/rom/` (not committed): `probe.rs` (a ROM array + decoder in
 MCHPRS; to rerun, add `#[cfg(test)] #[path = "../../tmp/rom/probe.rs"] mod rom_probe;` after
 `mod mem_tests;` in `src/celllib/mod.rs`, then `cargo test --release rom_probe`), `rom_test.v` + `rom.ys`
@@ -320,3 +320,70 @@ For T-A stage 1:
 6. Then 1RW RAM + byte lanes, banks (T2), multi-macro M1, and the full `tools/isa` suite on
    the SoC.
 
+
+## 7. Phase 2 results (2026-12-02, rebased on master 31042a9)
+
+Built: steps 1-3 of section 0 (ROM macro, ROM sequencer + MAC, picorv32 with an on-die
+instruction ROM). Not built: multi-macro, 1RW RAM, column mux (the ROM is 1-D, so access
+grows with depth).
+
+**What landed.**
+- `src/celllib/rom.rs`: the generator (R1 cell, regfile-style decoder, `tierize` at
+  `ROM_TIER_D` 8), `$__AGNI_ROM_{words}x{bits}_{hash}` naming, INIT parsing.
+- Timing is derived per shape at build time and cached (`AGNI_MACRO_CACHE`, default
+  `%TEMP%/agni_macro_cache`, key `rom-v{GEOMETRY_VERSION}-{w}x{b}-t{tier}`):
+  - `src/celllib/macro_sta.rs`: a static analysis of the macro's own blocks (dust components,
+    repeaters, comparators, torches, strong-powered solids; weak power counted conservatively).
+    It gives access, setup, hold and the minimum high time.
+  - `rom::spot_check`: a redpiler run of the macro alone. Corner addresses are applied exactly
+    `setup` rt before the rise and changed exactly `hold` rt after it, with the clock high
+    for `min_high`. Outputs must not move while C is high and must be final `access` rt after
+    the fall. A shape whose STA numbers fail the spot check is rejected.
+  - STA vs redpiler access: 16x8 32 / 28, 32x16 41 / 37, 64x16 54 / 50, 256x32 126 STA.
+    The 4 rt difference is the `GUARD`.
+- `yosys_json::lower_rom`: a `$mem_v2` with no write ports becomes the ROM cell. Only
+  synchronous, posedge, enable-free, reset-free reads of power-of-2 depth up to 4096 and
+  width up to 64 are accepted. Combinational-read ROMs are rejected with an error.
+- Gate-level model: `sim::redstone::Mem` now covers ROMs; the address flops power up at 0.
+  Lockstep and the clocked harness treat the ROM as a flop.
+- Placement: tier macro as in section 2, through the same Abacus/gpl path as the register
+  file. A ROM body larger than the 10/3 die of a small design is handled by master's
+  auto-grow (romseq: "macro does not fit the 208x192 die" -> grown once to 240x224). No
+  change to `effective_area` / `padded_mass` was needed.
+
+**Results.** Flow `examples/rom/flow.sh DESIGN SEED OUT` = place-export, gpl (defaults,
+`--timing-w 5`), `sim-mc-lockstep --placement-init --refine-temp 0 --sta` (route, DRC/ERC
+sign-off, hold report, MCHPRS run on a real clock, every pin vs gate level every cycle,
+vectors). Binary from this branch rebased on 31042a9. All rows: 0 failed nets after sink
+repair, 0 HARD DRC, 0 router violations, 0 hold violations, lockstep clean, CHECK PASS.
+Logs in `tmp/rom/runs2/` (gitignored).
+
+| design | cells | ROM | access | die | schem | reg2reg / high | period | wall / peak |
+|---|---|---|---|---|---|---|---|---|
+| romseq s1 (`AGNI_DRC=1`) | 93 | 32x16 | 41 rt | 240x224 (grown) | 217x17x227 | 111 / 20 | 164 rt | 31 s / < 0.1 GB |
+| mac s1 (`AGNI_DRC=1`) | 2,367 | 64x32 | 58 rt | 976x976 | 979x17x968 | 190 / 43 | 316 rt | 59 s / 242 MB |
+| pico_soc s11 | 11,571 | 256x32 | 126 rt | 2192x2176 | 2197x17x2180 | 370 / 135 | 815 rt | 462 s / 1.56 GB |
+
+- pico_soc: 1506 cycles, 0 of 1507 lockstep cycles differ (36,928 pins), the program's 32
+  stores arrive in order, ending with 123456789 on `out` and `nstores` = 32. The CPU has only
+  the clk and resetn levers. The register file is flops. Period 815 is bound by input paths
+  (resetn, 815) over register paths (770); high 135 comes from the hold plan (worst min-path slack at
+  high 0 is -119 rt; cause not yet analysed).
+- No ROM, same behaviour: picorv32 `route-bench --placement-init tmp/clk/t11.json --refine-temp 0`
+  gives route hash 3fb4e9c5a5aa49d7 with both this branch and master 31042a9 (0 failed, ~470 s).
+  The 7-design suite is 7/7 at gate level and in MCHPRS; `cargo test --release` 116 passed.
+- No ROM, same behaviour: picorv32 `route-bench --placement-init tmp/clk/t11.json --refine-temp 0`
+  gives route hash 3fb4e9c5a5aa49d7 with both this branch and master 31042a9 (0 failed, ~470 s).
+  The 7-design suite is 7/7 at gate level and in MCHPRS; `cargo test --release` 116 passed.
+- Before the rebase (663c30f base, `--timing-w 1`, die 10/3 rule): romseq 178 rt (needed
+  `--max-chunks 16`), mac 389 rt on a 1312² die.
+
+**Open.**
+- A 1-D ROM's access grows with depth (256 words: 126 rt; 1024 would be ~360). A column mux
+  (section 1.3) is the next step for bigger programs.
+- pico_soc's high time (135) is set by hold, not by the ROM's own minimum (23); worth a look
+  before a timing push.
+- gpl still sees the small die before the legalizer grows it on small designs with a big ROM;
+  harmless here, but the macro can start outside gpl's die.
+- Only one macro per design (Abacus refuses overlaps), so ROM + register-file macro waits for
+  multi-macro.

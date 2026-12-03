@@ -3,8 +3,8 @@
 # sign-off, MCHPRS run on a real clock, every pin vs gate level, vectors).
 # Usage: flow.sh DESIGN SEED OUTDIR [extra sim-mc-lockstep args]
 #   BIN (agni-pnr binary), PY (python with torch) from the environment;
-#   CHUNKS=n sets the minimum die to n x n chunks (the die must hold the
-#   ROM body; effective_area only counts its riser strips).
+#   CHUNKS=n sets the minimum die to n x n chunks (optional: a die too small
+#   for the ROM body is grown by the legalizer, with_die_growth).
 # Run from the repo root through tmp/heavy.sh. Prints exit code, wall time
 # and the peak working set of the agni-pnr process.
 D=$1; S=$2; O=$3; shift 3
