@@ -47,6 +47,34 @@ pub struct Engine {
     /// redstone ticks executed since construction
     pub now: u64,
     clk: Option<ClockDrv>,
+    /// scheduled state samples (at-speed sign-off), read at their exact tick
+    pub probes: StateProbes,
+}
+
+/// Level checks scheduled at exact ticks: `advance_to` reads every probe
+/// whose time has come before it ticks past it, so the harness need not
+/// stop at each sample time itself.
+#[derive(Default)]
+pub struct StateProbes {
+    /// time -> (world position, expected level, tag)
+    pub at: std::collections::BTreeMap<u64, Vec<(BlockPos, bool, u32)>>,
+    pub checks: u64,
+    pub samples: u64,
+    /// probe times that were already in the past when reached (a harness bug)
+    pub late: u64,
+    /// (time, tag, position) of wrong levels, the first `keep`
+    pub wrong: Vec<(u64, u32, BlockPos)>,
+    pub wrong_n: u64,
+    pub keep: usize,
+}
+
+impl StateProbes {
+    pub fn add(&mut self, t: u64, pos: BlockPos, want: bool, tag: u32) {
+        self.at.entry(t).or_default().push((pos, want, tag));
+    }
+    pub fn last_time(&self) -> Option<u64> {
+        self.at.keys().next_back().copied()
+    }
 }
 
 struct ClockDrv {
@@ -67,6 +95,7 @@ impl Engine {
             dirty: false,
             now: 0,
             clk: None,
+            probes: StateProbes { keep: 64, ..Default::default() },
         };
         for n in e.mc.input_names() {
             e.levers.insert(n, false);
@@ -195,11 +224,37 @@ impl Engine {
     pub fn advance_to(&mut self, t: u64) -> Result<()> {
         loop {
             self.clock_events()?;
+            self.run_probes();
             if self.now >= t {
                 return Ok(());
             }
             self.tick();
             self.now += 1;
+        }
+    }
+
+    /// Read the probes due now (state after the clock events of `now`,
+    /// before its tick: the same instant `level_at` sees after
+    /// `advance_to(now)`).
+    fn run_probes(&mut self) {
+        while let Some((&t, _)) = self.probes.at.first_key_value() {
+            if t > self.now {
+                return;
+            }
+            let v = self.probes.at.remove(&t).unwrap();
+            if t < self.now {
+                self.probes.late += 1;
+            }
+            self.probes.samples += 1;
+            for (pos, want, tag) in v {
+                self.probes.checks += 1;
+                if self.level_at(pos) != want {
+                    self.probes.wrong_n += 1;
+                    if self.probes.wrong.len() < self.probes.keep {
+                        self.probes.wrong.push((t, tag, pos));
+                    }
+                }
+            }
         }
     }
 
@@ -628,6 +683,8 @@ impl StaReport {
         (self.reg2reg + self.launch as i32)
             .max(self.clk2out + self.launch as i32 + 1)
             .max(self.in2reg + apply_delay as i32)
+            // an input -> output path must reach the port by the sample
+            .max(self.in2out + apply_delay as i32 + 1)
             .max(self.pulse_floor())
             .max(6)
             .max(apply_delay as i32 + 2) as u32

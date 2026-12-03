@@ -174,6 +174,9 @@ pub struct LockstepPort<'a> {
     mc_next_edge_hint: u64,
     /// totals over all followed pins
     pub settle_summary: SettleSummary,
+    /// at-speed mode: state reads per cell window, ports at the sample;
+    /// no every-pin comparison
+    pub state: Option<StatePlan>,
 }
 
 /// One pin that was wrong at the sample point.
@@ -262,7 +265,25 @@ impl<'a> LockstepPort<'a> {
             mc_next_edge_hint: 0,
             watch_on: std::env::var("AGNI_LOCKSTEP_SETTLE").map_or(false, |v| v == "1"),
             settle_summary: SettleSummary::default(),
+            state: None,
         }
+    }
+
+    /// Switch to the at-speed state check (see `StatePlan`).
+    pub fn at_speed(mut self, plan: StatePlan) -> Self {
+        println!("at-speed state check: {}", plan.describe());
+        self.state = Some(plan);
+        self.verbose_left = 0;
+        self.watch_on = false;
+        self
+    }
+
+    /// Read the state samples still pending after the last edge.
+    pub fn finish_state(&mut self) -> Result<()> {
+        if let Some(t) = self.mc.eng.probes.last_time() {
+            self.mc.eng.advance_to(t)?;
+        }
+        Ok(())
     }
 
     fn build_fast(&mut self) {
@@ -338,7 +359,11 @@ impl<'a> LockstepPort<'a> {
         }
         let eng = &mut *self.mc.eng;
         let mut any = false;
+        let ports_only = self.state.is_some();
         for p in &mut self.fast {
+            if ports_only && p.kind != PinKind::Port {
+                continue;
+            }
             let mv = eng.level_at(p.pos);
             p.seen |= 1 << mv as u8;
             any |= mv != p.dense.map_or(false, |d| self.gate.value_at(d));
@@ -380,7 +405,9 @@ impl<'a> LockstepPort<'a> {
         self.mc.to_sample()?;
         self.mc_next_edge_hint = self.mc.next_edge();
         self.watch_done();
-        self.check_mems();
+        if self.state.is_none() {
+            self.check_mems();
+        }
         if self.verbose_left == 0 && !self.watch_on {
             self.compare_fast();
             return Ok(());
@@ -734,6 +761,10 @@ impl CpuPort for LockstepPort<'_> {
         let e = self.mc.next_edge() + 1;
         self.step_watch(e)?;
         CpuPort::clock_edge(&mut GatePort(&mut self.gate))?;
+        if let Some(plan) = &self.state {
+            let edge = self.mc.next_edge();
+            plan.schedule(self.mc.eng, &self.pins, &self.gate, edge);
+        }
         if self.verbose_left > 0 {
             self.trace_edge()?;
         }
@@ -760,4 +791,180 @@ impl PinPort for LockstepPort<'_> {
     fn clock_edge(&mut self) -> Result<()> {
         CpuPort::clock_edge(self)
     }
+}
+
+// ------------------------------------------------- at-speed state check
+
+/// Guard (rt) kept on both sides of every state sampling window.
+pub const STATE_GUARD: i64 = 2;
+
+/// One thing read by the at-speed state check.
+#[derive(Clone)]
+enum StateItem {
+    /// a sequential cell's output pin (flop Q, macro RD bit) and its dense
+    /// gate-level net
+    Pin { pos: BlockPos, dense: Option<usize>, cell: u32 },
+    /// one storage bit of a register-file macro: (index into `PinMap::mems`,
+    /// plane, word, bit)
+    Mem { m: usize, plane: usize, word: usize, bit: usize, cell: u32 },
+}
+
+/// At-speed state sign-off: every sequential cell output and every
+/// register-file storage bit is read once per cycle inside its own stable
+/// window and compared with the gate model's state after the same edge.
+///
+/// For a cell whose clock reaches its C pin `ca` rt after the lever rises
+/// at E_k, which launches `launch` rt after its own C rise (the clock high
+/// time for falling-launch flops and macros, else 0) and whose outputs are
+/// final `d` rt after that (clk->Q, or the macro access), the state captured
+/// at edge k is visible from E_k + ca + launch + d until the next launch at
+/// E_{k+1} + ca + launch. The window keeps `STATE_GUARD` on both sides;
+/// cells whose windows overlap share one sample instant (the middle of the
+/// common part), which gives 1-3 samples per cycle on the CPUs.
+///
+/// A wrong capture at edge k (late D, wrong enable, corrupted write) shows
+/// as a wrong output or storage bit in the window after edge k, so the
+/// check is exact for the design's state; it does not need every
+/// combinational pin to have settled at one global instant.
+pub struct StatePlan {
+    /// (offset after E_k, items)
+    groups: Vec<(u64, Vec<StateItem>)>,
+    pub items: usize,
+    /// cells whose window was empty at this period (sampled at its middle)
+    pub empty_windows: usize,
+}
+
+impl StatePlan {
+    pub fn build(
+        pins: &PinMap,
+        lib: &CellLibrary,
+        clk_arr: &HashMap<u32, i32>,
+        gate: &PostPnrSim,
+        period: u32,
+        launch: u32,
+    ) -> Self {
+        let p = period as i64;
+        let g = STATE_GUARD;
+        // (lo, hi, item) relative to E_k
+        let mut w: Vec<(i64, i64, StateItem)> = Vec::new();
+        let mut empty = 0usize;
+        let mut ids: Vec<u32> = pins.cells.keys().copied().filter(|id| pins.is_dff(*id)).collect();
+        ids.sort();
+        let window = |cell: u32, d: i64, empty: &mut usize| -> (i64, i64) {
+            let ca = clk_arr.get(&cell).copied().unwrap_or(0) as i64;
+            let lo = ca + launch as i64 + d + g;
+            let hi = p + ca + launch as i64 - 1 - g;
+            if lo > hi {
+                *empty += 1;
+                let m = (lo + hi) / 2;
+                (m, m)
+            } else {
+                (lo, hi)
+            }
+        };
+        for id in &ids {
+            let ty = &pins.cells[id].1;
+            let d = match lib.macros.get(ty) {
+                Some(m) => m.timing.access as i64,
+                None => lib.get(ty).map_or(1, |c| c.delay_ticks as i64),
+            };
+            let (lo, hi) = window(*id, d, &mut empty);
+            for o in pins.outputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                w.push((lo, hi, StateItem::Pin { pos: o.pos, dense: gate.dense_net(o.net), cell: *id }));
+            }
+        }
+        for (mi, (cid, planes)) in pins.mems.iter().enumerate() {
+            let d = lib
+                .macros
+                .get(&pins.cells[cid].1)
+                .map_or(0, |m| m.timing.access as i64);
+            let (lo, hi) = window(*cid, d, &mut empty);
+            for (pl, plane) in planes.iter().enumerate() {
+                for (wd, word) in plane.iter().enumerate() {
+                    for b in 0..word.len() {
+                        w.push((lo, hi, StateItem::Mem { m: mi, plane: pl, word: wd, bit: b, cell: *cid }));
+                    }
+                }
+            }
+        }
+        // interval stabbing, sorted by window start
+        w.sort_by_key(|x| (x.0, x.1));
+        let mut groups: Vec<(u64, Vec<StateItem>)> = Vec::new();
+        let (mut glo, mut ghi, mut cur): (i64, i64, Vec<StateItem>) = (0, 0, Vec::new());
+        let items = w.len();
+        for (lo, hi, it) in w {
+            if !cur.is_empty() && lo <= ghi && hi >= glo {
+                glo = glo.max(lo);
+                ghi = ghi.min(hi);
+                cur.push(it);
+                continue;
+            }
+            if !cur.is_empty() {
+                groups.push((((glo + ghi) / 2).max(1) as u64, std::mem::take(&mut cur)));
+            }
+            glo = lo;
+            ghi = hi;
+            cur.push(it);
+        }
+        if !cur.is_empty() {
+            groups.push((((glo + ghi) / 2).max(1) as u64, cur));
+        }
+        StatePlan { groups, items, empty_windows: empty }
+    }
+
+    /// Schedule the reads for the state captured at the edge at `edge`
+    /// (absolute rt), with the gate model already stepped past that edge.
+    pub fn schedule(&self, eng: &mut Engine, pins: &PinMap, gate: &PostPnrSim, edge: u64) {
+        let mems: HashMap<u32, Vec<u64>> = if pins.mems.is_empty() {
+            HashMap::new()
+        } else {
+            gate.mem_contents().into_iter().map(|(c, d)| (c, d.to_vec())).collect()
+        };
+        for (off, items) in &self.groups {
+            let t = edge + off;
+            for it in items {
+                match it {
+                    StateItem::Pin { pos, dense, cell } => {
+                        eng.probes.add(t, *pos, dense.map_or(false, |d| gate.value_at(d)), *cell)
+                    }
+                    StateItem::Mem { m, plane, word, bit, cell } => {
+                        let want = mems.get(cell).map_or(false, |d| d[*word] >> *bit & 1 == 1);
+                        eng.probes.add(t, pins.mems[*m].1[*plane][*word][*bit], want, *cell)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Print the plan once.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} state bits in {} samples per cycle at +{:?} rt after the edge{}",
+            self.items,
+            self.groups.len(),
+            self.groups.iter().map(|g| g.0).collect::<Vec<_>>(),
+            if self.empty_windows > 0 {
+                format!("; {} cells have no stable window at this period", self.empty_windows)
+            } else {
+                String::new()
+            }
+        )
+    }
+}
+
+/// Summary line for an engine's state probes; true when clean.
+pub fn state_verdict(eng: &Engine, pins: &PinMap) -> bool {
+    let p = &eng.probes;
+    println!(
+        "at-speed state: {} of {} state reads wrong over {} samples{}",
+        p.wrong_n,
+        p.checks,
+        p.samples,
+        if p.late > 0 { format!(" ({} samples reached late)", p.late) } else { String::new() }
+    );
+    for (t, cell, pos) in p.wrong.iter().take(8) {
+        let c = pins.cells.get(cell).map_or(("?", "?"), |c| (c.0.as_str(), c.1.as_str()));
+        println!("  at {} rt: cell {} {} {} reads wrong at {:?}", t, cell, c.1, c.0, pos);
+    }
+    p.wrong_n == 0 && p.late == 0 && p.checks > 0
 }

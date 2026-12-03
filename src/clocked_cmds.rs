@@ -32,6 +32,17 @@ pub struct ClockArgs {
     /// Engine: "redpiler" (compiled direct backend) or "interp"
     #[arg(long, default_value = "redpiler")]
     pub backend: String,
+    /// Sign-off contract (docs/signoff.md): "two-speed" = state, macro
+    /// contents and ports at the STA period, every pin at the slower period
+    /// where all have settled; "lockstep" = every pin at one period,
+    /// max(STA x margin, settled) (the rule before 2026-12-03)
+    #[arg(long, default_value = "two-speed")]
+    pub signoff: String,
+    /// After the sign-off runs, repeat the at-speed check at these fractions
+    /// of the raw STA period on fresh worlds (evidence for the margin; never
+    /// changes the verdict; stops after two failures in a row)
+    #[arg(long, value_delimiter = ',')]
+    pub sweep_frac: Vec<f64>,
 }
 
 #[derive(clap::Args, Clone)]
@@ -111,7 +122,7 @@ pub struct CpuMcArgs {
     pub trace_out: Option<PathBuf>,
 }
 
-pub(crate) struct McPrep {
+pub struct McPrep {
     pub nl: netlist::Netlist,
     pub celllib: celllib::CellLibrary,
     pub placement: placer::Placement,
@@ -326,20 +337,294 @@ pub fn wb_verdict(r: &sim::wishbone_harness::WbReport, trace_out: Option<&Path>)
     Ok(())
 }
 
+// ------------------------------------------------------- sign-off contract
+
+/// What one MCHPRS run compares against the gate model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Check {
+    /// output ports (bus, vectors) only
+    Ports,
+    /// at speed: every sequential output and macro storage bit in its own
+    /// stable window, output ports at the sample (`sim::lockstep::StatePlan`)
+    State,
+    /// structural: every cell pin and port at one instant before each edge
+    Full,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Run {
+    pub period: u32,
+    pub check: Check,
+    /// fraction of the raw STA period (period sweeps)
+    pub frac: Option<f64>,
+}
+
+/// The periods of one sign-off (docs/signoff.md).
+pub(crate) struct ClockPlan {
+    pub raw: u32,
+    /// the published (at-speed) period
+    pub period: u32,
+    pub runs: Vec<Run>,
+    pub sweeps: Vec<Run>,
+    launch: u32,
+    high_rt: Option<u32>,
+}
+
+impl ClockPlan {
+    pub fn launch_rt(&self) -> u32 {
+        self.launch
+    }
+    pub fn high(&self, period: u32) -> u32 {
+        self.high_rt
+            .or((self.launch > 0).then_some(self.launch))
+            .unwrap_or((period / 2).max(1))
+            .min(period.saturating_sub(1).max(1))
+    }
+}
+
+/// Sign-off periods from the STA report. `two-speed` (default): the design's
+/// state is checked at raw STA x margin, every pin at the slower period where
+/// every pin has settled before the edge (`observe_period`). `lockstep`: one
+/// every-pin run at max(raw x margin, observe_period), the rule before
+/// 2026-12-03. Without `lockstep_gate` (no gate model in the loop) the run
+/// checks ports only.
+pub(crate) fn clock_plan(
+    st: &clocked::StaReport,
+    apply: u32,
+    clk: &ClockArgs,
+    lockstep_gate: bool,
+) -> Result<ClockPlan> {
+    let raw = st.suggested_cpu_period(apply);
+    let obs = st.observe_period(apply);
+    let classic = ((raw as f64 * 1.25).ceil() as u32).max(obs);
+    let two = match clk.signoff.as_str() {
+        "two-speed" => true,
+        "lockstep" => false,
+        o => anyhow::bail!("unknown --signoff '{}' (two-speed|lockstep)", o),
+    };
+    let period = match (clk.period_rt, clk.sta) {
+        (Some(p), _) => p,
+        (None, true) => {
+            let p = (raw as f64 * clk.sta_margin).ceil() as u32;
+            if two { p } else { p.max(obs) }
+        }
+        (None, false) => anyhow::bail!("give --period-rt N or --sta"),
+    };
+    let structural = period.max(obs);
+    let run = |period, check| Run { period, check, frac: None };
+    let runs = if !lockstep_gate {
+        vec![run(period, Check::Ports)]
+    } else if two && structural > period {
+        vec![run(period, Check::State), run(structural, Check::Full)]
+    } else {
+        vec![run(period, Check::Full)]
+    };
+    let mut fr = clk.sweep_frac.clone();
+    fr.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    let sweeps = fr
+        .iter()
+        .map(|&f| Run {
+            period: (raw as f64 * f).round() as u32,
+            check: if lockstep_gate { Check::State } else { Check::Ports },
+            frac: Some(f),
+        })
+        .collect();
+    println!(
+        "CLOCK: raw STA {} rt (reg2reg {} + launch {}, in2reg {} + apply {}, clk2out {}, in2out {}) x margin {} -> sign-off period {} rt ({}); every pin settled from {} rt (register paths {}, input paths {}){}; rule before 2026-12-03: max(raw x 1.25, settled) = {} rt",
+        raw, st.reg2reg, st.launch, st.in2reg, apply, st.clk2out, st.in2out, clk.sta_margin, period,
+        if two { "state, macro contents and ports at speed" } else { "every pin" },
+        obs, st.settle + st.launch as i32 + 2, apply as i32 + st.in_settle + 2,
+        if lockstep_gate && two && structural > period { format!(", checked at {} rt", structural) } else { String::new() },
+        classic
+    );
+    Ok(ClockPlan { raw, period, runs, sweeps, launch: st.launch, high_rt: clk.high_rt })
+}
+
+/// Fresh worlds for successive runs (the first is the one already loaded),
+/// with the fault injections of `--break-net/--break-cell` applied.
+pub(crate) struct Worlds {
+    first: Option<sim::mc::McSim>,
+    schem: PathBuf,
+    breaks: Vec<celllib::Pos3>,
+    origin: celllib::Pos3,
+}
+
+impl Worlds {
+    pub fn new(mc: sim::mc::McSim, schem: &Path, breaks: Vec<celllib::Pos3>, origin: celllib::Pos3) -> Self {
+        Self { first: Some(mc), schem: schem.to_path_buf(), breaks, origin }
+    }
+    pub fn next(&mut self) -> Result<sim::mc::McSim> {
+        use mchprs_world::World;
+        let mut mc = match self.first.take() {
+            Some(m) => m,
+            None => sim::mc::McSim::load(&self.schem)?,
+        };
+        for p in &self.breaks {
+            let o = sim::mc::PASTE_ORIGIN;
+            let at = mchprs_blocks::BlockPos::new(
+                p.x - self.origin.x + o.0,
+                p.y - self.origin.y + o.1,
+                p.z - self.origin.z + o.2,
+            );
+            println!("FAULT INJECTED: removed {:?} at {:?}", mc.world.get_block(at), p);
+            mc.world.set_block(at, mchprs_blocks::blocks::Block::Air);
+        }
+        Ok(mc)
+    }
+}
+
+/// Run the sign-off runs, then the sweeps (each on a fresh world). `once`
+/// returns whether a run passed. The sweeps never change the verdict; a
+/// sweep stops after two failing periods in a row.
+pub(crate) fn drive_runs(
+    plan: &ClockPlan,
+    apply: u32,
+    worlds: &mut Worlds,
+    mut once: impl FnMut(&Run, sim::mc::McSim) -> Result<bool>,
+) -> Result<bool> {
+    let mut ok = true;
+    for r in &plan.runs {
+        println!(
+            "-- {} run: period {} rt, high {} rt, apply {} rt",
+            match r.check {
+                Check::State => "at-speed",
+                Check::Full => "every-pin",
+                Check::Ports => "port",
+            },
+            r.period,
+            plan.high(r.period),
+            apply
+        );
+        let pass = once(r, worlds.next()?)?;
+        println!("RUN {:?} period {} rt: {}", r.check, r.period, if pass { "PASS" } else { "FAIL" });
+        ok &= pass;
+    }
+    let mut fails = 0;
+    for r in &plan.sweeps {
+        if r.period <= apply + 1 || r.period <= plan.high(r.period) {
+            println!("SWEEP period {} rt ({:.3} x raw {}): skipped (apply {} / high must fit)", r.period, r.frac.unwrap_or(0.0), plan.raw, apply);
+            continue;
+        }
+        println!("-- sweep run: period {} rt ({:.3} x raw)", r.period, r.frac.unwrap_or(0.0));
+        let pass = once(r, worlds.next()?)?;
+        println!(
+            "SWEEP period {} rt ({:.3} x raw {}): {}",
+            r.period,
+            r.frac.unwrap_or(0.0),
+            plan.raw,
+            if pass { "PASS" } else { "FAIL" }
+        );
+        fails = if pass { 0 } else { fails + 1 };
+        if fails >= 2 {
+            break;
+        }
+    }
+    Ok(ok)
+}
+
+/// Borrowed design data for building the gate model and pin map per run.
+pub(crate) struct Cx<'a> {
+    pub nl: &'a netlist::Netlist,
+    pub lib: &'a celllib::CellLibrary,
+    pub pl: &'a placer::Placement,
+    pub rt: &'a router::RoutingResult,
+    pub origin: celllib::Pos3,
+    pub hold: &'a sim::hold::HoldReport,
+}
+
+impl Cx<'_> {
+    pub fn gate(&self) -> Result<sim::redstone::PostPnrSim> {
+        sim::redstone::PostPnrSim::new(self.nl, self.lib, self.pl, self.rt)
+    }
+    pub fn pins(&self) -> sim::lockstep::PinMap {
+        sim::lockstep::PinMap::build(self.nl, self.lib, self.pl, self.rt, self.origin)
+    }
+    /// A lockstep port for one run: at-speed state check or every pin.
+    pub fn lockstep<'e>(
+        &self,
+        port: clocked::McCpuPort<'e>,
+        check: Check,
+        launch: u32,
+        verbose: usize,
+    ) -> Result<sim::lockstep::LockstepPort<'e>> {
+        let period = port.period as u32;
+        let ls = sim::lockstep::LockstepPort::new(port, self.gate()?, self.pins(), self.hold, verbose);
+        Ok(if check == Check::State {
+            let plan = sim::lockstep::StatePlan::build(&ls.pins, self.lib, &self.hold.clk_arr, &ls.gate, period, launch);
+            ls.at_speed(plan)
+        } else {
+            ls
+        })
+    }
+}
+
+/// Print a lockstep run's verdict lines; true when clean.
+pub(crate) fn lockstep_verdict(ls: &mut sim::lockstep::LockstepPort) -> Result<bool> {
+    if ls.state.is_some() {
+        ls.finish_state()?;
+        println!(
+            "at-speed ports: {} of {} cycles differ, first (from reset start) {:?}",
+            ls.wrong_cycles, ls.abs_cycle, ls.first_wrong
+        );
+        let st = sim::lockstep::state_verdict(ls.mc.eng, &ls.pins);
+        return Ok(st && ls.wrong_cycles == 0);
+    }
+    println!(
+        "lockstep: {} of {} cycles differ, first (from reset start) {:?}{}",
+        ls.wrong_cycles,
+        ls.abs_cycle,
+        ls.first_wrong,
+        if ls.pins.mems.is_empty() {
+            String::new()
+        } else {
+            format!("; macro contents differ in {} samples", ls.mem_wrong_cycles)
+        }
+    );
+    if ls.watch_enabled() {
+        ls.finish_watch();
+        println!("lockstep settle summary: {:?}", ls.settle_summary);
+    }
+    Ok(ls.wrong_cycles == 0)
+}
+
+/// One harness run on `port` (plain or lockstep): `$body` runs with `$p`
+/// bound to `&mut` the port; evaluates to (body result, lockstep clean).
+macro_rules! with_port {
+    ($cx:expr, $port:expr, $run:expr, $launch:expr, $verbose:expr, |$p:ident| $body:expr) => {{
+        let mut port = $port;
+        match $run.check {
+            Check::Ports => {
+                let $p = &mut port;
+                ($body, true)
+            }
+            check => {
+                let mut ls = $cx.lockstep(port, check, $launch, $verbose)?;
+                let r = {
+                    let $p = &mut ls;
+                    $body
+                };
+                let ok = lockstep_verdict(&mut ls)?;
+                (r, ok)
+            }
+        }
+    }};
+}
+
 fn run_wb_mc(
     a: &CpuMcArgs,
     prep: McPrep,
     hold: &sim::hold::HoldReport,
     hex: &Path,
-    cfg: ClockCfg,
+    plan: &ClockPlan,
     apply: u32,
 ) -> Result<()> {
     use sim::wishbone_harness as wb;
     let exp = a.wb_expect.as_ref().ok_or_else(|| anyhow::anyhow!("--wb-program needs --wb-expect"))?;
     let prog = wb::Program::load(hex, exp)?;
-    let mut diverged = false;
+    let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
+    let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold };
     let gate_trace = if a.compare_gate_level {
-        let mut g = sim::redstone::PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?;
+        let mut g = cx.gate()?;
         let (r, t) = wb::run(&mut cpu_harness::GatePort(&mut g), &prog, a.reset_cycles, a.cycles)?;
         print!("gate-level (routed) ");
         wb_verdict(&r, None)?;
@@ -348,53 +633,43 @@ fn run_wb_mc(
         None
     };
     let backend = parse_backend(&a.clk.backend)?;
-    let mut eng = Engine::new(prep.mc, backend)?;
-    let t0 = std::time::Instant::now();
-    let (report, trace) = {
+    let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
+    let ok = drive_runs(plan, apply, &mut worlds, |run, mc| {
+        let mut eng = Engine::new(mc, backend)?;
+        let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period - apply };
+        let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
-        port.const_outputs = clocked::const_output_bits(&prep.nl);
-        match a.lockstep {
-            Some(n) => {
-                let gate = sim::redstone::PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?;
-                let pins = sim::lockstep::PinMap::build(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, prep.origin);
-                let mut ls = sim::lockstep::LockstepPort::new(port, gate, pins, hold, n);
-                let r = wb::run(&mut ls, &prog, a.reset_cycles, a.cycles)?;
-                println!(
-                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}{}",
-                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong,
-                    if ls.pins.mems.is_empty() { String::new() } else { format!("; macro contents differ in {} samples", ls.mem_wrong_cycles) }
-                );
-                if ls.watch_enabled() {
-                    ls.finish_watch();
-                    println!("lockstep settle summary: {:?}", ls.settle_summary);
+        port.const_outputs = clocked::const_output_bits(&nl);
+        let ((report, trace), ls_ok) = with_port!(cx, port, run, plan.launch, a.lockstep.unwrap_or(0), |p| wb::run(
+            p,
+            &prog,
+            a.reset_cycles,
+            a.cycles
+        )?);
+        let secs = t0.elapsed().as_secs_f64();
+        println!("ran {} rt ({:?}) in {:.2}s = {:.0} rt/s", eng.now, backend, secs, eng.now as f64 / secs.max(1e-9));
+        print!("MCHPRS ");
+        wb_verdict(&report, if run.frac.is_none() { a.trace_out.as_deref() } else { None })?;
+        let mut same = true;
+        if let Some(gt) = &gate_trace {
+            match (0..gt.len().min(trace.len())).find(|&i| gt[i] != trace[i]) {
+                Some(i) => {
+                    same = false;
+                    println!("gate-level compare: FIRST DIVERGENCE at cycle {}", i);
+                    println!("  gate:   {:x?}", gt[i]);
+                    println!("  mchprs: {:x?}", trace[i]);
                 }
-                diverged |= ls.wrong_cycles > 0;
-                r
+                None if gt.len() != trace.len() => {
+                    same = false;
+                    println!("gate-level compare: trace lengths differ ({} vs {})", gt.len(), trace.len());
+                }
+                None => println!("gate-level compare: all {} cycles match", gt.len()),
             }
-            None => wb::run(&mut port, &prog, a.reset_cycles, a.cycles)?,
         }
-    };
-    let secs = t0.elapsed().as_secs_f64();
-    println!("ran {} rt ({:?}) in {:.2}s = {:.0} rt/s", eng.now, backend, secs, eng.now as f64 / secs.max(1e-9));
-    print!("MCHPRS ");
-    wb_verdict(&report, a.trace_out.as_deref())?;
-    if let Some(gt) = gate_trace {
-        match (0..gt.len().min(trace.len())).find(|&i| gt[i] != trace[i]) {
-            Some(i) => {
-                diverged = true;
-                println!("gate-level compare: FIRST DIVERGENCE at cycle {}", i);
-                println!("  gate:   {:x?}", gt[i]);
-                println!("  mchprs: {:x?}", trace[i]);
-            }
-            None if gt.len() != trace.len() => {
-                diverged = true;
-                println!("gate-level compare: trace lengths differ ({} vs {})", gt.len(), trace.len());
-            }
-            None => println!("gate-level compare: all {} cycles match", gt.len()),
-        }
-    }
-    if report.pass() && !diverged {
-        hold_verdict(&prep.nl, hold)?;
+        Ok(report.pass() && same && ls_ok)
+    })?;
+    if ok {
+        hold_verdict(&nl, hold)?;
         println!("CHECK PASS: wishbone program verified");
         Ok(())
     } else {
@@ -548,134 +823,72 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         st.suggested_cpu_period(apply),
         apply
     );
-    let period = match (a.clk.period_rt, a.clk.sta) {
-        (Some(p), _) => p,
-        (None, true) => {
-            let p = (st.suggested_cpu_period(apply) as f64 * a.clk.sta_margin).ceil() as u32;
-            println!(
-                "STA: period with margin {}; every pin settled before the next edge from {} (register paths {}, input paths {})",
-                p,
-                st.observe_period(apply),
-                st.settle + st.launch as i32 + 2,
-                apply as i32 + st.in_settle + 2
-            );
-            // Lockstep compares all pins at one instant per cycle, so it needs every pin
-            // settled. Use the same bound without lockstep, so the period reported is
-            // always one a lockstep run can check.
-            p.max(st.observe_period(apply))
-        }
-        (None, false) => anyhow::bail!("give --period-rt N or --sta"),
-    };
-    let high = a
-        .clk
-        .high_rt
-        .or((st.launch > 0).then_some(st.launch))
-        .unwrap_or((period / 2).max(1));
-    let cfg = ClockCfg {
-        period,
-        high,
-        in_lead: period.saturating_sub(apply),
-    };
+    let cp = clock_plan(&st, apply, &a.clk, a.lockstep.is_some())?;
     println!(
         "clock: period={} rt high={} rt apply_delay={} rt",
-        period, high, apply
+        cp.period,
+        cp.high(cp.period),
+        apply
     );
-    burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply)?;
+    burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, cp.period, cp.high(cp.period), apply)?;
     if let Some(hex) = &a.wb_program {
-        return run_wb_mc(a, prep, &hold, hex, cfg, apply);
+        return run_wb_mc(a, prep, &hold, hex, &cp, apply);
     }
-
-
     let progs = a.prog.load()?;
     if !progs.is_empty() {
-        return run_cpu_programs(a, prep, cfg, apply, &hold, &progs);
+        return run_cpu_programs(a, prep, &cp, apply, &hold, &progs);
     }
+    let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
+    let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
     let gate_trace = if a.compare_gate_level {
-        let mut g = sim::redstone::PostPnrSim::new(
-            &prep.nl,
-            &prep.celllib,
-            &prep.placement,
-            &prep.routing,
-        )?;
+        let mut g = cx.gate()?;
         Some(cpu_harness::run_port(&mut cpu_harness::GatePort(&mut g), a.reset_cycles, a.cycles)?.1)
     } else {
         None
     };
-
     let backend = parse_backend(&a.clk.backend)?;
-    let const_outs = clocked::const_output_bits(&prep.nl);
-    let mut eng = Engine::new(prep.mc, backend)?;
-    let t0 = std::time::Instant::now();
-    let mut diverged = false;
-    let (report, trace) = {
+    let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
+    let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
+        let mut eng = Engine::new(mc, backend)?;
+        let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period - apply };
+        let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
-        port.const_outputs = const_outs;
-        match a.lockstep {
-            Some(n) => {
-                let gate = sim::redstone::PostPnrSim::new(
-                    &prep.nl,
-                    &prep.celllib,
-                    &prep.placement,
-                    &prep.routing,
-                )?;
-                let pins = sim::lockstep::PinMap::build(
-                    &prep.nl,
-                    &prep.celllib,
-                    &prep.placement,
-                    &prep.routing,
-                    prep.origin,
-                );
-                let mut ls =
-                    sim::lockstep::LockstepPort::new(port, gate, pins, &hold, n);
-                let r = cpu_harness::run_port(&mut ls, a.reset_cycles, a.cycles)?;
-                println!(
-                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}{}",
-                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong,
-                    if ls.pins.mems.is_empty() { String::new() } else { format!("; macro contents differ in {} samples", ls.mem_wrong_cycles) }
-                );
-                if ls.watch_enabled() {
-                    ls.finish_watch();
-                    println!("lockstep settle summary: {:?}", ls.settle_summary);
+        port.const_outputs = clocked::const_output_bits(&nl);
+        let ((report, trace), ls_ok) = with_port!(cx, port, run, cp.launch, a.lockstep.unwrap_or(0), |p| {
+            cpu_harness::run_port(p, a.reset_cycles, a.cycles)?
+        });
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "ran {} cycles ({} rt, {:?}) in {:.2}s = {:.0} rt/s; {} writes to 0x3fc, trap={}",
+            report.cycles_run,
+            eng.now,
+            backend,
+            secs,
+            eng.now as f64 / secs.max(1e-9),
+            report.writes_to_3fc.len(),
+            report.trap
+        );
+        let mut same = true;
+        if let Some(gt) = &gate_trace {
+            let n = gt.len().min(trace.len());
+            match (0..n).find(|&i| gt[i] != trace[i]) {
+                Some(i) => {
+                    same = false;
+                    println!("gate-level compare: FIRST DIVERGENCE at cycle {}", i);
+                    println!("  gate:    ready={} {:?}", gt[i].0, gt[i].1);
+                    println!("  mchprs:  ready={} {:?}", trace[i].0, trace[i].1);
                 }
-                diverged |= ls.wrong_cycles > 0;
-                r
+                None if gt.len() != trace.len() => {
+                    same = false;
+                    println!("gate-level compare: trace lengths differ ({} vs {})", gt.len(), trace.len());
+                }
+                None => println!("gate-level compare: all {} cycles match", n),
             }
-            None => cpu_harness::run_port(&mut port, a.reset_cycles, a.cycles)?,
         }
-    };
-    let secs = t0.elapsed().as_secs_f64();
-    println!(
-        "ran {} cycles ({} rt, {:?}) in {:.2}s = {:.0} rt/s; {} writes to 0x3fc, trap={}",
-        report.cycles_run,
-        eng.now,
-        backend,
-        secs,
-        eng.now as f64 / secs.max(1e-9),
-        report.writes_to_3fc.len(),
-        report.trap
-    );
-    if let Some(gt) = gate_trace {
-        let n = gt.len().min(trace.len());
-        match (0..n).find(|&i| gt[i] != trace[i]) {
-            Some(i) => {
-                diverged = true;
-                println!("gate-level compare: FIRST DIVERGENCE at cycle {}", i);
-                println!("  gate:    ready={} {:?}", gt[i].0, gt[i].1);
-                println!("  mchprs:  ready={} {:?}", trace[i].0, trace[i].1);
-            }
-            None if gt.len() != trace.len() => {
-                diverged = true;
-                println!(
-                    "gate-level compare: trace lengths differ ({} vs {})",
-                    gt.len(),
-                    trace.len()
-                );
-            }
-            None => println!("gate-level compare: all {} cycles match", n),
-        }
-    }
-    if report.pass() && !diverged {
-        hold_verdict(&prep.nl, &hold)?;
+        Ok(report.pass() && same && ls_ok)
+    })?;
+    if ok {
+        hold_verdict(&nl, &hold)?;
         println!("CHECK PASS: incrementing write sequence verified");
         Ok(())
     } else {
@@ -716,72 +929,60 @@ fn break_positions(
 }
 
 /// Loaded programs inside MCHPRS: every program must reach its verdict, and
-/// the bus trace (and with --lockstep every pin) must equal gate level.
+/// the bus trace (and with --lockstep the state at speed, every pin slow)
+/// must equal gate level. `--sweep-rt` replaces the sign-off runs by
+/// at-speed runs at the given periods.
 fn run_cpu_programs(
     a: &CpuMcArgs,
     prep: McPrep,
-    cfg: ClockCfg,
+    cp: &ClockPlan,
     apply: u32,
     hold: &sim::hold::HoldReport,
     progs: &[sim::cpu_program::Program],
 ) -> Result<()> {
-    use mchprs_world::World;
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
-    let mut first = Some(mc);
-    let new_gate =
-        || sim::redstone::PostPnrSim::new(&nl, &celllib, &placement, &routing);
-    let breaks = break_positions(a, &nl, &celllib, &placement, &routing)?;
+    let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold };
     let gate_reports = if a.compare_gate_level {
-        let mut g = new_gate()?;
+        let mut g = cx.gate()?;
         println!("-- gate level");
         Some(a.prog.run_all(&mut cpu_harness::GatePort(&mut g), progs, a.reset_cycles)?)
     } else {
         None
     };
-    let mut periods = a.sweep_rt.clone();
-    if periods.is_empty() {
-        periods.push(cfg.period);
-    }
-    let mut ok_all = true;
-    for period in periods {
-        let high = cfg.high.min(period - 1);
-        let cfg = ClockCfg { period, high, in_lead: period.saturating_sub(apply) };
-        println!("-- mchprs, period {} rt high {} rt", period, high);
-        let mut mc = match first.take() {
-            Some(m) => m,
-            None => sim::mc::McSim::load(&schem)?,
+    let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
+    let swept;
+    let cp = if a.sweep_rt.is_empty() {
+        cp
+    } else {
+        let check = if a.lockstep.is_some() { Check::State } else { Check::Ports };
+        swept = ClockPlan {
+            raw: cp.raw,
+            period: cp.period,
+            runs: a.sweep_rt.iter().map(|&p| Run { period: p, check, frac: None }).collect(),
+            sweeps: Vec::new(),
+            launch: cp.launch,
+            high_rt: cp.high_rt,
         };
-        for p in &breaks {
-            let o = sim::mc::PASTE_ORIGIN;
-            let at = mchprs_blocks::BlockPos::new(
-                p.x - origin.x + o.0,
-                p.y - origin.y + o.1,
-                p.z - origin.z + o.2,
-            );
-            println!("FAULT INJECTED: removed {:?} at {:?}", mc.world.get_block(at), p);
-            mc.world.set_block(at, mchprs_blocks::blocks::Block::Air);
-        }
+        &swept
+    };
+    let ok_all = drive_runs(cp, apply, &mut worlds, |run, mc| {
         let mut eng = Engine::new(mc, parse_backend(&a.clk.backend)?)?;
+        let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
         port.const_outputs = clocked::const_output_bits(&nl);
         let mut ok = true;
-        let reports = match a.lockstep {
-            Some(n) => {
-                let pins =
-                    sim::lockstep::PinMap::build(&nl, &celllib, &placement, &routing, origin);
-                let mut ls = sim::lockstep::LockstepPort::new(port, new_gate()?, pins, hold, n);
+        let reports = match run.check {
+            Check::Ports => a.prog.run_all(&mut port, progs, a.reset_cycles)?,
+            check => {
+                let mut ls = cx.lockstep(port, check, cp.launch, a.lockstep.unwrap_or(0))?;
                 let r = a.prog.run_all(&mut ls, progs, a.reset_cycles)?;
-                println!(
-                    "lockstep: {} of {} cycles differ, first (from reset start) {:?}{}",
-                    ls.wrong_cycles, ls.abs_cycle, ls.first_wrong,
-                    if ls.pins.mems.is_empty() { String::new() } else { format!("; macro contents differ in {} samples", ls.mem_wrong_cycles) }
-                );
-                ls.toggle_report(a.prog.toggle_out.as_deref())?;
-                ok &= ls.wrong_cycles == 0;
+                ok &= lockstep_verdict(&mut ls)?;
+                if check == Check::Full {
+                    ls.toggle_report(a.prog.toggle_out.as_deref())?;
+                }
                 r
             }
-            None => a.prog.run_all(&mut port, progs, a.reset_cycles)?,
         };
         let secs = t0.elapsed().as_secs_f64();
         println!(
@@ -805,18 +1006,17 @@ fn run_cpu_programs(
             }
             println!("gate-level compare: {} of {} bus traces equal", same, progs.len());
         }
-        let pass =
-            reports.iter().filter(|r| r.verdict == sim::cpu_program::Verdict::Pass).count();
+        let pass = reports.iter().filter(|r| r.verdict == sim::cpu_program::Verdict::Pass).count();
         ok &= pass == progs.len();
         println!(
             "PERIOD {} rt: {} of {} programs pass; {}",
-            period,
+            run.period,
             pass,
             progs.len(),
             if ok { "OK" } else { "FAIL" }
         );
-        ok_all &= ok;
-    }
+        Ok(ok)
+    })?;
     if ok_all {
         hold_verdict(&nl, hold)?;
         println!("CHECK PASS: {} programs", progs.len());
