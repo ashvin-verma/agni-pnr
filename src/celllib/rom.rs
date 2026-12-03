@@ -385,7 +385,12 @@ pub fn est_access(abits: i32, bits: i32, mux: i32) -> i32 {
 
 /// Words per row (log2) for a shape: the mux ratio with the lowest
 /// estimated access; ties go to the narrower array.
+/// `AGNI_ROM_MUX=m` forces m for every ROM (clamped to the shape; 0 = the
+/// 1-D layout), for comparisons.
 pub fn pick_mux(abits: i32, bits: i32) -> i32 {
+    if let Some(m) = std::env::var("AGNI_ROM_MUX").ok().and_then(|v| v.parse::<i32>().ok()) {
+        return m.clamp(0, abits - 1);
+    }
     (0..abits).min_by_key(|&m| (est_access(abits, bits, m), m)).unwrap()
 }
 
