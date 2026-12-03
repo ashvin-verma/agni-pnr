@@ -73,6 +73,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         apply as i32 + st.in_settle + 2
     );
 
+    crate::run::clock_metrics(st.reg2reg, raw, period, high);
     crate::clocked_cmds::burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply)?;
     let interp = a.clk.backend == "interp";
     let mut dynb = crate::sim::burnout::BurnDyn::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply);
@@ -197,14 +198,17 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         first_wrong
     );
     println!("ran {} rt in {:.1}s = {:.0} rt/s", eng.now, secs, eng.now as f64 / secs.max(1e-9));
+    crate::run::metric("lockstep_wrong", wrong);
+    crate::run::metric("vectors", format!("{}/{}", gate_ok, n));
     if gate_ok < n || direct_bad > 0 || wrong > 0 || direct == 0 {
         println!("CHECK FAIL");
-        std::process::exit(1);
+        crate::run::exit(1);
     }
     hold_verdict(&prep.nl, &hold)?;
     let measured = crate::clocked_cmds::burn_measured(&eng.mc.burn, interp);
     crate::clocked_cmds::burn_dynamic(&dynb)?;
     measured?;
     println!("CHECK PASS");
+    crate::run::metric("check", "PASS");
     Ok(())
 }

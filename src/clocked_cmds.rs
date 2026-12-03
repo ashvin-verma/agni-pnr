@@ -143,7 +143,7 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
         return Ok(McPrep { nl, celllib, placement, routing, origin, mc, schem: schem_path });
     }
     let (placement, routing) = do_pnr(&nl, cli)?;
-    if let Ok(dump) = std::env::var("AGNI_DUMP_ROUTES") {
+    if let Some(dump) = crate::config::get().diag.dump_routes.clone() {
         crate::dump_routes(&dump, &nl, &placement, &routing)?;
     }
     if routing.stats.failed_nets > 0 {
@@ -216,7 +216,7 @@ fn hold_plan(
         zero.apply_for(margin),
         zero.in_need
     );
-    if let Some(n) = std::env::var("AGNI_TIMING").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = crate::config::get().signoff.timing_report {
         let g = sim::timing::Graph::build(nl, lib, pl, rt);
         g.report(h, n);
         println!("TIMING reg2reg {} (sta {})", g.reg2reg(), clocked::sta(nl, lib, pl, rt, Some("clk")).reg2reg);
@@ -287,6 +287,7 @@ pub(crate) fn burn_measured(mon: &sim::burnout::TorchMonitor, interp: bool) -> R
         return Ok(());
     }
     println!("{}", mon.line("clocked run, interpreted engine"));
+    crate::run::metric("burnouts", mon.burnouts);
     if mon.burnouts > 0 {
         anyhow::bail!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mon.burnouts);
     }
@@ -294,6 +295,7 @@ pub(crate) fn burn_measured(mon: &sim::burnout::TorchMonitor, interp: bool) -> R
 }
 
 pub(crate) fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> {
+    crate::run::metric("hold_violations", h.violating.len());
     if h.violating.is_empty() {
         return Ok(());
     }
@@ -369,6 +371,7 @@ fn run_wb_mc(
                     println!("lockstep settle summary: {:?}", ls.settle_summary);
                 }
                 diverged |= ls.wrong_cycles > 0;
+                crate::run::metric_add("lockstep_wrong", ls.wrong_cycles as i64);
                 r
             }
             None => wb::run(&mut port, &prog, a.reset_cycles, a.cycles)?,
@@ -396,10 +399,11 @@ fn run_wb_mc(
     if report.pass() && !diverged {
         hold_verdict(&prep.nl, hold)?;
         println!("CHECK PASS: wishbone program verified");
+        crate::run::metric("check", "PASS");
         Ok(())
     } else {
         println!("CHECK FAIL");
-        std::process::exit(1);
+        crate::run::exit(1);
     }
 }
 
@@ -455,6 +459,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         "clock: period={} rt high={} rt in_lead={} rt",
         period, high, in_lead
     );
+    crate::run::clock_metrics(st.reg2reg, st.suggested_period(), period, high);
     burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, period.saturating_sub(in_lead))?;
 
     let backend = parse_backend(&a.clk.backend)?;
@@ -519,7 +524,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         }
     }
     if rep.passed < rep.total || rep.first_div.is_some() {
-        std::process::exit(1);
+        crate::run::exit(1);
     }
     hold_verdict(&prep.nl, &hold)
 }
@@ -580,6 +585,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         "clock: period={} rt high={} rt apply_delay={} rt",
         period, high, apply
     );
+    crate::run::clock_metrics(st.reg2reg, st.suggested_cpu_period(apply), period, high);
     burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply)?;
     if let Some(hex) = &a.wb_program {
         return run_wb_mc(a, prep, &hold, hex, cfg, apply);
@@ -638,6 +644,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                     println!("lockstep settle summary: {:?}", ls.settle_summary);
                 }
                 diverged |= ls.wrong_cycles > 0;
+                crate::run::metric_add("lockstep_wrong", ls.wrong_cycles as i64);
                 r
             }
             None => cpu_harness::run_port(&mut port, a.reset_cycles, a.cycles)?,
@@ -677,10 +684,11 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     if report.pass() && !diverged {
         hold_verdict(&prep.nl, &hold)?;
         println!("CHECK PASS: incrementing write sequence verified");
+        crate::run::metric("check", "PASS");
         Ok(())
     } else {
         println!("CHECK FAIL");
-        std::process::exit(1);
+        crate::run::exit(1);
     }
 }
 
@@ -779,6 +787,7 @@ fn run_cpu_programs(
                 );
                 ls.toggle_report(a.prog.toggle_out.as_deref())?;
                 ok &= ls.wrong_cycles == 0;
+                crate::run::metric_add("lockstep_wrong", ls.wrong_cycles as i64);
                 r
             }
             None => a.prog.run_all(&mut port, progs, a.reset_cycles)?,
@@ -820,10 +829,11 @@ fn run_cpu_programs(
     if ok_all {
         hold_verdict(&nl, hold)?;
         println!("CHECK PASS: {} programs", progs.len());
+        crate::run::metric("check", "PASS");
         Ok(())
     } else {
         println!("CHECK FAIL");
-        std::process::exit(1);
+        crate::run::exit(1);
     }
 }
 
