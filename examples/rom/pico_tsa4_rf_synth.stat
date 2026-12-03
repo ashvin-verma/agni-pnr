@@ -1,0 +1,24 @@
+
+12. Printing statistics.
+
+=== pico_tsa4 ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     7944 wires
+    10437 wire bits
+      371 public wires
+     2864 public wire bits
+        5 ports
+       43 port bits
+     8636 cells
+     2197   $_AND_
+     1089   $_DFF_P_
+      361   $_MUX_
+     3128   $_NAND_
+      349   $_NOR_
+      101   $_NOT_
+      875   $_OR_
+      530   $_XOR_
+        6   $mem_v2
+

@@ -2,7 +2,7 @@
 # ROM examples: contents, RTL vectors (<design>.tv), synthesis with ROMs kept
 # as unmapped $mem_v2 cells (agni-pnr lowers them to the ROM macro; memories
 # with a write port are mapped to flops as usual).
-# Usage: run.sh romseq|mac|rom2|pico_soc|pico_sa   (yosys, iverilog, vvp, python in PATH)
+# Usage: run.sh romseq|mac|rom2|pico_soc|pico_sa|pico_tsa4|pico_tsa8   (yosys, iverilog, vvp, python in PATH)
 # pico_soc / pico_sa need the picorv32 RTL: PICORV32_V=<path>/picorv32.v
 # (unmodified, github.com/YosysHQ/picorv32; the same file as examples/picorv32).
 # RF=1: also keep the CPU register file as a $mem_v2 (for the register-file
@@ -16,18 +16,23 @@ SRC=$D.v
 case $D in
   pico_soc) $PY pico_prog.py; SRC="$D.v ${PICORV32_V:?set PICORV32_V to picorv32.v}" ;;
   pico_sa) $PY pico_prog.py sa; SRC="$D.v sa4.v ${PICORV32_V:?set PICORV32_V to picorv32.v}" ;;
+  pico_tsa[0-9]*) N=${D#pico_tsa}; $PY tsa_prog.py $N
+    SRC="$D.v pico_tsa.v tsa.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"
+    TBF="-DTOP=$D -DNAME=\"$D\""; TB=pico_tsa_tb.v
+    NROM=$((1 + N)) ;;   # program + one weight ROM per row
 esac
 T=${TMPDIR:-/tmp}
-iverilog -g2012 -o $T/${D}_rtl.vvp ${D}_tb.v $SRC
+TB=${TB:-${D}_tb.v}
+iverilog -g2012 $TBF -o $T/${D}_rtl.vvp $TB $SRC
 vvp -n $T/${D}_rtl.vvp | grep -v finish
 # memories in the design: every ROM, plus the register file with RF=1
-NROM=$(cat $SRC | grep -c '^ *initial \$readmemh' || true)
+NROM=${NROM:-$(cat $SRC | grep -c '^ *initial \$readmemh' || true)}
 if [ "$RF" = 1 ]; then MAP=""; NMEM=$((NROM + 1)); OUT=${D}_rf_synth; else MAP="memory_map r:WR_PORTS>0;"; NMEM=$NROM; OUT=${D}_synth; fi
 yosys -q -p "read_verilog $SRC; synth -top $D -flatten -run begin:fine; $MAP techmap; opt; \
 dfflegalize -cell \$_DFF_P_ 01; abc -g AND,NAND,OR,NOR,XOR,MUX; opt_clean; delete t:\$scopeinfo; opt_clean; \
 select -assert-count $NMEM t:\$mem_v2; tee -q -o ${OUT}.stat stat; write_json ${OUT}.json; write_verilog -noattr ${OUT}.v"
 grep -E "^ +[0-9]+ +cells$|mem_v2|DFF_P" ${OUT}.stat | head -4
 # the synthesized netlist (memories as Yosys' behavioural model) with the same testbench
-iverilog -g2012 -o $T/${D}_gate.vvp ${D}_tb.v ${OUT}.v
+iverilog -g2012 $TBF -DGATE -o $T/${D}_gate.vvp $TB ${OUT}.v
 vvp -n $T/${D}_gate.vvp +tv=$T/${D}_gate.tv | grep -v finish
 cmp -s $T/${D}_gate.tv $D.tv && echo "synthesized netlist: vectors equal the RTL" || echo "synthesized netlist: vectors DIFFER"
