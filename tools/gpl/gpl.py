@@ -282,6 +282,9 @@ def main():
                     help="--macro-place sa: standard-cell iterations after the macros are pinned")
     ap.add_argument("--macro-sa-moves", type=int, default=0, help="macro SA moves (0 = 800 per macro, >= 4000)")
     ap.add_argument("--macro-sa-secs", type=float, default=90.0, help="macro SA time budget")
+    ap.add_argument("--macro-hold-w", type=float, default=0.0,
+                    help="macro SA: weight of the clock-skew (hold) proxy, worst macro-to-flop skew beyond "
+                         "16 rt within 6 comb levels (0 = off)")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
     a = ap.parse_args()
@@ -518,12 +521,18 @@ def main():
             arcs = (timing.src, timing.dst, timing.w.copy())
         mp.build_cost(pin_cell.cpu().numpy(), pin_off.cpu().double().numpy(), pin_net.cpu().numpy(), n_nets,
                       px.cpu().double().numpy(), pz.cpu().double().numpy(), arcs, a.timing_w)
+        if timing is not None and timing.clk_port is not None and a.macro_hold_w > 0:
+            cxy = pos.detach().cpu().double().numpy()
+            mp.build_hold(timing.sc, timing.dc, timing.flop, cxy[:, 0], cxy[:, 1],
+                          (float(px[timing.clk_port]), float(pz[timing.clk_port])), a.macro_hold_w)
         c0 = mp.total(X, R)
+        h0 = mp._hold_cost(range(len(all_mac)), X.astype(float), (R * pitch).astype(float))
         X, R = mp.anneal(X, R, seed=a.seed, moves=a.macro_sa_moves or None, budget_s=a.macro_sa_secs)
         disp2 = np.abs(X - org[:, 0]) + np.abs(R * pitch - org[:, 1])
         print(f"[gpl] it {it}: {len(all_mac)} macros legalized (mean displacement {disp.mean():.0f}, max "
               f"{disp.max():.0f}) and annealed (cost {c0:.0f} -> {mp.total(X, R):.0f}, displacement from gpl "
-              f"mean {disp2.mean():.0f}, max {disp2.max():.0f}); pinned", flush=True)
+              f"mean {disp2.mean():.0f}, max {disp2.max():.0f}; skew proxy {h0:.0f} -> "
+              f"{mp._hold_cost(range(len(all_mac)), X.astype(float), (R * pitch).astype(float)):.0f}); pinned", flush=True)
         cen = np.stack([X + mp.w / 2.0, R * pitch + mp.d / 2.0], 1)
         return torch.tensor(cen, dtype=pos.dtype, device=pos.device)
 

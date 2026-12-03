@@ -198,6 +198,65 @@ class MacroPlacer:
             self.a_t = np.where(mt[:, None] >= 0, pin_off[t], np.stack([px[t], pz[t]], 1))
             self.arcs_of = [np.nonzero((ms == i) | (mt == i))[0] for i in range(self.k)]
 
+    def build_hold(self, sc, dc, flop, cell_x, cell_z, clk_xy, hold_w, margin_rt=16.0, depth=6, bpr=13.5):
+        """Clock-skew (hold) proxy. gpl models a cell's clock arrival as its
+        Manhattan distance from the clock port / `bpr`. A macro whose clock
+        arrives much earlier than a flop it feeds through a short path (or
+        much later than a flop that feeds it) forces a longer hold-planned
+        clock high time. For each macro: the flops within `depth` comb levels
+        downstream (out) and upstream (in); cost = hold_w x bpr x the worst
+        excess skew beyond `margin_rt` (only the worst pair sets the high).
+        sc, dc: timing arcs as source / sink cell (sink -1 = output port,
+        source n = input port); flop: per cell (+ virtual input cell n)."""
+        self.hold_w = hold_w
+        if hold_w <= 0 or clk_xy is None:
+            return
+        n = len(cell_x)
+        out_adj, in_adj = {}, {}
+        for a, b in zip(sc.tolist(), dc.tolist()):
+            if b < 0 or a >= n:
+                continue
+            out_adj.setdefault(a, []).append(b)
+            in_adj.setdefault(b, []).append(a)
+
+        def reach(start, adj):
+            seen, front, hit = {start}, [start], set()
+            for _ in range(depth):
+                nxt = []
+                for c in front:
+                    for d in adj.get(c, ()):
+                        if d in seen:
+                            continue
+                        seen.add(d)
+                        if flop[d]:
+                            hit.add(d)
+                        else:
+                            nxt.append(d)
+                front = nxt
+            hit.discard(start)
+            return np.array(sorted(hit), int)
+
+        cx, cz = clk_xy
+        clk = (np.abs(cell_x - cx) + np.abs(cell_z - cz)) / bpr
+        self.clk_xy, self.bpr, self.hmargin = clk_xy, bpr, margin_rt
+        self.h_out = [clk[reach(m, out_adj)] for m in self.mac]
+        self.h_in = [clk[reach(m, in_adj)] for m in self.mac]
+
+    def _hold_cost(self, idx, X, Z):
+        if getattr(self, "hold_w", 0) <= 0 or not hasattr(self, "h_out"):
+            return 0.0
+        c = 0.0
+        cx, cz = self.clk_xy
+        for i in idx:
+            cm = (abs(X[i] + self.w[i] / 2.0 - cx) + abs(Z[i] + self.d[i] / 2.0 - cz)) / self.bpr
+            e = 0.0
+            if len(self.h_out[i]):
+                e = max(e, float(self.h_out[i].max()) - cm - self.hmargin)
+            if len(self.h_in[i]):
+                e = max(e, cm - float(self.h_in[i].min()) - self.hmargin)
+            c += max(0.0, e)
+        return self.hold_w * self.bpr * c
+
     def _net_cost(self, js, ents, X, Z):
         """HPWL of nets js (sorted unique) with macro entries `ents`."""
         lo = self.fl[js].copy()
@@ -235,6 +294,7 @@ class MacroPlacer:
         if self.a_w is not None:
             a = np.unique(np.concatenate([self.arcs_of[i] for i in idx]))
             c += self._arc_cost(a, X.astype(float), Z.astype(float))
+        c += self._hold_cost(idx, X.astype(float), Z.astype(float))
         return c
 
     def total(self, X, R):
