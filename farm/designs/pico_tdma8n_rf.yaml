@@ -1,0 +1,12 @@
+# picorv32 + ROM + DMA-fed 8x8 ternary systolic array (no PE x/sum reset), register file
+# and buffers as register-file macros (examples/rom, docs/sa_dma.md; flow.sh pico_tdma8n_rf
+# with AGNI_MEM_MACRO=1). Netlist from `RF=1 sh examples/rom/run.sh pico_tdma8n`.
+design:
+  top: pico_tdma8n
+  netlist: examples/rom/pico_tdma8n_rf_synth.json
+synthesis:
+  memories:
+    regfile: macro
+test:
+  kind: vectors
+  vectors: examples/rom/pico_tdma8n.tv
