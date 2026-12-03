@@ -78,19 +78,20 @@ place-export, gpl (defaults), then `sim-mc-lockstep --sta`: route, DRC/ERC sign-
 report, a clocked MCHPRS run with every pin compared to gate level every cycle, and the
 vectors. Binary built from ac6076f. Logs are in `tmp/w3/` (gitignored); the run table in §5.
 
-**Every row below [M]:** 0 failed nets after sink repair, 0 HARD DRC, 0 router violations, 0
+**Every row below except hw8c (16x16) [M]:** 0 failed nets after sink repair, 0 HARD DRC, 0 router violations, 0
 hold violations, lockstep 0 cycles differ, MCHPRS ports equal the expected values, CHECK PASS.
+The 16x16 hardwired int8 row is synthesis plus a route that had not finished (see §4.4).
 
 | design | cells | ROM (blocks) | die | schem (x*y*z) | non-air blocks | period rt (s1 / s2) | MAC/rt | rt per vector | latency rt | hard-pass nets to negotiate | wall / peak |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | hw1 | 968 | - | 480² | 485x12x492 | 251,282 | 184 / 199 | 1.39 | 184 | 368 | 8 / 985 | 29 s / 81 MB |
 | hw3 | 6,234 | - | 1600x1584 | 1605x12x1592 | 2,635,026 | 483 / 566 | 0.53 | 483 | 966 | 41 / 6363 | 364 s / 753 MB |
 | hw8c_r2 (2x16) | 4,460 | - | 1360x1344 | 1362x12x1358 | 1,525,030 | 425 | 0.075 | 425 | 850 | 23 / 4589 | 164 s / 374 MB |
-| HW8CROW |
+| hw8c (16x16 int8) | 32,472 | - | 3632² | not reached | ~11M [E] | not reached (fit: ~970 [E]) | (0.26 [E]) | | | 337 / 32601 (1,601 sinks) | hard pass 1 h 40 min; sink repair ~7 sinks/min, still running at handback (~1.9 GB) |
 | mv8 | 2,390 | 64x32 (49,947) | 976² | 979x17x964 | 679,742 | 435 / 468 | 0.0092 | 27,840 | 28,275 | 8 / 2431 | 88 s / 289 MB |
 | tnr | 2,915 | 8x59 (10,339) | 1088x1072 | 1091x17x1072 | 1,002,424 | 427 / 410 | 0.075 | 3,416 | 3,843 | 60 / 3103 | 191 s / 387 MB |
 | bnr | 441 | 4x53 (5,379) | 336x320 | 340x17x312 | 108,073 | 204 / 212 | 0.31 | 816 | 1,020 | 12 / 511 | 31 s / 45 MB |
-| bna | 588 | 4x53 (5,379) | 384x368 | 388x17x355 | 143,511 | 239 | 0.27 | 956 | 1,195 | | 25 s / 57 MB |
+| bna | 588 | 4x53 (5,379) | 384x368 | 388x17x355 | 143,511 | 239 | 0.27 | 956 | 1,195 | 18 / 658 | 25 s / 57 MB |
 | mac (examples/rom, calibration) | 2,367 | 64x32 | 976² | | | 301 (doc: 316) | | | | | 70 s / 288 MB |
 
 Notes:
@@ -151,7 +152,7 @@ int8 is effectively lossless at this size.
 
 | precision | hardwired [M] | ROM [M] | ratio |
 |---|---|---|---|
-| int8 | ~43k (hw8c_r2: 1.53 M blocks / 32 weights, input flops included; 16x16: HW8BPW) | 8 bits x 24.4 = 195 (mv8 ROM 49,947 / 2048 bits) | ~220x |
+| int8 | ~43k (hw8c_r2: 1.53 M blocks / 32 weights, input flops included; 16x16 est. ~43k from 32,472 cells) | 8 bits x 24.4 = 195 (mv8 ROM 49,947 / 2048 bits) | ~220x |
 | ternary | 10.3k (hw3) | 2 bits x 22 = 44 (tnr ROM 10,339 / 472 bits) | ~230x |
 | binary | 982 (hw1) | 25 (bnr ROM 5,379 / 212 bits) | ~40x |
 
@@ -177,7 +178,7 @@ spans the array. Period against die side **[M]**:
 - hw1: 480, 184-199 rt;
 - hw8c_r2: 1360, 425 rt;
 - hw3: 1600, 483 rt;
-- HW8CPERIOD.
+- hw8c 16x16: die 3632², the fit predicts ~970 rt (not measured, see §2).
 
 A fit: **P_h ≈ 60 + 0.25 x side rt**, with side = sqrt(N x die area per weight).
 Die area per weight [M]: 900 (binary), 9.9k (ternary), 52k (int8, the 16x16 hw8c die / 256).
@@ -206,7 +207,7 @@ Caveats on this crossover:
 ### 4.4 Feasibility caps
 
 - **Place and route [M].** The largest designs routed to CHECK PASS before this study had
-  12.9k cells (SHA-256, ~12 min, 1.6 GB). HW8CCAP.
+  12.9k cells (SHA-256, ~12 min, 1.6 GB). The 16x16 hardwired int8 layer (32,472 cells, 32,601 nets) needed 1 h 40 min for the hard pass alone and left 337 nets / 1,601 sinks to repair (2x16 slice: 23 / 26; picorv32: ~40); repair ran at ~7 sinks/min, so a full run is several hours **[M]**.
   - int8 hardwired: one 16x16 layer (256 weights) is already 32k cells.
   - ternary: about 500 weights per 13k cells; binary: about 3.4k.
 - **Blocks [E].** CraftGPT, the hand-built 5.1M-parameter reference, is about 439M blocks.
@@ -222,7 +223,7 @@ Assumptions:
 
 | N weights | ROM blocks int8 / ternary / binary | hardwired blocks int8 / ternary / binary | ROM-fed pass time | hardwired pass time |
 |---|---|---|---|---|
-| 256 (this study) | 50k / 10k / 5k [M] | 11M / 2.6M / 0.25M [M] | int8 4 lanes 27.8k rt [M]; ternary 32 MAC/cycle 3.4k rt [M] | 184-483 rt [M]; int8 HW8CPASS |
+| 256 (this study) | 50k / 10k / 5k [M] | 11M / 2.6M / 0.25M [M] | int8 4 lanes 27.8k rt [M]; ternary 32 MAC/cycle 3.4k rt [M] | 184-483 rt [M]; int8 ~970 [E] |
 | 4k | 0.6-0.8M / 0.15-0.2M / 0.07-0.1M | 176M / 42M / 4M | ternary, 8 lanes (128 MAC/cycle, ~4M blocks of lanes): 32 cycles ≈ 14k rt | int8 ~3.7k rt (out of P&R reach); binary ~550 rt |
 | 64k | 9-13M / 2.3-3.2M / 1.2-1.6M | 2.8G / 0.66G / 63M | ternary, 64 lanes (1024 MAC/cycle, ~32M blocks): 64 cycles ≈ 27k rt | binary ~2k rt, 0.25M cells |
 | 1M | 144-200M / 36-50M / 18-25M | 43G / 10G / 1G | ternary, 64 lanes: 1k cycles ≈ 0.42M rt; int8, 64 lanes (10M blocks): 16k cycles ≈ 7M rt | binary ~7.6k rt, but 3.8M cells and 1G blocks |
