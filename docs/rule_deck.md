@@ -27,7 +27,8 @@ REP, and STR / HOT / DRV / DIO / LOOP / SHAPE / SHORT / OPEN), prefixed with
 Classes:
 
 * **HARD**: violating it physically breaks the circuit. A HARD rule marked
-  "MCHPRS-insensitive" breaks only in vanilla Minecraft.
+  "MCHPRS-insensitive" breaks only in vanilla Minecraft. The `VAN` class
+  (below) collects the vanilla-only rules.
 * **PRACTICE**: a router-model or good-practice constraint. Violating it does
   not by itself break anything. Where the micro-tests show the underlying
   physics is more permissive, the rule is marked **over-conservative**: that
@@ -127,6 +128,25 @@ MCHPRS ground truth (18 micro-tests):
 | ERC.LOOP.1 | HARD | No repeater inside a same-net feedback loop within its own branch. | – | Diode bypass self-latch (mult4 net 3). | A* `rep_dist` 5294-5340 (A*'s own sites, audit C2); CK `[repeater-bypass]` 3980-4009 | **verified** `gt_latch_bypass`: stays 12 after release vs 0 |
 | ERC.LOOP.2 | HARD | No repeater inside a feedback loop closed by **another branch** of the same net. | – | Audit C1. | **none (A* or CK)** | **verified** `gt_latch_cross_branch`: stays 13 after release vs 0 |
 | ERC.LOOP.3 | HARD | No repeater inside a feedback loop closed through a cell's own dust behind the net's pin (staircase contact with e.g. a DFF clock rail on the cell edge). | - | picorv32 seed 14: 1 latched clock pin, every cycle wrong in lockstep while the bus trace still matched. | `strict_hazard` (large designs): own routed wire may not touch cell dust behind a pin | `gt_latch_through_cell` |
+
+### VAN (vanilla parity) and ANA (analog nets)
+
+Added on branch `vanilla-compat`; the audit behind them is `docs/vanilla_compat.md`. Every rule
+here is a check only: none changes a route, so none costs QoR. MCHPRS cannot verify them (that is
+the point); their ground truth is the vanilla source, to be confirmed in-game.
+
+| ID | Class | Rule | Rationale | Enforced today | Ground truth |
+|---|---|---|---|---|---|
+| VAN.SUP.2 | HARD | A wall torch's attach block is solid. | Vanilla pops it. | celllib by construction | [V] |
+| VAN.STACK.1 | HARD | No dust directly on dust, any nets (same net included). | MCHPRS conducts dust-on-dust; in vanilla the upper dust is unsupported. Complements SHORT.3 (different potentials only) and SUP.1. | router: VIA.1 + exporter supports | [V]; MCHPRS side [prim] `cross_wire_stack_negative` |
+| VAN.BLK.1 | HARD | Every cell/macro block is in `VANILLA_PALETTE`. | Pistons, observers, containers, cauldrons etc. behave differently or not at all in MCHPRS. | celllib | [M] `prim_engine_quirks` (MCHPRS side) |
+| VAN.PRI.1 | HARD | No diode faces a diode that faces back at it. | MCHPRS gives a diode facing any diode Highest priority; vanilla excludes the head-on case. | celllib, router (repeaters only face dust) | [S] `repeater.rs` vs [V] vanilla diode priority |
+| VAN.PRI.2 | PRACTICE | A lock race is not tied on priority (the locked repeater does not also face a diode). | A tie is decided by insertion order, i.e. by update order, which differs. | – | [S]/[V] |
+| VAN.BURN.1 | PRACTICE | Static torch burnout bound: at most 14 event slots in any 30 rt at each torch. | Vanilla burns a torch out at 8 turn-offs in 60 game ticks. The static bound ignores logical masking (a screen); the per-cycle workload bound (`BurnDyn`, sign-off error with `AGNI_VANILLA=1`) and the measurement VAN.BURN.2 (`TorchMonitor`, sign-off error wherever the interpreted engine runs) decide. | – | [V]; measured margins in vanilla_compat.md |
+| VAN.CHUNK.1 | INFO | Chunks the build spans. | Vanilla ticks redstone only in loaded chunks; `export-vanilla` writes forceload commands. | – | [V] |
+| ANA.REP.1 | HARD | No repeater or comparator on an analog net. | It regenerates the strength: the value is lost. | A* (no repeater sites on analog nets) | analog test |
+| ANA.LEN.1 | HARD | Analog sink loss <= the net's dust budget. | – | A* sink minimum = drive - budget | analog test |
+| ANA.STR.1 | HARD | Analog sink strength from the DRC's max-propagation equals the router's tree prediction. | A merge or same-net shortcut changes the value. | – | `analog_net_exact_strength_in_mchprs`: predicted 3, MCHPRS 3 |
 
 Rules from the audit taxonomy that have no final-layout check: SP.3 (covered by
 SUP.1 + SHORT.3), SP.5 (claim halos are router-internal), EN.1, SUP.2/3, HR.2

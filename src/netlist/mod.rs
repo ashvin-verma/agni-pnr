@@ -19,7 +19,22 @@ pub struct Netlist {
     pub cells: Vec<Cell>,
     pub nets: Vec<Net>,
     pub ports: Vec<Port>,
+    /// Nets that carry an analog 0..15 strength value (Verilog wire
+    /// attribute `(* agni_analog = L *)`): routed with no repeaters, at most
+    /// `max_len` dust blocks from driver to every sink, no wired-OR with any
+    /// other net or own-branch shortcut. Empty for every current design.
+    pub analog_nets: HashMap<NetId, AnalogSpec>,
 }
+
+/// Routing contract of an analog net (see `Netlist::analog_nets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalogSpec {
+    /// maximum dust blocks (strength loss) from the driver pin to any sink
+    pub max_len: i32,
+}
+
+/// Default analog dust budget: a 15 driver still delivers >= 1.
+pub const ANALOG_DEFAULT_MAX_LEN: i32 = 14;
 
 #[derive(Debug, Clone)]
 pub struct Cell {

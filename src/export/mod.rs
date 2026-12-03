@@ -256,6 +256,17 @@ pub fn export_block_map(
 
 /// Encode a block map as a Sponge v2 .schem; returns the map minimum.
 fn write_schem_blocks(path: &std::path::Path, block_map: &HashMap<Pos3, String>) -> Result<Pos3> {
+    write_schem_full(path, block_map, &[])
+}
+
+/// Sponge v2 .schem with comparator block entities (`OutputSignal`), as
+/// WorldEdit and vanilla read them. Palette ids are varints (ids >= 128
+/// take two bytes). Returns the map minimum.
+pub fn write_schem_full(
+    path: &std::path::Path,
+    block_map: &HashMap<Pos3, String>,
+    comparators: &[(Pos3, u8)],
+) -> Result<Pos3> {
     let min_x = block_map.keys().map(|p| p.x).min().unwrap();
     let min_y = block_map.keys().map(|p| p.y).min().unwrap();
     let min_z = block_map.keys().map(|p| p.z).min().unwrap();
@@ -268,29 +279,43 @@ fn write_schem_blocks(path: &std::path::Path, block_map: &HashMap<Pos3, String>)
     let length = (max_z - min_z + 1) as i16;
 
     // build palette
+    // palette in sorted order: the file is a pure function of the map
     let mut palette: HashMap<String, i32> = HashMap::new();
     palette.insert("minecraft:air".into(), 0);
     let mut next_id: i32 = 1;
-
-    for block in block_map.values() {
+    let mut names: Vec<&String> = block_map.values().collect();
+    names.sort();
+    names.dedup();
+    for block in names {
         if !palette.contains_key(block) {
             palette.insert(block.clone(), next_id);
             next_id += 1;
         }
     }
 
-    // build block data array
+    // palette id per cell, then varint-encoded in index order
+    // (sponge schematic index: (y * length + z) * width + x)
     let volume = (width as usize) * (height as usize) * (length as usize);
-    let mut block_data = vec![0u8; volume];
-
+    let mut ids = vec![0u32; volume];
     for (pos, block) in block_map {
         let rx = (pos.x - min_x) as usize;
         let ry = (pos.y - min_y) as usize;
         let rz = (pos.z - min_z) as usize;
-        // sponge schematic index: (y * length + z) * width + x
         let idx = (ry * length as usize + rz) * width as usize + rx;
         if idx < volume {
-            block_data[idx] = *palette.get(block).unwrap_or(&0) as u8;
+            ids[idx] = *palette.get(block).unwrap_or(&0) as u32;
+        }
+    }
+    let mut block_data: Vec<u8> = Vec::with_capacity(volume);
+    for mut v in ids {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                block_data.push(b);
+                break;
+            }
+            block_data.push(b | 0x80);
         }
     }
 
@@ -310,7 +335,20 @@ fn write_schem_blocks(path: &std::path::Path, block_map: &HashMap<Pos3, String>)
     nbt_data.insert("Palette".into(), fastnbt::Value::Compound(palette_nbt));
     nbt_data.insert("PaletteMax".into(), fastnbt::Value::Int(next_id));
     // MCHPRS's loader indexes this key unconditionally
-    nbt_data.insert("BlockEntities".into(), fastnbt::Value::List(vec![]));
+    let bes: Vec<fastnbt::Value> = comparators
+        .iter()
+        .map(|(p, out)| {
+            let mut m: HashMap<String, fastnbt::Value> = HashMap::new();
+            m.insert("Id".into(), fastnbt::Value::String("minecraft:comparator".into()));
+            m.insert(
+                "Pos".into(),
+                fastnbt::Value::IntArray(fastnbt::IntArray::new(vec![p.x - min_x, p.y - min_y, p.z - min_z])),
+            );
+            m.insert("OutputSignal".into(), fastnbt::Value::Int(*out as i32));
+            fastnbt::Value::Compound(m)
+        })
+        .collect();
+    nbt_data.insert("BlockEntities".into(), fastnbt::Value::List(bes));
     nbt_data.insert(
         "BlockData".into(),
         fastnbt::Value::ByteArray(fastnbt::ByteArray::new(

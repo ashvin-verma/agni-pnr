@@ -1,6 +1,7 @@
 pub mod clocked;
 pub mod hold;
 pub mod timing;
+pub mod burnout;
 pub mod lockstep;
 pub mod cpu_harness;
 pub mod cpu_program;
@@ -8,6 +9,8 @@ pub mod fault;
 pub mod mc;
 #[cfg(test)]
 mod prim_tests;
+#[cfg(test)]
+mod vanilla_tests;
 pub mod rcon;
 pub mod redstone;
 pub mod wishbone_harness;

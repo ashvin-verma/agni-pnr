@@ -337,3 +337,76 @@ impl Graph {
         Ok(Some((reach.iter().map(|&t| lo[t]).min().unwrap(), reach.iter().map(|&t| hi[t]).max().unwrap())))
     }
 }
+
+impl Graph {
+    /// Node of the block at `p` (wires: their dust component).
+    pub fn node_at(&self, p: Pos3) -> Option<usize> {
+        self.node_of.get(&(p.x, p.y, p.z)).copied()
+    }
+
+    pub fn n_nodes(&self) -> usize {
+        self.delay.len()
+    }
+
+    /// Every path delay (rt, including each entered node's own delay) from
+    /// the block at `from` to every node, below `cap`: one bitset of
+    /// `cap.div_ceil(64)` words per node. Cycles reachable from `from` are
+    /// cut at their DFS back edge: in a cell they come from the conservative
+    /// side-dust weak-power edge (a torch's output dust "feeding" its own
+    /// attach block), not from real feedback (latches feed back through
+    /// locks, which are not edges).
+    pub fn delay_sets(&self, from: Pos3, cap: usize) -> Option<Vec<Vec<u64>>> {
+        let s = self.node_at(from)?;
+        let words = cap.div_ceil(64);
+        let n = self.delay.len();
+        // iterative DFS: postorder, back edges dropped
+        let mut state = vec![0u8; n];
+        let mut post = Vec::new();
+        let mut tree: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut st = vec![(s, 0usize)];
+        state[s] = 1;
+        while let Some((u, k)) = st.pop() {
+            if k < self.succ[u].len() {
+                st.push((u, k + 1));
+                let v = self.succ[u][k];
+                match state[v] {
+                    0 => {
+                        state[v] = 1;
+                        tree[u].push(v);
+                        st.push((v, 0));
+                    }
+                    2 => tree[u].push(v), // forward / cross edge: keep
+                    _ => {}               // back edge: cycle, drop
+                }
+            } else {
+                state[u] = 2;
+                post.push(u);
+            }
+        }
+        let mut set = vec![vec![0u64; words]; n];
+        let d0 = self.delay[s].max(0) as usize;
+        if d0 < cap {
+            set[s][d0 / 64] |= 1 << (d0 % 64);
+        }
+        for &u in post.iter().rev() {
+            if set[u].iter().all(|&x| x == 0) {
+                continue;
+            }
+            let src = set[u].clone();
+            for &v in &tree[u] {
+                let d = self.delay[v].max(0) as usize;
+                for (w, &x) in src.iter().enumerate() {
+                    let mut x = x;
+                    while x != 0 {
+                        let t = w * 64 + x.trailing_zeros() as usize + d;
+                        x &= x - 1;
+                        if t < cap {
+                            set[v][t / 64] |= 1 << (t % 64);
+                        }
+                    }
+                }
+            }
+        }
+        Some(set)
+    }
+}

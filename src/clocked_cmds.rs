@@ -247,6 +247,52 @@ pub fn hold_signoff(
 }
 
 /// Hold violations fail sign-off: no clock period can fix them.
+/// VAN.BURN.1 static bound at the run's real clock (period, high, input
+/// apply delay): printed only; it ignores logical masking (see BurnDyn).
+pub(crate) fn burn_check(
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    rt: &router::RoutingResult,
+    period: u32,
+    high: u32,
+    apply: u32,
+) -> Result<()> {
+    let b = sim::burnout::analyze(nl, lib, pl, rt, sim::burnout::BurnCfg { period: Some(period), high, apply });
+    println!("{} (period {} high {} apply {})", b.line(), period, high, apply);
+    Ok(())
+}
+
+/// VAN.BURN.1 per-cycle bound over the run's actual toggles (`BurnDyn`).
+pub(crate) fn burn_dynamic(d: &sim::burnout::BurnDyn) -> Result<()> {
+    let r = d.report();
+    println!("{} over {} cycles (per-cycle, value-aware)", r.line().replacen("bound", "bound (workload)", 1), d.cycles);
+    for h in r.violations.iter().take(5) {
+        println!("  VAN.BURN.1 workload: cell {} {} torch {:?}: {} slots in 30 rt", h.cell, h.cell_type, h.torch, h.slots);
+    }
+    // Report only: on pico_soc the per-cycle bound equals the static one
+    // (each torch's small fan-in cone fully toggles in some cycle, and the
+    // slots come from path-delay multiplicity, not from values), while
+    // the measured maximum is 2 turn-offs per 30 rt. VAN.BURN.2 decides.
+    Ok(())
+}
+
+/// VAN.BURN.2: measured burnouts (interpreted engine only; redpiler does
+/// not expose torch ticks).
+pub(crate) fn burn_measured(mon: &sim::burnout::TorchMonitor, interp: bool) -> Result<()> {
+    if !interp {
+        if crate::drc::vanilla_rules() {
+            println!("VAN.BURN.2 not measured: redpiler hides torches; torch burnout is UNVERIFIED for vanilla (rerun with --backend interp)");
+        }
+        return Ok(());
+    }
+    println!("{}", mon.line("clocked run, interpreted engine"));
+    if mon.burnouts > 0 {
+        anyhow::bail!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mon.burnouts);
+    }
+    Ok(())
+}
+
 pub(crate) fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> {
     if h.violating.is_empty() {
         return Ok(());
@@ -409,6 +455,7 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         "clock: period={} rt high={} rt in_lead={} rt",
         period, high, in_lead
     );
+    burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, period.saturating_sub(in_lead))?;
 
     let backend = parse_backend(&a.clk.backend)?;
     if let Some(secs) = a.bench_secs {
@@ -533,6 +580,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         "clock: period={} rt high={} rt apply_delay={} rt",
         period, high, apply
     );
+    burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply)?;
     if let Some(hex) = &a.wb_program {
         return run_wb_mc(a, prep, &hold, hex, cfg, apply);
     }

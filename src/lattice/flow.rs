@@ -357,7 +357,7 @@ impl FlowResult {
             failed_nets: if self.pf.converged { 0 } else { self.pf.failed.len().max(1) },
             critical_path_ticks: 0,
         };
-        (pl, crate::router::RoutingResult { wires, repeaters, stats, violations: vec![] })
+        (pl, crate::router::RoutingResult { wires, repeaters, stats, violations: vec![], analog: vec![] })
     }
 
     /// Write `.schem` + `.ports.json` for McSim; returns the schem origin.

@@ -621,3 +621,36 @@ Any number of tier macros per design (register files and ROMs). Design note and 
   this branch (with `AGNI_MEM_MACRO=1`; without it the register file silently became 1x1x1 placeholders).
 - Open: small designs export gpl at spacing 8 but route at 4 (positions rescaled, legalizer moves macros);
   greedy macro slots, not a packer; pico_sa period bound by resetn input paths and clock skew.
+
+## Vanilla Minecraft as the main target (2026-12-03, branch vanilla-compat)
+
+The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules and open risks:
+`docs/vanilla_compat.md`; rule class `VAN`/`ANA` in `docs/rule_deck.md`.
+
+- **Switch:** `drc::vanilla_rules()`, ON by default; `AGNI_VANILLA=0` opts out (experiments
+  only). design.yaml key: `signoff.vanilla_rules`.
+- **Sign-off simulates the vanilla deliverable.** `McSim::load` settles the raw export in MCHPRS,
+  writes `<stem>.vanilla.schem`, and simulates that file loaded unprimed, as a vanilla paste
+  behaves. The settled file holds every block state, comparator `OutputSignal` and levers on
+  the pads. A plain export loaded unprimed fails: counter4 3/11, xor 3/4. `McSim::load_primed`
+  is the old load.
+- `export-vanilla -n X.json -o X.schem` writes `X.schem`, `X.ports.json` and
+  `X.forceload.mcfunction`. pico_soc spans 19,182 chunks. `build` also writes
+  `<out>.vanilla.schem`.
+- **Exporter:** palette ids are now varints (they were raw bytes, and 128+ states would corrupt
+  the file). The palette is sorted. Block entities are written.
+- **DRC rules, all free in QoR** (suite and pico_soc route bit-identically):
+  - HARD: VAN.SUP.2, VAN.STACK.1, VAN.BLK.1, VAN.PRI.1, ANA.*. All are 0 today.
+  - PRACTICE: VAN.PRI.2 and VAN.BURN.1. VAN.BURN.1 is a static burnout bound: 4,361 of
+    28,614 pico_soc torches exceed it.
+  - INFO: VAN.CHUNK.1.
+- **Torch burnout** (vanilla: 8 turn-offs in 30 rt):
+  - The static and per-cycle bounds (`sim::burnout`) are too loose to sign off. The per-cycle
+    bound equals the static one on pico_soc.
+  - The measurement decides: VAN.BURN.2, the vanilla rule applied to MCHPRS torch turn-offs. It
+    is interpreted engine only.
+  - pico_soc measured max 2 turn-offs per 30 rt; the suite max 4.
+  - Redpiler runs print `VAN.BURN.2 not measured ... UNVERIFIED`.
+- **Analog nets:** `(* agni_analog = L *)` on a wire. The router uses no repeater and keeps
+  the strength budget to the sink. `RoutingResult.analog` predicts each sink strength. Test:
+  predicted 3, MCHPRS 3.

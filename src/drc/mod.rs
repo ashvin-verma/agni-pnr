@@ -76,6 +76,11 @@ pub type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 pub enum Cat {
     Drc,
     Erc,
+    /// vanilla-parity rules: behaviour that differs between MCHPRS and
+    /// vanilla Minecraft (docs/vanilla_compat.md)
+    Van,
+    /// analog nets (`Netlist::analog_nets`)
+    Ana,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -136,10 +141,59 @@ pub const RULES: &[RuleInfo] = &[
     rule!("ERC.LOOP.1", Erc, Hard, "repeater inside a same-net feedback loop within its own branch (self-latch)"),
     rule!("ERC.LOOP.3", Erc, Hard, "repeater inside a feedback loop closed through a cell's own wires behind the net's pin"),
     rule!("ERC.LOOP.2", Erc, Hard, "repeater inside a same-net feedback loop closed by another branch (cross-branch bypass)"),
+    rule!("VAN.SUP.2", Van, Hard, "wall torch whose attach block is not solid (vanilla pops it; MCHPRS ignores)"),
+    rule!("VAN.STACK.1", Van, Hard, "dust directly on dust, any nets (conducts in MCHPRS; unsupported in vanilla)"),
+    rule!("VAN.BLK.1", Van, Hard, "block outside the vanilla-parity palette (pistons, observers, containers, cauldrons, ...)"),
+    rule!("VAN.BURN.1", Van, Practice, "torch may turn off >= 8 times in 30 rt (vanilla burnout; static all-sources event-slot bound, a screen; sign-off uses the per-cycle bound and measurement)"),
+    rule!("VAN.PRI.1", Van, Hard, "diode faces a diode that faces back at it (tick priority differs: MCHPRS Highest, vanilla not prioritized)"),
+    rule!("VAN.PRI.2", Van, Practice, "lock race tied on tick priority (lock and locked repeater both face a diode): order then depends on update order, which differs from vanilla"),
+    rule!("VAN.CHUNK.1", Van, Info, "16x16 chunks the build spans: all must be force-loaded in vanilla (count = chunks)"),
+    rule!("ANA.REP.1", Ana, Hard, "repeater or comparator on an analog net (strength regenerated, value lost)"),
+    rule!("ANA.LEN.1", Ana, Hard, "analog sink loses more strength than the net's dust budget"),
+    rule!("ANA.STR.1", Ana, Hard, "analog sink strength differs from the router's tree prediction (merge or shortcut)"),
 ];
+
+/// Blocks whose behaviour is the same in MCHPRS rev 8734f72 and vanilla Java
+/// Edition for everything the compiler relies on (docs/vanilla_compat.md).
+/// Anything else in a cell or macro is flagged by VAN.BLK.1.
+pub const VANILLA_PALETTE: &[&str] = &[
+    "minecraft:air",
+    "minecraft:stone",
+    "minecraft:sandstone",
+    "minecraft:redstone_wire",
+    "minecraft:repeater",
+    "minecraft:comparator",
+    "minecraft:redstone_torch",
+    "minecraft:redstone_wall_torch",
+    "minecraft:lever",
+    "minecraft:redstone_block",
+    "minecraft:glass",
+];
+
+pub fn vanilla_block(s: &str) -> bool {
+    let name = s.split('[').next().unwrap_or(s);
+    VANILLA_PALETTE.contains(&name)
+}
 
 pub fn rule_info(id: &str) -> Option<&'static RuleInfo> {
     RULES.iter().find(|r| r.id == id)
+}
+
+/// Vanilla rules (config key `signoff.vanilla_rules`, default ON; env
+/// `AGNI_VANILLA=0` opts out, for experiments only). On: every simulation
+/// runs the settled vanilla deliverable loaded without priming
+/// (`McSim::load`), the per-cycle (workload) torch burnout bound fails
+/// sign-off, and `build` also writes `<out>.vanilla.schem`. The static
+/// all-sources burnout bound is PRACTICE either way (it ignores logical
+/// masking: 14% of pico_soc's torches exceed it, MCHPRS measures at most 2
+/// turn-offs per 30 rt).
+pub fn vanilla_rules() -> bool {
+    std::env::var("AGNI_VANILLA").map_or(true, |v| v != "0")
+}
+
+/// Effective class of a rule (strict vanilla mode promotes VAN.BURN.1).
+pub fn class_of(r: &RuleInfo) -> Class {
+    r.class
 }
 
 // ---------------------------------------------------------------- blocks
@@ -281,6 +335,8 @@ pub struct Layout {
     pub hazard_owner: FxMap<Pos3, u32>,
     /// violations discovered while assembling (overlaps)
     pre: Vec<(&'static str, Pos3, String)>,
+    /// analog nets: net -> (dust budget, router-predicted sink strengths)
+    pub analog: FxMap<u32, (i32, Vec<(Pos3, i32)>)>,
     next_internal: u32,
 }
 
@@ -400,6 +456,9 @@ impl Layout {
             let dc = match b {
                 Placed::Cell { cell, block } => {
                     let blk = *cache.entry(block).or_insert_with(|| Blk::from_block_string(block));
+                    if !vanilla_block(block) {
+                        lay.pre.push(("VAN.BLK.1", *p, format!("cell {} uses {block}", netlist.cells[*cell].name)));
+                    }
                     if let Some(&net) = owner.get(p) {
                         let ok = lay.pins.get(p).map_or(false, |pin| pin.net == net);
                         if !ok {
@@ -501,6 +560,11 @@ impl Layout {
                     }
                 }
             }
+        }
+        for (&n, a) in &netlist.analog_nets {
+            let pred: Vec<(Pos3, i32)> =
+                routing.analog.iter().filter(|x| x.net == n).map(|x| (x.sink, x.strength)).collect();
+            lay.analog.insert(n, (a.max_len, pred));
         }
         lay.finalize();
         lay
@@ -944,7 +1008,7 @@ impl Report {
     pub fn hard(&self) -> usize {
         self.counts
             .iter()
-            .filter(|(r, _)| rule_info(r).map_or(true, |i| i.class == Class::Hard))
+            .filter(|(r, _)| rule_info(r).map_or(true, |i| class_of(i) == Class::Hard))
             .map(|(_, n)| n)
             .sum()
     }
@@ -962,8 +1026,13 @@ impl Report {
             s += &format!(
                 "  {:<23} {:<4} {:<9} {:>7}  {}\n",
                 r.id,
-                if r.cat == Cat::Drc { "DRC" } else { "ERC" },
-                match r.class {
+                match r.cat {
+                    Cat::Drc => "DRC",
+                    Cat::Erc => "ERC",
+                    Cat::Van => "VAN",
+                    Cat::Ana => "ANA",
+                },
+                match class_of(r) {
                     Class::Hard => "HARD",
                     Class::Practice => "PRACTICE",
                     Class::Info => "INFO",
@@ -1072,6 +1141,34 @@ fn check_support(lay: &Layout, elems: &[Pos3], rep: &mut Report) {
             rep.add("DRC.SUP.1", p, || {
                 format!("{:?} ({}) rests on {:?}", b, fmt_key(lay.key(p)), lay.blk(down(p)))
             });
+        }
+        if b == Blk::Wire && lay.blk(down(p)) == Blk::Wire {
+            rep.add("VAN.STACK.1", p, || {
+                format!("wire ({}) on wire ({})", fmt_key(lay.key(p)), fmt_key(lay.key(down(p))))
+            });
+        }
+        let diode_dir = |q: Pos3| match lay.blk(q) {
+            Blk::Repeater(g) | Blk::Comparator(g) => Some(g),
+            _ => None,
+        };
+        if let Some(f) = diode_dir(p) {
+            let front = step(p, opp(f));
+            if let Some(g) = diode_dir(front) {
+                if g == opp(f) {
+                    rep.add("VAN.PRI.1", p, || format!("{:?} and {:?} at {:?} face each other", b, lay.blk(front), front));
+                } else if g != f && matches!(lay.blk(p), Blk::Repeater(_)) && matches!(lay.blk(front), Blk::Repeater(_)) {
+                    // p locks `front`; tie if front also faces a (non-head-on) diode
+                    if diode_dir(step(front, opp(g))).map_or(false, |h| h != opp(g)) {
+                        rep.add("VAN.PRI.2", p, || format!("lock {:?} -> {:?}: both Highest priority", p, front));
+                    }
+                }
+            }
+        }
+        if let Blk::WallTorch(f) = b {
+            let a = step(p, opp(f));
+            if !lay.solid(a) {
+                rep.add("VAN.SUP.2", p, || format!("wall torch attached to {:?}", lay.blk(a)));
+            }
         }
     }
 }
@@ -1352,6 +1449,27 @@ fn check_nets(lay: &Layout, rep: &mut Report) {
                 });
             }
         }
+        // ---- analog nets: no diode, budget, exact prediction
+        if let Some((max_len, pred)) = lay.analog.get(&spec.net) {
+            for &p in &mem[..n_routed] {
+                if lay.blk(p).is_diode() {
+                    rep.add("ANA.REP.1", p, || format!("net {}: {:?} on an analog net", spec.net, lay.blk(p)));
+                }
+            }
+            let drive = spec.driver.map_or(15, |d| d.1);
+            for &(sp, _) in &spec.sinks {
+                let got = idx.get(&sp).map_or(0, |&i| val[i as usize]);
+                if drive - got > *max_len {
+                    rep.add("ANA.LEN.1", sp, || format!("net {}: arrives at {got} from {drive}, budget {max_len}", spec.net));
+                }
+                match pred.iter().find(|x| x.0 == sp) {
+                    Some(&(_, want)) if want == got => {}
+                    other => rep.add("ANA.STR.1", sp, || {
+                        format!("net {}: propagation gives {got}, router predicted {:?}", spec.net, other.map(|x| x.1))
+                    }),
+                }
+            }
+        }
         // ---- latch: repeater in a non-trivial SCC
         if mem.iter().any(|p| lay.blk(*p).is_diode()) {
             let comp = tarjan(&adj);
@@ -1494,5 +1612,53 @@ pub fn run_flow(
             }
         }
     }
-    check(&lay, &opts)
+    let mut rep = check(&lay, &opts);
+    vanilla_extras(&lay, netlist, celllib, placement, routing, &mut rep);
+    rep
+}
+
+/// VAN.CHUNK.1 (INFO) and VAN.BURN.1 (static bound, one input change and
+/// clock edges far apart: the settle-per-vector use; the clocked commands
+/// repeat it at the real period).
+fn vanilla_extras(
+    lay: &Layout,
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    placement: &Placement,
+    routing: &RoutingResult,
+    rep: &mut Report,
+) {
+    let (mut lo, mut hi) = (Pos3::new(i32::MAX, 0, i32::MAX), Pos3::new(i32::MIN, 0, i32::MIN));
+    for p in lay.cells.keys() {
+        lo = Pos3::new(lo.x.min(p.x), 0, lo.z.min(p.z));
+        hi = Pos3::new(hi.x.max(p.x), 0, hi.z.max(p.z));
+    }
+    if lo.x <= hi.x {
+        let (cx, cz) = ((hi.x - lo.x) / 16 + 2, (hi.z - lo.z) / 16 + 2);
+        rep.counts.insert("VAN.CHUNK.1", (cx * cz) as usize);
+        rep.examples.push(Violation {
+            rule: "VAN.CHUNK.1",
+            pos: lo,
+            msg: format!(
+                "{}x{} blocks span up to {}x{} chunks: force-load them all (export-vanilla writes the commands)",
+                hi.x - lo.x + 1,
+                hi.z - lo.z + 1,
+                cx,
+                cz
+            ),
+        });
+    }
+    let b = crate::sim::burnout::analyze(
+        netlist,
+        celllib,
+        placement,
+        routing,
+        crate::sim::burnout::BurnCfg { period: None, high: 0, apply: 0 },
+    );
+    for h in &b.violations {
+        rep.add("VAN.BURN.1", h.torch, || {
+            format!("cell {} {}: {} event slots in 30 rt (bound {} turn-offs)", h.cell, h.cell_type, h.slots, h.slots.div_ceil(2))
+        });
+    }
+    println!("{}", b.line());
 }

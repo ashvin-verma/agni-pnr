@@ -60,7 +60,7 @@ fn sweep(def: &CellDef, inputs: &[&str], output: &str, f: &dyn Fn(u8) -> bool, s
                 }
             }
         }
-        let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new() };
+        let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new(), now: 0, burn: Default::default() };
         sim.settle(128);
         let nm = 1u8 << n;
         let mut cur = 0u8;
