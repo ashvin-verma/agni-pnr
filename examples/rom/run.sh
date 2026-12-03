@@ -2,7 +2,7 @@
 # ROM examples: contents, RTL vectors (<design>.tv), synthesis with ROMs kept
 # as unmapped $mem_v2 cells (agni-pnr lowers them to the ROM macro; memories
 # with a write port are mapped to flops as usual).
-# Usage: run.sh romseq|mac|rom2|pico_soc|pico_sa|pico_tsa4|pico_tsa8   (yosys, iverilog, vvp, python in PATH)
+# Usage: run.sh romseq|mac|rom2|pico_soc|pico_sa|pico_tsa4|pico_tsa8|rombank16|rombank32   (yosys, iverilog, vvp, python in PATH)
 # pico_soc / pico_sa need the picorv32 RTL: PICORV32_V=<path>/picorv32.v
 # (unmodified, github.com/YosysHQ/picorv32; the same file as examples/picorv32).
 # RF=1: also keep the CPU register file as a $mem_v2 (for the register-file
@@ -12,6 +12,7 @@ cd "$(dirname "$0")"
 D=$1
 PY=python3; command -v $PY >/dev/null 2>&1 || PY=python
 $PY gen_hex.py
+case $1 in rombank*) $PY gen_rombank.py $(( ${1#rombank} / 4 )) ;; esac
 SRC=$D.v
 case $D in
   pico_soc) $PY pico_prog.py; SRC="$D.v ${PICORV32_V:?set PICORV32_V to picorv32.v}" ;;
