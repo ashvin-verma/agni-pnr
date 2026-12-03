@@ -54,7 +54,7 @@ test:
 | section | contents |
 |---|---|
 | `design` | `top`, `netlist`, `verilog` and `synth_script` (provenance), `clock` |
-| `synthesis` | `dff` (auto / fall / classic), `cells.xor`, `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
+| `synthesis` | `dff` (auto / fall / classic / pulse), `cells.xor`, `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
 | `flow` | `large_nets` (the size gate, 500) |
 | `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache`, `rom_mux` (2-D ROM words per row, log2; auto) |
@@ -113,7 +113,7 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 
 | env var | key | value |
 |---|---|---|
-| `AGNI_DFF` | `synthesis.dff` | fall, classic, auto |
+| `AGNI_DFF` | `synthesis.dff` | fall, classic, auto, pulse |
 | `AGNI_CELL_XOR` | `synthesis.cells.xor` | cmp, std |
 | `AGNI_CELL_MUX` | `synthesis.cells.mux` | cmp, std |
 | `AGNI_MEM_MACRO` | `synthesis.memories.regfile` | 1 -> macro, 0 -> none |

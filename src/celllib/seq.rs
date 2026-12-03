@@ -229,3 +229,140 @@ pub(super) fn dff_fall() -> CellDef {
         blocks,
     }
 }
+
+/// Delay of the pulse generator's repeater in the pulsed-latch flops: the
+/// latch is open for `PULSE_REP_DELAY - 1` rt (2) after C rises.
+pub const PULSE_REP_DELAY: u32 = 3;
+/// Pulsed-latch capture window relative to C rising at the C pin, padding
+/// repeaters at delay 1 (MCHPRS, `pulse_capture_window`): a D/E change at
+/// or before -PULSE_SETUP is captured, one at or after PULSE_HOLD is not.
+/// A pad of p rt moves both p rt earlier (setup + p, hold - p).
+/// Measured: D is captured up to 0 and not from +1 (setup 2 and hold 2
+/// keep 2 and 1 rt of margin); E (it acts through its torch) up to -2
+/// (rising) / -1 (falling) and not from 0, hence E setup 3.
+pub const PULSE_SETUP: i32 = 2;
+pub const PULSE_SETUP_E: i32 = 3;
+pub const PULSE_HOLD: i32 = 2;
+/// Shortest C high and low time the pulse generator needs (`pulse_min_widths`).
+pub const PULSE_MIN_HALF: i32 = 6;
+
+/// Pulse generator + lock repeater shared by `dff_pulse` and `dffe_pulse`:
+/// C pin at (4,0,0), lock repeater L at (1,0,3) facing into the side of the
+/// latch S at (0,0,3). The lock line (dust z3, x2..4) is NOT C (torch (2,0,2)
+/// on the solid (2,0,1) that the C spur points into) OR C delayed by the
+/// repeater (4,0,2). C rises at 0: torch off at 1, delayed C on at d, so the
+/// lock line is low for [1, d) and S is open for [2, d+1). On the fall the
+/// torch relights at +1 before delayed C drops at +d: no second pulse.
+fn pulse_gen(d: u32) -> Vec<BlockPlacement> {
+    vec![
+        wire_at(4, 0, 0),
+        wire_at(4, 0, 1),
+        wire_at(3, 0, 1),
+        solid_at(2, 0, 1),
+        torch_south_at(2, 0, 2),
+        BlockPlacement {
+            pos: Pos3::new(4, 0, 2),
+            block: format!("minecraft:repeater[facing=north,delay={},locked=false,powered=false]", d),
+        },
+        wire_at(4, 0, 3),
+        wire_at(3, 0, 3),
+        wire_at(2, 0, 3),
+        lock_rep_from_east(1, 3),
+    ]
+}
+
+/// Hold-padding repeaters of the pulsed-latch flops, per capture pin:
+/// cell-relative positions. Built at delay 1; `pad` (0..=6 rt) is spread
+/// over the two after routing (`sim::hold::pad_pulse`, exporter).
+pub const PULSE_PADS: [(&str, [(i32, i32, i32); 2]); 2] = [("D", [(0, 0, 1), (0, 0, 2)]), ("E", [(8, 0, 1), (8, 0, 2)])];
+pub const PULSE_PAD_MAX: u32 = 6;
+
+/// Delays of the two padding repeaters for `pad` extra rt.
+pub fn pad_delays(pad: u32) -> [u32; 2] {
+    let p = pad.min(PULSE_PAD_MAX);
+    [1 + p.min(3), 1 + p.saturating_sub(3)]
+}
+
+fn rep_n(x: i32, z: i32) -> BlockPlacement {
+    BlockPlacement {
+        pos: Pos3::new(x, 0, z),
+        block: "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]".into(),
+    }
+}
+
+/// The latch S (delay 1) on lane x0: D pin (0,0,0), two padding repeaters,
+/// S (0,0,3), Q (0,0,4).
+fn pulse_latch_lane() -> Vec<BlockPlacement> {
+    vec![
+        wire_at(0, 0, 0),
+        rep_n(0, 1),
+        rep_n(0, 2),
+        BlockPlacement {
+            pos: Pos3::new(0, 0, 3),
+            block: "minecraft:repeater[facing=north,delay=1,locked=false,powered=false]".into(),
+        },
+        wire_at(0, 0, 4),
+    ]
+}
+
+/// Pulsed-latch `$_DFF_P_` (`AGNI_DFF=pulse`): one repeater-lock latch S
+/// plus its own pulse generator (docs/primitives.md, docs/cell_lib.md).
+/// Captures D in the pulse after C rises and launches Q at once (clk->Q 3);
+/// it is transparent while open, so hold is positive (a change of D must
+/// reach S after the pulse ends). 5 x 5 instead of 6 x 7.
+pub(super) fn dff_pulse() -> CellDef {
+    dff_pulse_d(PULSE_REP_DELAY)
+}
+
+pub(super) fn dff_pulse_d(d: u32) -> CellDef {
+    let mut blocks = pulse_gen(d);
+    blocks.extend(pulse_latch_lane());
+    CellDef {
+        name: "$_DFF_P_".into(),
+        width: 5,
+        height: 2,
+        depth: 5,
+        delay_ticks: 3,
+        ports: vec![in_port("D", 0, 0), in_port("C", 4, 0), out_port("Q", 0, 4)],
+        blocks,
+    }
+}
+
+/// Pulsed-latch `$_DFFE_PP_`: `dff_pulse` with a third lock source, NOT E:
+/// E pin (8,0,0), two padding repeaters, a spur pointing west into the
+/// solid (6,0,3), whose torch (5,0,3) drives the lock line end (4,0,3).
+/// With E low the latch never opens. 9 x 5 instead of 9 x 10.
+pub(super) fn dffe_pulse() -> CellDef {
+    dffe_pulse_d(PULSE_REP_DELAY)
+}
+
+pub(super) fn dffe_pulse_d(d: u32) -> CellDef {
+    let mut blocks = pulse_gen(d);
+    blocks.extend(pulse_latch_lane());
+    blocks.extend([
+        wire_at(8, 0, 0),
+        rep_n(8, 1),
+        rep_n(8, 2),
+        wire_at(8, 0, 3),
+        wire_at(7, 0, 3),
+        solid_at(6, 0, 3),
+        BlockPlacement {
+            pos: Pos3::new(5, 0, 3),
+            block: "minecraft:redstone_wall_torch[facing=west,lit=true]".into(),
+        },
+    ]);
+    CellDef {
+        name: "$_DFFE_PP_".into(),
+        width: 9,
+        height: 2,
+        depth: 5,
+        delay_ticks: 3,
+        ports: vec![
+            in_port("D", 0, 0),
+            in_port("C", 4, 0),
+            in_port("E", 8, 0),
+            out_port("Q", 0, 4),
+        ],
+        blocks,
+    }
+}

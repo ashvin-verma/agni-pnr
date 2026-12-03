@@ -124,6 +124,9 @@ pub struct CellLibrary {
     pub cells: HashMap<String, CellDef>,
     /// `$_DFF_P_` and `$_DFFE_PP_` launch Q on the falling clock edge
     pub dff_fall: bool,
+    /// `$_DFF_P_` and `$_DFFE_PP_` are pulsed latches (`AGNI_DFF=pulse`):
+    /// capture in a 2-rt pulse after C rises, Q launches on the rise
+    pub dff_pulse: bool,
     /// generated hard macros (`AGNI_MEM_MACRO=1`), by cell type: their
     /// timing (sequential: every input is captured on C's rise, outputs
     /// launch after the fall) and internal layout
@@ -137,8 +140,10 @@ impl CellLibrary {
         use crate::config::{CellVariant, DffMode};
         let s = &crate::config::get().synthesis;
         let mut lib = Self::with_alternates(s.cells.xor == CellVariant::Cmp, s.cells.mux == CellVariant::Cmp);
-        if s.dff == DffMode::Fall {
-            lib.use_dff_fall();
+        match s.dff {
+            DffMode::Fall => lib.use_dff_fall(),
+            DffMode::Pulse => lib.use_dff_pulse(),
+            DffMode::Auto | DffMode::Classic => {}
         }
         lib
     }
@@ -158,8 +163,8 @@ impl CellLibrary {
         // ROM macros register their address in falling-launch flops, so the
         // design's flops must launch on the fall too
         if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_ROM_")) && !lib.dff_fall {
-            if dff == DffMode::Classic {
-                panic!("ROM macros need the falling-launch flops (synthesis.dff = classic was given)");
+            if matches!(dff, DffMode::Classic | DffMode::Pulse) {
+                panic!("ROM macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
             }
             lib.use_dff_fall();
         }
@@ -218,7 +223,10 @@ impl CellLibrary {
         let timing = mem::measured(abits, bits, tier).unwrap_or_else(|| {
             panic!("{} (tier {}): no MCHPRS timing proof for this shape (see celllib/mem_tests.rs)", t, tier)
         });
-        if !self.dff_fall {
+        // pulsed latches launch on the rise: the macro's input hold (25 rt
+        // + guard after its C) is then met only by min-delay padding, which
+        // the hold sign-off checks like any other pair
+        if !self.dff_fall && !self.dff_pulse {
             panic!("{}: the register-file macro needs the falling-launch flops (large design or AGNI_DFF=fall)", t);
         }
         let (mut def, meta) = mem::regfile(&mem::RfSpec { abits, bits, delay_reps: 3, tier });
@@ -260,6 +268,12 @@ impl CellLibrary {
             );
         }
         if t.contains("DFF") {
+            if self.dff_pulse {
+                return Some(vec![
+                    ("D".into(), seq::PULSE_SETUP, seq::PULSE_HOLD),
+                    ("E".into(), seq::PULSE_SETUP_E, seq::PULSE_HOLD),
+                ]);
+            }
             return Some(vec![("D".into(), 2, -1), ("E".into(), 2, -1)]);
         }
         None
@@ -268,6 +282,14 @@ impl CellLibrary {
     /// Shortest clock high time every macro in the library tolerates.
     pub fn macro_min_high(&self) -> i32 {
         self.macros.values().map(|m| m.timing.min_high).max().unwrap_or(0)
+    }
+
+    fn use_dff_pulse(&mut self) {
+        self.cells.insert("$_DFF_P_".into(), seq::dff_pulse());
+        self.cells.insert("$_DFFE_PP_".into(), seq::dffe_pulse());
+        self.dff_fall = false;
+        self.dff_pulse = true;
+        self.compute_port_models();
     }
 
     fn use_dff_fall(&mut self) {
@@ -281,6 +303,7 @@ impl CellLibrary {
         let mut lib = Self {
             cells: HashMap::new(),
             dff_fall: false,
+            dff_pulse: false,
             macros: HashMap::new(),
         };
         lib.register_builtins();

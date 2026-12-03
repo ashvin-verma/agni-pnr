@@ -66,7 +66,8 @@ section!(
 section!(
     /// Library choices made at netlist import.
     Synthesis {
-        /// flop cell: auto (falling-edge launch above `flow.large_nets`), fall, classic. AGNI_DFF
+        /// flop cell: auto (falling-edge launch above `flow.large_nets`), fall,
+        /// classic, pulse (pulsed latches, docs/cell_lib.md). AGNI_DFF
         dff: DffMode = DffMode::Auto,
         /// AGNI_CELL_XOR / AGNI_CELL_MUX
         cells: CellAlts = CellAlts::default(),
@@ -420,7 +421,7 @@ macro_rules! enum_kebab {
     };
 }
 
-enum_kebab!(DffMode { Auto = "auto", Fall = "fall", Classic = "classic" });
+enum_kebab!(DffMode { Auto = "auto", Fall = "fall", Classic = "classic", Pulse = "pulse" });
 enum_kebab!(CellVariant { Std = "std", Cmp = "cmp" });
 enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
@@ -484,7 +485,7 @@ pub const LARGE: &str = "flow.large_nets";
 
 static ENV: &[(&str, &str, Kind)] = &[
     // synthesis / library
-    ("AGNI_DFF", "synthesis.dff", Map(&[("fall", "\"fall\""), ("classic", "\"classic\""), ("auto", "\"auto\"")])),
+    ("AGNI_DFF", "synthesis.dff", Map(&[("fall", "\"fall\""), ("classic", "\"classic\""), ("auto", "\"auto\""), ("pulse", "\"pulse\"")])),
     ("AGNI_CELL_XOR", "synthesis.cells.xor", Map(&[("cmp", "\"cmp\""), ("std", "\"std\"")])),
     ("AGNI_CELL_MUX", "synthesis.cells.mux", Map(&[("cmp", "\"cmp\""), ("std", "\"std\"")])),
     ("AGNI_MEM_MACRO", "synthesis.memories.regfile", Map(&[("1", "\"macro\""), ("0", "\"none\"")])),

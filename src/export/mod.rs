@@ -100,8 +100,8 @@ pub enum Placed<'a> {
 
 /// Assemble the final block map exactly as `export_schem` writes it:
 /// cell blocks, then routed wires (never overwriting a cell block), then
-/// repeaters (overwriting), then a stone support under every wire/repeater
-/// whose support cell is empty and is not a staircase headroom cell.
+/// repeaters (overwriting), then a stone support under every wire/repeater/
+/// cell comparator whose support cell is empty and is not a staircase headroom cell.
 pub fn assemble_layout<'a>(
     netlist: &Netlist,
     celllib: &'a CellLibrary,
@@ -157,7 +157,12 @@ pub fn assemble_layout<'a>(
         .iter()
         .filter(|(_, b)| match b {
             Placed::Wire { .. } | Placed::Repeater { .. } => true,
-            Placed::Cell { block, .. } => block.contains("redstone_wire") || block.contains("repeater"),
+            // comparators too (AGNI_CELL_XOR/MUX=cmp): DRC.SUP.1, and vanilla
+            // pops an unsupported comparator. Macros already carry their own
+            // supports, so this only adds blocks under the comparator cells.
+            Placed::Cell { block, .. } => {
+                block.contains("redstone_wire") || block.contains("repeater") || block.contains("comparator")
+            }
             Placed::Support => false,
         })
         .map(|(p, _)| *p)
@@ -209,10 +214,11 @@ pub fn export_schem(
     placement: &Placement,
     routing: &RoutingResult,
 ) -> Result<Pos3> {
-    let block_map: HashMap<Pos3, String> = assemble_layout(netlist, celllib, placement, routing)
+    let mut block_map: HashMap<Pos3, String> = assemble_layout(netlist, celllib, placement, routing)
         .iter()
         .map(|(p, b)| (*p, placed_block_string(b, routing)))
         .collect();
+    apply_cell_pads(&mut block_map, netlist, placement, routing);
 
     if block_map.is_empty() {
         log::warn!("no blocks to export");
@@ -379,4 +385,33 @@ pub fn write_schem_full(
     );
 
     Ok(Pos3::new(min_x, min_y, min_z))
+}
+
+/// Pulsed-latch hold padding: set the delays of each padded flop's padding
+/// repeaters (`RoutingResult::cell_pad`, `celllib::seq::PULSE_PADS`).
+pub fn apply_cell_pads(
+    block_map: &mut HashMap<Pos3, String>,
+    netlist: &Netlist,
+    placement: &Placement,
+    routing: &RoutingResult,
+) {
+    for c in &netlist.cells {
+        let (Some(pad), Some(at)) = (routing.cell_pad.get(&c.id), placement.cell_positions.get(&c.id)) else {
+            continue;
+        };
+        for (k, (_, reps)) in crate::celllib::seq::PULSE_PADS.iter().enumerate() {
+            if pad[k] == 0 || (k == 1 && !c.cell_type.contains("DFFE")) {
+                continue;
+            }
+            let ds = crate::celllib::seq::pad_delays(pad[k]);
+            for (r, d) in reps.iter().zip(ds) {
+                let p = *at + Pos3::new(r.0, r.1, r.2);
+                if let Some(b) = block_map.get_mut(&p) {
+                    if b.contains("repeater") && b.contains("delay=1") {
+                        *b = b.replace("delay=1", &format!("delay={}", d));
+                    }
+                }
+            }
+        }
+    }
 }

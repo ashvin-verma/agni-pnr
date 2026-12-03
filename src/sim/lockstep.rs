@@ -850,10 +850,17 @@ impl StatePlan {
         let mut empty = 0usize;
         let mut ids: Vec<u32> = pins.cells.keys().copied().filter(|id| pins.is_dff(*id)).collect();
         ids.sort();
+        // Q launches `launch` rt after the clock rise (falling-launch flops,
+        // macros); pulsed latches (`synthesis.dff: pulse`) launch on the rise
+        // and only the macros on the fall (`StaReport::flop_launch`)
+        let launch_of = |ty: &str| -> i64 {
+            if lib.dff_pulse && !lib.macros.contains_key(ty) { 0 } else { launch as i64 }
+        };
         let window = |cell: u32, d: i64, empty: &mut usize| -> (i64, i64) {
             let ca = clk_arr.get(&cell).copied().unwrap_or(0) as i64;
-            let lo = ca + launch as i64 + d + g;
-            let hi = p + ca + launch as i64 - 1 - g;
+            let launch = launch_of(&pins.cells[&cell].1);
+            let lo = ca + launch + d + g;
+            let hi = p + ca + launch - 1 - g;
             if lo > hi {
                 *empty += 1;
                 let m = (lo + hi) / 2;

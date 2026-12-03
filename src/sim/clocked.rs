@@ -646,12 +646,48 @@ pub struct StaReport {
     /// longest register-file macro access after the fall (the clock low
     /// time must cover it even for unread outputs); 0 without macros
     pub macro_access: i32,
+    /// pulsed-latch flops (`AGNI_DFF=pulse`): flops launch on the rise and
+    /// only macro outputs launch `launch` rt later, on the fall. The three
+    /// fields above that start with reg2reg/clk2out/settle then cover the
+    /// flop-launched paths and these the macro-launched ones (NEG if none).
+    pub pulse: bool,
+    pub reg2reg_mac: i32,
+    pub clk2out_mac: i32,
+    pub settle_mac: i32,
 }
 
 impl StaReport {
-    /// Period floor from the clock pulse widths (falling-launch flops).
+    /// Period floor from the clock pulse widths (falling-launch flops,
+    /// macros; pulsed latches need C high and low long enough for their
+    /// pulse generator).
     fn pulse_floor(&self) -> i32 {
-        if self.launch > 0 { self.launch as i32 + MIN_LOW.max(self.macro_access) } else { 0 }
+        let p = if self.pulse { 2 * crate::celllib::seq::PULSE_MIN_HALF } else { 0 };
+        p.max(if self.launch > 0 { self.launch as i32 + MIN_LOW.max(self.macro_access) } else { 0 })
+    }
+    /// One line for pulsed-latch runs (after `launch` is set), else None.
+    pub fn pulse_line(&self) -> Option<String> {
+        self.pulse.then(|| {
+            format!(
+                "STA (pulsed latches): flops launch on the rise; macro-launched reg2reg {} clk2out {} settle {} (+ high {}); effective reg2reg {} settle {}",
+                self.reg2reg_mac.max(-1), self.clk2out_mac.max(-1), self.settle_mac.max(-1), self.launch, self.r2r(), self.settle_l()
+            )
+        })
+    }
+    /// rt after the rising edge at which flops launch Q
+    fn flop_launch(&self) -> i32 {
+        if self.pulse { 0 } else { self.launch as i32 }
+    }
+    /// latest register-launched arrival at a capture pin, with the launch
+    /// offsets (setup included, minus the capture clock arrival)
+    pub fn r2r(&self) -> i32 {
+        (self.reg2reg + self.flop_launch()).max(self.reg2reg_mac + self.launch as i32)
+    }
+    fn c2o(&self) -> i32 {
+        (self.clk2out + self.flop_launch()).max(self.clk2out_mac + self.launch as i32)
+    }
+    /// latest register-launched arrival at any pin after the clock lever rises
+    pub fn settle_l(&self) -> i32 {
+        (self.settle + self.flop_launch()).max(self.settle_mac + self.launch as i32)
     }
     /// Input lead for the generic clocked harness (>= setup, +1 margin).
     pub fn suggested_in_lead(&self) -> u32 {
@@ -663,15 +699,15 @@ impl StaReport {
     /// input-fed pin of a late-clocked flop may legally settle after the
     /// next edge, like a register-fed one).
     pub fn observe_period(&self, apply: u32) -> u32 {
-        (self.settle + self.launch as i32 + 2)
+        (self.settle_l() + 2)
             .max(apply as i32 + self.in_settle + 2)
             .max(0) as u32
     }
     /// Raw (no margin) minimum period for `run_clocked_vectors`.
     pub fn suggested_period(&self) -> u32 {
         let lead = self.suggested_in_lead() as i32;
-        (self.reg2reg + self.launch as i32)
-            .max(self.clk2out + self.launch as i32 + lead)
+        self.r2r()
+            .max(self.c2o() + lead)
             .max(self.in2out)
             .max(self.pulse_floor())
             .max(6)
@@ -680,8 +716,8 @@ impl StaReport {
     /// Raw minimum period for the CPU bus model (inputs applied `delay`
     /// rt after the previous rising edge, outputs sampled 1 rt before).
     pub fn suggested_cpu_period(&self, apply_delay: u32) -> u32 {
-        (self.reg2reg + self.launch as i32)
-            .max(self.clk2out + self.launch as i32 + 1)
+        self.r2r()
+            .max(self.c2o() + 1)
             .max(self.in2reg + apply_delay as i32)
             // an input -> output path must reach the port by the sample
             .max(self.in2out + apply_delay as i32 + 1)
@@ -775,6 +811,8 @@ pub fn sta(
         cells: &'a HashMap<u32, &'a crate::netlist::Cell>,
         clk_arr: &'a HashMap<u32, i32>,
         clock: Option<&'a str>,
+        /// 0: every sequential driver; 1: flops only; 2: macros only
+        only: u8,
         memo: HashMap<NetId, (i32, i32)>,
         visiting: HashSet<NetId>,
     }
@@ -801,7 +839,10 @@ pub fn sta(
                 } else if let Some(c) = cx.cells.get(cid) {
                     let delay = cx.lib.get(&c.cell_type).map(|d| d.delay_ticks as i32).unwrap_or(1);
                     if cx.lib.is_seq(&c.cell_type) {
-                        res = (cx.clk_arr.get(cid).copied().unwrap_or(0) + delay, NEG);
+                        let mac = cx.lib.macros.contains_key(&c.cell_type);
+                        if cx.only == 0 || (cx.only == 2) == mac {
+                            res = (cx.clk_arr.get(cid).copied().unwrap_or(0) + delay, NEG);
+                        }
                     } else if let Some(def) = cx.lib.get(&c.cell_type) {
                         let mut a = (NEG, NEG);
                         for p in def.ports.iter().filter(|p| p.direction == PortDirection::Input) {
@@ -836,6 +877,7 @@ pub fn sta(
         cells: &cells,
         clk_arr: &clk_arr,
         clock,
+        only: if lib.dff_pulse { 1 } else { 0 },
         memo: HashMap::new(),
         visiting: HashSet::new(),
     };
@@ -852,9 +894,23 @@ pub fn sta(
         flops: clk_arr.len(),
         launch: 0,
         macro_access: lib.macros.values().map(|m| m.timing.access).max().unwrap_or(0),
+        pulse: lib.dff_pulse,
+        reg2reg_mac: NEG,
+        clk2out_mac: NEG,
+        settle_mac: NEG,
     };
     let wd = &wire_delay;
     let pn = &pin;
+    // pulsed latches: flop-launched paths first, then a second pass over
+    // the macro-launched ones (`only` = 2)
+    let passes: &[u8] = if lib.dff_pulse { &[1, 2] } else { &[0] };
+    for &only in passes {
+    let flop = (r.reg2reg, r.clk2out, r.settle);
+    if only == 2 {
+        cx.only = 2;
+        cx.memo.clear();
+        (r.reg2reg, r.clk2out, r.settle) = (NEG, NEG, NEG);
+    }
     for c in &nl.cells {
         if !is_dff(c) {
             continue;
@@ -864,7 +920,9 @@ pub fn sta(
             let Some(inet) = c.connections.get(&port).and_then(|v| v.first()) else { continue };
             let d = drv(&mut cx, *inet, wd, pn);
             let w = wire_delay(*inet, pin(c.id, &port));
-            let setup = setup.max(SETUP);
+            // pulsed latches: the padding repeaters delay the pin
+            let pad = rt.cell_pad.get(&c.id).map_or(0, |p| super::hold::pad_of(p, &port));
+            let setup = setup.max(SETUP) + pad;
             if d.0 > NEG / 2 {
                 r.reg2reg = r.reg2reg.max(d.0 + w + setup - ca);
             }
@@ -895,6 +953,11 @@ pub fn sta(
                 r.in2out = r.in2out.max(d.1 + w);
             }
         }
+    }
+    if only == 2 {
+        (r.reg2reg_mac, r.clk2out_mac, r.settle_mac) = (r.reg2reg, r.clk2out, r.settle);
+        (r.reg2reg, r.clk2out, r.settle) = flop;
+    }
     }
     r
 }

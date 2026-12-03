@@ -43,6 +43,8 @@ pub struct HoldReport {
     /// earliest safe input change after the clock lever rises: max over
     /// input-port paths of (capture arrival + HOLD - min path)
     pub in_need: i32,
+    /// every analysed pair (for padding)
+    pub all_pairs: Vec<HoldPair>,
 }
 
 /// Guard on top of the hold bound when choosing the clock high time and the
@@ -97,7 +99,10 @@ pub fn analyze(
                 clocks.insert(n);
                 rep.clk_arr.insert(c.id, wd(n, pin(c.id, &c.cell_type, "C")));
             }
+            let pad = rt.cell_pad.get(&c.id).copied().unwrap_or([0, 0]);
             for (port, _, hold) in caps {
+                // pulsed-latch padding repeaters delay the pin by `pad` rt
+                let hold = hold - pad_of(&pad, &port);
                 if let Some(n) = conn(&port) {
                     let port = intern(&port);
                     let w = wd(n, pin(c.id, &c.cell_type, port));
@@ -156,8 +161,9 @@ pub fn analyze(
                 rep.worst = Some(pair.clone());
             }
             if slack < 0 {
-                rep.violating.push(pair);
+                rep.violating.push(pair.clone());
             }
+            rep.all_pairs.push(pair);
         }
     }
     let ports = nl.nets.iter().filter(|n| {
@@ -173,6 +179,75 @@ pub fn analyze(
 }
 
 type Ends = HashMap<NetId, Vec<(u32, &'static str, i32)>>;
+
+/// Extra delay of a capture pin's padding repeaters (pulsed latches).
+pub fn pad_of(pad: &[u32; 2], port: &str) -> i32 {
+    match port {
+        "D" => pad[0] as i32,
+        "E" => pad[1] as i32,
+        _ => 0,
+    }
+}
+
+/// Hold slack the pulsed-latch padding aims for (on the 1-rt-per-gate bound):
+/// keeps every capture off the exact window edge, where only the tick
+/// priority order would decide it.
+pub const PAD_TARGET: i32 = 2;
+
+/// Min-delay padding for pulsed-latch flops (`AGNI_DFF=pulse`): set each
+/// flop's D/E padding repeaters so every flop-launched pair into it has
+/// slack >= PAD_TARGET (1 rt per gate), up to PULSE_PAD_MAX. Macro-launched
+/// pairs are left to the clock high time (they launch on the fall), and
+/// macro capture pins have no padding: both stay in the hold sign-off.
+pub fn pad_pulse(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &mut RoutingResult) {
+    if !lib.dff_pulse {
+        return;
+    }
+    rt.cell_pad.clear();
+    // macro outputs launch on the fall: far away, so only flop pairs count
+    let r = analyze(nl, lib, pl, rt, Some(1), 1 << 20);
+    let mut need: HashMap<(u32, &'static str), i32> = HashMap::new();
+    let mut all: HashMap<(u32, &'static str), i32> = HashMap::new();
+    for p in &r.all_pairs {
+        let e = all.entry((p.to, p.port)).or_insert(i32::MAX);
+        *e = (*e).min(p.slack);
+    }
+    for (k, slack) in &all {
+        if *slack < PAD_TARGET {
+            need.insert(*k, PAD_TARGET - slack);
+        }
+    }
+    let types: HashMap<u32, &str> = nl.cells.iter().map(|c| (c.id, c.cell_type.as_str())).collect();
+    let max = crate::celllib::seq::PULSE_PAD_MAX as i32;
+    let (mut padded, mut short, mut sum, mut macro_pins) = (0, 0, 0i64, 0);
+    for ((to, port), n) in need {
+        if !types.get(&to).map_or(false, |t| t.contains("DFF")) {
+            macro_pins += 1;
+            continue;
+        }
+        let k = if port == "E" { 1 } else { 0 };
+        let v = n.min(max);
+        rt.cell_pad.entry(to).or_insert([0, 0])[k] = v as u32;
+        padded += 1;
+        sum += v as i64;
+        if n > max {
+            short += 1;
+        }
+    }
+    let after = analyze(nl, lib, pl, rt, Some(1), 1 << 20);
+    println!(
+        "PAD (pulsed latches): {} capture pins padded ({} rt total), {} need more than {} rt, {} macro capture pins below target; flop-launched pairs: worst slack {} -> {}, violating {} -> {}",
+        padded,
+        sum,
+        short,
+        max,
+        macro_pins,
+        r.worst.as_ref().map_or(0, |w| w.slack),
+        after.worst.as_ref().map_or(0, |w| w.slack),
+        r.violating.len(),
+        after.violating.len()
+    );
+}
 
 /// Pin names as `&'static str` (flops use literals; macro pin names are
 /// interned once per distinct name).

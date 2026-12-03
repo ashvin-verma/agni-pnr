@@ -1307,7 +1307,11 @@ fn check_pins(lay: &Layout, opts: &Opts, rep: &mut Report) {
             for dy in [0, -1] {
                 let q = Pos3::new(p.x + dx, p.y + dy, p.z);
                 if let Some(c) = lay.cells.get(&q) {
-                    if c.origin < 2 {
+                    // the support stone under a cell's own block (cmp XOR:
+                    // the A/B branch wire beside the pin) is part of the cell
+                    let cell_support = c.origin == O_SUPPORT
+                        && lay.cells.get(&Pos3::new(q.x, q.y + 1, q.z)).map_or(false, |u| u.origin >= 2);
+                    if c.origin < 2 && !cell_support {
                         rep.add("DRC.PIN.2", *p, || {
                             format!("net {}: flank {q:?} holds {:?} ({})", pin.net, c.blk, fmt_key(c.key))
                         });

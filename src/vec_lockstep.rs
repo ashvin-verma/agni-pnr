@@ -54,6 +54,9 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     let mut st = clocked::sta(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, Some(&clk));
     let plan = prep_hold(&prep, &a.clk);
     st.launch = plan.high.unwrap_or(0);
+    if let Some(l) = st.pulse_line() {
+        println!("{}", l);
+    }
     let hold = plan.report;
     // one input-delay rule for every harness: the hold plan (as sim-cpu-mc)
     let apply = a.apply_delay_rt.unwrap_or(plan.apply);

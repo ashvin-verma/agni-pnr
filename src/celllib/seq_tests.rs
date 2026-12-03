@@ -512,3 +512,346 @@ fn dffe_fall_pins() {
     assert_eq!([s("E"), s("C"), s("D")], [(0, 2), (4, 5), (8, 2)]);
     assert!(output_drive_strength(&d.blocks, Pos3::new(8, 0, 9)) >= 14);
 }
+
+// ---------------------------------------------------------------- pulsed latches
+
+/// `def_sim` with every input pin driven through a wire chain so the pin
+/// sees exactly `strength[name]` (default 15) when its lever is on.
+fn def_sim_strength(def: &CellDef, strength: &HashMap<&str, i32>) -> McSim {
+    let mut world = TestWorld::new(4, 2, 4);
+    let origin = BlockPos::new(16, 8, 24);
+    assert!(place_cell_blocks(&mut world, &def.blocks, origin));
+    let wire = || {
+        crate::sim::mc::parse_block_string("minecraft:redstone_wire[east=side,north=side,south=side,west=side]").unwrap()
+    };
+    let (mut in_map, mut out_map) = (HashMap::new(), HashMap::new());
+    for port in &def.ports {
+        let wp = BlockPos::new(origin.x + port.position.x, origin.y, origin.z + port.position.z);
+        match port.direction {
+            PortDirection::Input => {
+                let chain = 15 - strength.get(port.name.as_str()).copied().unwrap_or(15);
+                for k in 1..=chain {
+                    let p = BlockPos::new(wp.x, wp.y, wp.z - k);
+                    world.set_block(BlockPos::new(p.x, p.y - 1, p.z), Block::Sandstone {});
+                    world.set_block(p, wire());
+                }
+                let lever = BlockPos::new(wp.x, wp.y, wp.z - 1 - chain);
+                world.set_block(BlockPos::new(lever.x, lever.y - 1, lever.z), Block::Sandstone {});
+                world.set_block(
+                    lever,
+                    Block::Lever { face: LeverFace::Floor, facing: BlockDirection::North, powered: false },
+                );
+                in_map.insert(port.name.clone(), lever);
+            }
+            PortDirection::Output => {
+                out_map.insert(port.name.clone(), wp);
+            }
+        }
+    }
+    for y in 6..12 {
+        for z in 0..40 {
+            for x in 10..30 {
+                let p = BlockPos::new(x, y, z);
+                let b = world.get_block(p);
+                if !matches!(b, Block::Air {}) {
+                    mchprs_redstone::update(b, &mut world, p);
+                }
+            }
+        }
+    }
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new(), now: 0, burn: Default::default() };
+    sim.settle(64);
+    sim
+}
+
+/// `check_seq` for a cell definition at given pin strengths: every triple of
+/// input vectors, inputs applied with C low and right after the rise.
+/// Q must change only `delay_ticks` after a rise and never otherwise.
+fn check_seq_def(def: &CellDef, st: &HashMap<&str, i32>, names: &[&str], model: impl Fn(bool, &[bool]) -> bool) {
+    let vecs = 1usize << names.len();
+    let mut seq: Vec<usize> = Vec::new();
+    for a in 0..vecs {
+        for b in 0..vecs {
+            for c in 0..vecs {
+                seq.extend([a, b, c]);
+            }
+        }
+    }
+    let ins = |v: usize| -> Vec<bool> { (0..names.len()).map(|i| v & (1 << i) != 0).collect() };
+    let q = |s: &McSim| s.read_output("Q").unwrap() > 0;
+    let c2q = def.delay_ticks;
+    for mode_high in [false, true] {
+        let mut sim = def_sim_strength(def, st);
+        let apply = |s: &mut McSim, v: usize| {
+            for (i, nm) in names.iter().enumerate() {
+                s.set_input(nm, v & (1 << i) != 0).unwrap();
+            }
+        };
+        assert!(!q(&sim), "Q must power up low");
+        let mut model_q = false;
+        for (i, &cur) in seq.iter().enumerate() {
+            if !mode_high || i == 0 {
+                apply(&mut sim, cur);
+                tick(&mut sim, 12);
+            }
+            let expect = model(model_q, &ins(cur));
+            sim.set_input("C", true).unwrap();
+            for t in 1..=12u32 {
+                sim.tick();
+                let want = if t < c2q { model_q } else { expect };
+                assert_eq!(
+                    q(&sim),
+                    want,
+                    "{} {:?} high={} cycle {} t={}: q_before={} ins={:?}",
+                    def.name, st, mode_high, i, t, model_q, ins(cur)
+                );
+            }
+            model_q = expect;
+            if mode_high {
+                apply(&mut sim, seq[(i + 1) % seq.len()]);
+            }
+            for _ in 0..12 {
+                sim.tick();
+                assert_eq!(q(&sim), model_q, "{} {:?}: Q moved while C high (cycle {})", def.name, st, i);
+            }
+            sim.set_input("C", false).unwrap();
+            for _ in 0..12 {
+                sim.tick();
+                assert_eq!(q(&sim), model_q, "{} {:?}: Q moved after the fall (cycle {})", def.name, st, i);
+            }
+        }
+    }
+}
+
+fn pulse_strength_sets(def: &CellDef, pins: &[&'static str]) -> Vec<HashMap<&'static str, i32>> {
+    let min = |n: &str| input_min_strength(&def.blocks, def.ports.iter().find(|p| p.name == n).unwrap().position);
+    let mut sets = vec![HashMap::new(), pins.iter().map(|&p| (p, min(p))).collect()];
+    for &p in pins {
+        for s in min(p)..15 {
+            sets.push([(p, s)].into_iter().collect());
+        }
+    }
+    sets
+}
+
+/// Pulsed-latch flops in MCHPRS: the exhaustive sequence test at every
+/// input strength from the pin minimum to 15 (one pin at a time, and all
+/// pins at their minimum), Q exactly `delay_ticks` after the rise.
+#[test]
+fn gate_dff_pulse() {
+    let def = dff_pulse();
+    for st in pulse_strength_sets(&def, &["D", "C"]) {
+        check_seq_def(&def, &st, &["D"], |_, i| i[0]);
+    }
+}
+
+#[test]
+fn gate_dffe_pulse() {
+    let def = dffe_pulse();
+    for st in pulse_strength_sets(&def, &["D", "C", "E"]) {
+        check_seq_def(&def, &st, &["D", "E"], |q, i| if i[1] { i[0] } else { q });
+    }
+}
+
+/// Pin model of the pulsed-latch flops (what the router uses), and the
+/// measured output strength.
+#[test]
+fn pulse_pins() {
+    let lib = {
+        let mut l = CellLibrary::with_alternates(false, false);
+        l.use_dff_pulse();
+        l
+    };
+    for t in ["$_DFF_P_", "$_DFFE_PP_"] {
+        let d = lib.get(t).unwrap();
+        let s: Vec<(String, i32, i32)> =
+            d.ports.iter().map(|p| (p.name.clone(), p.min_strength, p.drive_strength)).collect();
+        println!("PULSE|pins|{} {}x{}: {:?}", t, d.width, d.depth, s);
+        for p in &d.ports {
+            match p.direction {
+                PortDirection::Input => assert!(p.min_strength <= 3, "{} {}", t, p.name),
+                PortDirection::Output => assert_eq!(p.drive_strength, 15),
+            }
+        }
+        // Q read at the pin is 15 whenever it is high
+        let mut s = def_sim(d);
+        s.set_input("D", true).unwrap();
+        if t.contains("DFFE") {
+            s.set_input("E", true).unwrap();
+        }
+        s.settle(32);
+        s.set_input("C", true).unwrap();
+        s.settle(32);
+        assert_eq!(s.read_output("Q").unwrap(), 15);
+    }
+}
+
+/// Measured capture window: changes at or before -PULSE_SETUP are captured,
+/// changes at or after PULSE_HOLD are not; prints the exact boundary, and
+/// clk->Q.
+#[test]
+fn pulse_capture_window() {
+    use super::{PULSE_HOLD, PULSE_SETUP};
+    for (name, def) in [("dff_pulse", dff_pulse()), ("dffe_pulse", dffe_pulse())] {
+        let ports: &[&str] = if name == "dffe_pulse" { &["D", "E"] } else { &["D"] };
+        for &port in ports {
+            for new in [true, false] {
+                let r: Vec<(i32, bool)> = (-6..=8)
+                    .map(|o| {
+                        let got = if name == "dffe_pulse" { capture_e(&def, port, new, o) } else { capture(&def, new, o) };
+                        (o, got == new)
+                    })
+                    .collect();
+                println!("PULSE|window|{} {}->{}: captured new value at {:?}", name, port, new as u8, r);
+                let setup = if port == "E" { super::PULSE_SETUP_E } else { PULSE_SETUP };
+                for (o, got_new) in r {
+                    if o <= -setup {
+                        assert!(got_new, "{} {} setup violated at {}", name, port, o);
+                    }
+                    if o >= PULSE_HOLD {
+                        assert!(!got_new, "{} {} hold violated at {}", name, port, o);
+                    }
+                }
+            }
+        }
+        // clk->Q
+        let mut s = def_sim(&def);
+        if name == "dffe_pulse" {
+            s.set_input("E", true).unwrap();
+        }
+        s.set_input("D", true).unwrap();
+        s.settle(32);
+        s.set_input("C", true).unwrap();
+        let mut t = 0;
+        while s.read_output("Q").unwrap() == 0 {
+            s.tick();
+            t += 1;
+            assert!(t < 20);
+        }
+        println!("PULSE|c2q|{}: {} rt (delay_ticks {})", name, t, def.delay_ticks);
+        assert_eq!(t, def.delay_ticks as i32);
+    }
+}
+
+/// Two pulsed latches A -> B, `h` rt of repeaters between Q_A and D_B, B's
+/// clock `skew` rt after A's: the chain is correct exactly when the hold
+/// slack hold.rs computes, c2q + h - skew - PULSE_HOLD, is >= 0 (asserted
+/// for slack >= 0; the printed table shows how tight the bound is).
+#[test]
+fn pulse_chain_hold_rule() {
+    let data = [true, false, true, true, false, false, true, false, false, true, true, false];
+    let mut want = vec![false];
+    want.extend_from_slice(&data[..data.len() - 1]);
+    for (name, def) in [("dff_pulse", dff_pulse()), ("dffe_pulse", dffe_pulse())] {
+        let px = |n: &str| def.ports.iter().find(|p| p.name == n).map(|p| p.position.x);
+        let mut tight = Vec::new();
+        for h in [0u32, 1, 2, 3, 4, 6, 8] {
+            for skew in 0..=8u32 {
+                let dz = def.depth + 3;
+                let mut blocks = def.blocks.clone();
+                // lane x0, z = depth .. dz-1: two repeaters splitting h, then a wire
+                let (r1, r2) = (h.min(4), h.saturating_sub(4));
+                for (k, d) in [(0, r1), (1, r2)] {
+                    let z = def.depth + k;
+                    blocks.push(if d > 0 {
+                        BlockPlacement {
+                            pos: Pos3::new(0, 0, z),
+                            block: format!("minecraft:repeater[facing=north,delay={},locked=false,powered=false]", d),
+                        }
+                    } else {
+                        wire_at(0, 0, z)
+                    });
+                }
+                blocks.push(wire_at(0, 0, def.depth + 2));
+                for b in &def.blocks {
+                    let mut b = b.clone();
+                    b.pos = Pos3::new(b.pos.x, b.pos.y, b.pos.z + dz);
+                    blocks.push(b);
+                }
+                let mut ports = vec![
+                    in_port("D", 0, 0),
+                    in_port("CA", px("C").unwrap(), 0),
+                    in_port("CB", px("C").unwrap(), dz),
+                    out_port("Q", 0, dz + def.depth - 1),
+                ];
+                if let Some(ex) = px("E") {
+                    ports.push(in_port("EA", ex, 0));
+                    ports.push(in_port("EB", ex, dz));
+                }
+                let two = CellDef { name: "chain".into(), width: def.width, height: 2, depth: dz + def.depth, delay_ticks: 8, ports, blocks };
+                let mut s = def_sim(&two);
+                if px("E").is_some() {
+                    s.set_input("EA", true).unwrap();
+                    s.set_input("EB", true).unwrap();
+                    s.settle(16);
+                }
+                let period = 60;
+                let mut out = Vec::new();
+                for &d in &data {
+                    for t in 0..period {
+                        if t == 0 {
+                            s.set_input("D", d).unwrap();
+                        }
+                        for (c, at) in [("CA", 20), ("CB", 20 + skew)] {
+                            if t == at {
+                                s.set_input(c, true).unwrap();
+                            }
+                            if t == at + 20 {
+                                s.set_input(c, false).unwrap();
+                            }
+                        }
+                        s.tick();
+                    }
+                    out.push(s.read_output("Q").unwrap() > 0);
+                }
+                let ok = out == want;
+                let slack = def.delay_ticks as i32 + h as i32 - skew as i32 - super::PULSE_HOLD;
+                if slack >= 0 {
+                    assert!(ok, "{}: h {} skew {} slack {} but the chain failed: {:?}", name, h, skew, slack, out);
+                } else if ok {
+                    tight.push((h, skew, slack));
+                }
+            }
+        }
+        println!("PULSE|chain|{}: correct with negative model slack at (h, skew, slack) {:?}", name, tight);
+    }
+}
+
+/// Shortest C high / low time the pulse generator works at, random D (and
+/// E = 1), Q checked every cycle; PULSE_MIN_HALF must work for both.
+#[test]
+fn pulse_min_widths() {
+    use super::PULSE_MIN_HALF;
+    for (name, def) in [("dff_pulse", dff_pulse()), ("dffe_pulse", dffe_pulse())] {
+        let ok = |high: u32, low: u32| {
+            let mut s = def_sim(&def);
+            if name == "dffe_pulse" {
+                s.set_input("E", true).unwrap();
+            }
+            s.settle(64);
+            let mut rng = 0x2545F4914F6CDD1Du64;
+            for _ in 0..64 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let d = rng & 1 == 1;
+                s.set_input("D", d).unwrap();
+                tick(&mut s, low.saturating_sub(2).max(1));
+                s.set_input("C", true).unwrap();
+                tick(&mut s, high);
+                s.set_input("C", false).unwrap();
+                tick(&mut s, 2);
+                if (s.read_output("Q").unwrap() > 0) != d {
+                    return false;
+                }
+            }
+            true
+        };
+        let h = (1..16).find(|&h| (h..16).all(|x| ok(x, 20)));
+        let l = (3..16).find(|&l| (l..16).all(|x| ok(20, x)));
+        println!("PULSE|widths|{}: min high {:?}, min low {:?}", name, h, l);
+        let m = PULSE_MIN_HALF as u32;
+        assert!(ok(m, m), "{} at high = low = {}", name, m);
+        assert!(h.unwrap() <= m && l.unwrap() <= m);
+    }
+}
