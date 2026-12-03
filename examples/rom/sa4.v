@@ -1,9 +1,11 @@
 // 4 x 4 int8 weight-stationary systolic MAC array with one weight ROM per
 // row (roadmap stage 2). PE (i, j) holds weight W[i][j]; activation x[i]
-// enters row i (skewed by i cycles), moves one PE east per cycle; partial
-// sums move one PE south per cycle, so column j's sum
+// enters row i through i + 1 registers (row i is i cycles behind row 0), moves
+// one PE east per cycle; partial sums move one PE south per cycle, so PE
+// (i, j) adds x[i] * W[i][j] at edge s + 1 + i + j for a vector injected at
+// edge s, and column j's sum
 //   y[j] = sum_i x[i] * W[i][j]
-// leaves the bottom row 3 + j cycles after the vector was injected. Idle
+// enters its accumulator at edge s + 5 + j (sa4_tb.v checks this). Idle
 // cycles carry x = 0, so the column accumulators add the bottom row every
 // cycle without a valid bit.
 //
@@ -44,27 +46,29 @@ module sa4(input clk, input resetn,
     end
   wire [127:0] wq = {q3, q2, q1, q0};
 
-  // input skew: row i is delayed i cycles; a vector is injected for one cycle
+  // input skew: i + 1 registers in front of row i, so row i is i cycles behind
+  // row 0 (rows 0 and 1 used to have one register each: row 1's product
+  // then joined the partial sum one cycle early). A vector is injected for one cycle
   wire [7:0] xin0 = act_we ? act[7:0] : 8'd0;
   wire [7:0] xin1 = act_we ? act[15:8] : 8'd0;
   wire [7:0] xin2 = act_we ? act[23:16] : 8'd0;
   wire [7:0] xin3 = act_we ? act[31:24] : 8'd0;
-  reg [7:0] s1, s2a, s2b, s3a, s3b, s3c;
+  reg [7:0] s1a, s1b, s2a, s2b, s2c, s3a, s3b, s3c, s3d;
   always @(posedge clk)
     if (!resetn) begin
-      s1 <= 0; s2a <= 0; s2b <= 0; s3a <= 0; s3b <= 0; s3c <= 0;
+      s1a <= 0; s1b <= 0; s2a <= 0; s2b <= 0; s2c <= 0; s3a <= 0; s3b <= 0; s3c <= 0; s3d <= 0;
     end else begin
-      s1 <= xin1;
-      s2a <= xin2; s2b <= s2a;
-      s3a <= xin3; s3b <= s3a; s3c <= s3b;
+      s1a <= xin1; s1b <= s1a;
+      s2a <= xin2; s2b <= s2a; s2c <= s2b;
+      s3a <= xin3; s3b <= s3a; s3c <= s3b; s3d <= s3c;
     end
   reg [7:0] x0r;
   always @(posedge clk) x0r <= resetn ? xin0 : 8'd0;
   wire [7:0] row_x [0:3];
   assign row_x[0] = x0r;
-  assign row_x[1] = s1;
-  assign row_x[2] = s2b;
-  assign row_x[3] = s3c;
+  assign row_x[1] = s1b;
+  assign row_x[2] = s2c;
+  assign row_x[3] = s3d;
 
   // PE grid: xs[i][j] = x leaving PE (i, j) east, ps[i][j] = sum leaving south
   wire [7:0] xs [0:3][0:3];

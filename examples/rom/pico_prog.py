@@ -245,7 +245,7 @@ def program_sa():
     a.addi(2, 2, 4)
     a.addi(5, 5, -1)
     a.bne(5, 0, "vec")
-    for _ in range(4):  # let the last vector drain (3 + 3 + 1 cycles)
+    for _ in range(4):  # let the last vector drain (5 + 3 cycles; each instruction takes several)
         a.addi(0, 0, 0)
     for j in range(SA_N):
         a.lw(8, 1, 0x20 + 4 * j)
@@ -485,6 +485,65 @@ def write_dma(n, ternary=0):
     print("%s.hex + %s_w00..%02d.hex: %d expected stores" % (name, pfx, n - 1, len(exp)))
 
 
+# ---- sa4 unit test (sa4.v alone, cycle by cycle): every column's sum must
+# arrive in one step. pico_sa's MMIO test accumulates whole jobs, so a row
+# whose product lands a cycle early or late still gives the right job sums;
+# this stimulus clears the accumulators while products are in flight.
+
+SA4_LAT = 5  # vector injected (act_we) at edge s: column j's sum enters acc at edge s + SA4_LAT + j
+
+
+def sa4_unit_stim():
+    """Per cycle (wsel_we, wsel, act_we, x[0..3], clr). Weight switches only
+    when nothing is in flight (the PEs load at edge wsel + 2)."""
+    import random
+    rng = random.Random(4)
+    vec = lambda: [rng.randint(-128, 127) for _ in range(SA_N)]
+    idle = lambda n: [(0, 0, 0, [0] * SA_N, 0)] * n
+    st = []
+    for k in (3, 15, 7):
+        st += [(1, k, 0, [0] * SA_N, 0)] + idle(3)
+        st += [(0, 0, 0, [0] * SA_N, 1)]                 # clear
+        st += [(0, 0, 1, vec(), 0)]                      # one vector alone
+        st += idle(12)
+        for d in range(SA4_LAT - 1, SA4_LAT + SA_N + 1):  # clear d cycles after a vector
+            st += [(0, 0, 1, vec(), 0)] + idle(d - 1) + [(0, 0, 0, [0] * SA_N, 1)] + idle(12)
+        st += [(0, 0, 1, vec(), 0) for _ in range(5)]      # back to back
+        st += idle(2) + [(0, 0, 1, vec(), 1)] + idle(1) + [(0, 0, 0, [0] * SA_N, 1)] + idle(12)
+    return st
+
+
+def sa4_unit_expected(st):
+    """acc0..3 after every edge, from the matrix arithmetic and SA4_LAT."""
+    w = sa_weights()
+    n = len(st)
+    arrive = [[0] * SA_N for _ in range(n + SA4_LAT + SA_N + 1)]
+    k = 0
+    for e, (wwe, ws, awe, x, clr) in enumerate(st):
+        if awe:
+            for j in range(SA_N):
+                arrive[e + SA4_LAT + j][j] += sum(x[i] * w[k][i][j] for i in range(SA_N))
+        if wwe:
+            k = ws
+    acc, out = [0] * SA_N, []
+    for e, (wwe, ws, awe, x, clr) in enumerate(st):
+        acc = [0] * SA_N if clr else [(acc[j] + arrive[e][j]) for j in range(SA_N)]
+        out.append(list(acc))
+    return out
+
+
+def write_sa4_unit():
+    st = sa4_unit_stim()
+    nl = chr(10)
+    with open("sa4_unit.stim", "w", newline=nl) as f:
+        for wwe, ws, awe, x, clr in st:
+            f.write("%x %x %x %08x %x" % (wwe, ws, awe, pack8(x), clr) + nl)
+    with open("sa4_unit.exp", "w", newline=nl) as f:
+        for a in sa4_unit_expected(st):
+            f.write(" ".join("%06x" % (v & 0xFFFFFF) for v in a) + nl)
+    print("sa4_unit.stim / .exp: %d cycles" % len(st))
+
+
 if __name__ == "__main__":
     import sys
     if sys.argv[1:2] in (["dma"], ["tdma"]):
@@ -492,6 +551,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1:] == ["sa"]:
         write_sa()
+        write_sa4_unit()
         sys.exit(0)
     img, table = program()
     with open("pico_soc.hex", "w") as f:
