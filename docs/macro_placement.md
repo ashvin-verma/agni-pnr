@@ -96,7 +96,7 @@ talk to a moved macro never follow it; and the push-apart is a projection, not a
 so with tens of macros in a crowded die it leaves many overlaps for the greedy step (rombank32b:
 13 of 32 macros moved, up to 453 blocks).
 
-**gpl `--macro-place sa` (default; `push` = the old behaviour)**, `tools/gpl/macro.py`, active
+**gpl `--macro-place sa` (opt-in; the default stays `push`, the old behaviour; see 5.0)**, `tools/gpl/macro.py`, active
 only with two or more macros, all tier macros (0-1 macro and edge macros: unchanged code path):
 1. When gpl has converged (overflow below target for 5 checks), or at the iteration limit:
    **legalize** the macros with exactly the Rust rules (integer x in [sx, W - w - sx], z on a
@@ -142,7 +142,7 @@ Designs (`examples/rom/flow.sh`, 2 gpl seeds each; `_rf` with `AGNI_MEM_MACRO=1`
 accumulator feeds the ROM addresses of its own lane and, through a ring, the next lane.
 `run.sh rombank16|rombank32|rombank32b` synthesizes them (vectors from the RTL, gate netlist equal).
 
-Old = `GPL_ARGS="--macro-place push"` (master's gpl), new = default. Both with the same Rust binary
+Old = `--macro-place push` (master's gpl, the default), new = `GPL_ARGS="--macro-place sa"`. Both with the same Rust binary
 (the only Rust change, `AGNI_MACRO_PACK`, is env-gated). Every run below: 0 failed nets,
 0 HARD DRC, 0 router violations, 0 hold violations, lockstep clean, CHECK PASS in MCHPRS (rom2 runs
 the small-design flow without the DRC deck). Logs: `tmp/mp/{old,new,...}/s{1,2}/` (gitignored);
@@ -226,7 +226,24 @@ beyond 16 rt (macro clock earlier than a downstream flop, or later than an upstr
 It recovers half of rombank16's loss and nothing on rombank32b. Left off by default: the proxy
 (Manhattan clock distance) is not the routed clock tree, and two designs are not enough.
 
+### 4.4 Default = master's placement
+
+With the default `--macro-place push`, gpl takes master's code path. GPU gpl is not
+bit-reproducible, so this was checked on CPU, single-threaded (`CUDA_VISIBLE_DEVICES=-1
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`; multi-threaded CPU also differs run to run): master's and this
+branch's gpl.py write byte-identical positions for rom2 s1 (2 macros) and pico_sa_rf s1 (6 macros),
+and master run twice is identical too. Fresh GPU flow runs with the default (no `macro SA` line in
+the gpl log) are within GPU noise of the `old` runs: rom2 s1 wire 17,130 vs 17,594, period 165 vs
+168; pico_sa_rf s1 wire 1,988,139 vs 1,986,718, period 868 vs 849; all checks clean, CHECK PASS.
+The Rust side is unchanged without `AGNI_MACRO_PACK` (route hashes in CLAUDE.md).
+
 ## 5. Open issues
+
+0. **Default (decided 2026-12-03): `push` stays the default; `sa` is opt-in** (`GPL_ARGS="--macro-place sa"`
+   with flow.sh) until the macro cost has a skew term from routed clock arrival (issue 2): the
+   wirelength gain is real, but the period is not better and lost 8-10% on rombank16. With the
+   default, gpl runs master's code path: on CPU (deterministic) master's and this branch's gpl.py
+   write identical positions for rom2 s1 (section 4.4).
 
 1. **Small designs** (< 1000 cells) export gpl at spacing 8 and route at 4, so gpl's legal macros
    are rescaled and the Rust greedy moves one again (rom2). Fix: export at the routed spacing.

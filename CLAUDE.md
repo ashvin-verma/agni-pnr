@@ -642,7 +642,8 @@ Any number of tier macros per design (register files and ROMs). Design note and 
 Research (the Partcl x HRT Macro Placement Challenge 2026, TILOS, DREAMPlace/RePlAce), design and
 numbers: `docs/macro_placement.md`. Lessons used: analytical placement, then legalization, then a
 local search on the real objective; fix the macros and re-place the cells around them.
-- **gpl `--macro-place sa`** (default; `push` = old): only with >= 2 macros, all tier macros. When gpl
+- **gpl `--macro-place sa`** (opt-in; default `push` = master's behaviour, chosen 2026-12-03 because the
+  period did not improve): only with >= 2 macros, all tier macros. When gpl
   converges, `tools/gpl/macro.py` legalizes the macros with exactly `abacus_legalize`'s rules
   (greedy from 3 orders, least displacement; shelf packing if none fits), anneals them (shift/swap/
   jump, every state legal) on HPWL of macro nets + `timing_w` x criticality-weighted arc length with

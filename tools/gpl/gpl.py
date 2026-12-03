@@ -273,11 +273,13 @@ def main():
                     help="stacked layers: placement-STA delay of a layer change")
     ap.add_argument("--fm-tol", type=float, default=0.02,
                     help="stacked layers: allowed padded-mass imbalance between layers")
-    ap.add_argument("--macro-place", choices=["sa", "push"], default="sa",
-                    help="two or more tier macros: 'sa' = once placement converges, legalize the macros "
-                         "(abacus_legalize's rules), refine them by annealing over HPWL + timing, pin them "
-                         "and keep placing the standard cells (tools/gpl/macro.py); 'push' = the old "
-                         "push-apart only (the Rust legalizer moves macros that still meet)")
+    ap.add_argument("--macro-place", choices=["sa", "push"], default="push",
+                    help="two or more tier macros: 'push' (default) = push overlapping footprints apart "
+                         "(the Rust legalizer moves macros that still meet); 'sa' (opt-in) = once placement "
+                         "converges, legalize the macros (abacus_legalize's rules), refine them by annealing "
+                         "over HPWL + timing, pin them and keep placing the standard cells "
+                         "(tools/gpl/macro.py). Opt-in until the cost has a skew term from routed clock "
+                         "arrival (docs/macro_placement.md)")
     ap.add_argument("--macro-refine-it", type=int, default=300,
                     help="--macro-place sa: standard-cell iterations after the macros are pinned")
     ap.add_argument("--macro-sa-moves", type=int, default=0, help="macro SA moves (0 = 800 per macro, >= 4000)")
