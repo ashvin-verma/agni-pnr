@@ -1,6 +1,8 @@
 // DMA-fed N x N weight-stationary systolic MAC array (roadmap stage 2 -> 3).
 // Parameterised: N (array side, a multiple of 32 / DW), DW (signed data
-// width), AW (buffer depth 2^AW words), QD (descriptor queue depth).
+// width), AW (buffer depth 2^AW words), QD (descriptor queue depth),
+// TERNARY (0: int8 x int8 PEs, sd_array; 1: ternary weights in {-1, 0, +1},
+// 2 bits each, adder PEs, ts_array from tsa.v).
 //
 //   CPU --MMIO--> activation buffer (N*DW/32 banks of a 2^AW x 32 2R1W RAM)
 //   DMA: buffer --1 vector/cycle--> array --> N result RAMs (one per column,
@@ -18,7 +20,7 @@
 //                    onto the descriptor queue (dropped if the queue is full)
 //   0x0048 R  STATUS {busy[16], queued[15:8], done[7:0]} done = descriptors
 //                    finished (all results written), mod 256
-//   0x004C R  CAPS   {N[31:24], DW[23:16], AW[15:8], QD[7:0]}
+//   0x004C R  CAPS   {N[31:24], TERNARY[23], DW[22:16], AW[15:8], QD[7:0]}
 //   0x0050 W  CTRL   {run[0]}: the engine takes descriptors only while run = 1
 //                    (0 after reset: queue descriptors, then start them together)
 //   0x1000 + 4 * (row * NB + bank)  RW  activation buffer word (NB = N*DW/32)
@@ -31,14 +33,15 @@
 // (one vector per cycle across descriptors); a weight change drains the
 // array first (2N bubbles).
 module sd_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter QD = 2,
-                parameter WPFX = "dma4")
+                parameter TERNARY = 0, parameter WPFX = "dma4")
   (input clk, input resetn,
    input sel, input we, input [13:0] addr, input [31:0] wdata,
    output [31:0] rdata);
   localparam NB = N * DW / 32;                 // activation banks (32-bit words per vector)
   localparam LNB = NB > 1 ? $clog2(NB) : 0;
   localparam LN = $clog2(N);
-  localparam PW = 2 * DW + LN;                 // partial sum width
+  localparam WB = TERNARY ? 2 : DW;            // bits per weight
+  localparam PW = TERNARY ? DW + LN + 1 : 2 * DW + LN;   // partial sum width
   localparam DEPTH = 1 << AW;
   localparam DRAIN_C = 2 * N - 1;              // cycles from the last issue to a weight select
 
@@ -162,20 +165,27 @@ module sd_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter Q
       ld1 <= wsel_we;
       ld2 <= ld1;
     end
-  wire [N*N*DW-1:0] wq;
+  wire [N*N*WB-1:0] wq;
   generate
     for (i = 0; i < N; i = i + 1) begin : wrow
       localparam [7:0] C1 = 8'd48 + i / 10;
       localparam [7:0] C0 = 8'd48 + i % 10;
-      sd_wrom #(.W(N * DW), .FILE({WPFX, "_w", C1, C0, ".hex"})) rom (.clk(clk), .a(ksel),
-        .q(wq[N * DW * i +: N * DW]));
+      sd_wrom #(.W(N * WB), .FILE({WPFX, "_w", C1, C0, ".hex"})) rom (.clk(clk), .a(ksel),
+        .q(wq[N * WB * i +: N * WB]));
     end
   endgenerate
 
   // ---------------- array
   wire [N*PW-1:0] y;
-  sd_array #(.N(N), .DW(DW), .PW(PW)) arr (.clk(clk), .resetn(resetn), .ld(ld2), .wd(wq),
-    .xv(dv[0]), .x(act), .y(y));
+  generate
+    if (TERNARY) begin : tern
+      ts_array #(.N(N), .DW(DW), .PW(PW)) arr (.clk(clk), .resetn(resetn), .ld(ld2), .wd(wq),
+        .xv(dv[0]), .x(act), .y(y));
+    end else begin : int8
+      sd_array #(.N(N), .DW(DW), .PW(PW)) arr (.clk(clk), .resetn(resetn), .ld(ld2), .wd(wq),
+        .xv(dv[0]), .x(act), .y(y));
+    end
+  endgenerate
 
   // ---------------- result RAMs: port 1 = CPU, port 2 = accumulate read
   wire [32*N-1:0] res_cpu;
@@ -199,7 +209,7 @@ module sd_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter Q
     r_region <= region;
     r_col <= addr[2 + AW +: LN];
     r_bank <= NB > 1 ? addr[2 +: (LNB > 0 ? LNB : 1)] : 0;
-    r_reg <= addr[2] ? {N[7:0], DW[7:0], AW[7:0], QD[7:0]} : {15'd0, busy, qcnt, done};
+    r_reg <= addr[2] ? {N[7:0], TERNARY[0], DW[6:0], AW[7:0], QD[7:0]} : {15'd0, busy, qcnt, done};
   end
   assign rdata = r_region == 2'd1 ? act_cpu[32 * r_bank +: 32] :
                  r_region == 2'd2 ? res_cpu[32 * r_col +: 32] : r_reg;

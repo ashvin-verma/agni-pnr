@@ -338,10 +338,18 @@ def dma_descs():
     ]
 
 
-def dma_model(n):
+def dma_weights_t(n, ternary):
+    """int8 sets (dma_weights) or ternary sets in {-1, 0, +1} (tsa_prog.tsa_weights)."""
+    if ternary:
+        from tsa_prog import tsa_weights
+        return tsa_weights(n)
+    return dma_weights(n)
+
+
+def dma_model(n, ternary=0):
     """Result RAMs after the DMA run, from the matrix arithmetic alone."""
     m = 0xFFFFFFFF
-    w, x = dma_weights(n), dma_acts(n)
+    w, x = dma_weights_t(n, ternary), dma_acts(n)
     res = [[None] * DMA_DEPTH for _ in range(n)]
     for src, ln, ss, dst, ds, k, acc in dma_descs():
         for v in range(ln):
@@ -438,12 +446,12 @@ def program_dma(n):
     return img
 
 
-def expected_dma(n):
+def expected_dma(n, ternary=0):
     m = 0xFFFFFFFF
     nb = n // 4
     out = pack_words(dma_acts(n)[5])
-    out.append((n << 24) | (8 << 16) | (5 << 8) | DMA_QD)
-    res = dma_model(n)
+    out.append((n << 24) | (ternary << 23) | (8 << 16) | (5 << 8) | DMA_QD)
+    res = dma_model(n, ternary)
     ck = 0
     for r in range(DMA_DEPTH):
         for j in range(n):
@@ -455,26 +463,32 @@ def expected_dma(n):
     return out
 
 
-def write_dma(n):
+def write_dma(n, ternary=0):
+    """int8 (pico_dmaN, dmaN_wNN.hex: 8 bits per weight) or ternary (pico_tdmaN,
+    tdmaN_wNN.hex: 2 bits per weight, bit 0 nonzero, bit 1 negative)."""
     assert n % 4 == 0 and 4 <= n <= 8
-    w = dma_weights(n)
+    name = ("pico_tdma%d" if ternary else "pico_dma%d") % n
+    pfx = ("tdma%d" if ternary else "dma%d") % n
+    w = dma_weights_t(n, ternary)
+    enc = (lambda v: {0: 0, 1: 1, -1: 3}[v]) if ternary else (lambda v: v & 0xFF)
+    wb = 2 if ternary else 8
     for i in range(n):
-        with open("dma%d_w%02d.hex" % (n, i), "w") as f:
-            f.write("\n".join("%0*x" % (2 * n, sum((w[k][i][j] & 0xFF) << (8 * j) for j in range(n)))
+        with open("%s_w%02d.hex" % (pfx, i), "w", newline="\n") as f:
+            f.write("\n".join("%0*x" % ((wb * n + 3) // 4, sum(enc(w[k][i][j]) << (wb * j) for j in range(n)))
                               for k in range(SA_SETS)) + "\n")
     img = program_dma(n)
-    with open("pico_dma%d.hex" % n, "w") as f:
+    with open(name + ".hex", "w", newline="\n") as f:
         f.write("\n".join("%08x" % v for v in img) + "\n")
-    exp = expected_dma(n)
-    with open("pico_dma%d.exp" % n, "w") as f:
+    exp = expected_dma(n, ternary)
+    with open(name + ".exp", "w", newline="\n") as f:
         f.write("\n".join("%08x" % v for v in exp) + "\n")
-    print("pico_dma%d.hex + dma%d_w00..%02d.hex: %d expected stores" % (n, n, n - 1, len(exp)))
+    print("%s.hex + %s_w00..%02d.hex: %d expected stores" % (name, pfx, n - 1, len(exp)))
 
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:2] == ["dma"]:
-        write_dma(int(sys.argv[2]) if len(sys.argv) > 2 else 4)
+    if sys.argv[1:2] in (["dma"], ["tdma"]):
+        write_dma(int(sys.argv[2]) if len(sys.argv) > 2 else 4, int(sys.argv[1] == "tdma"))
         sys.exit(0)
     if sys.argv[1:] == ["sa"]:
         write_sa()
