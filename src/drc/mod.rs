@@ -354,14 +354,8 @@ impl Default for Opts {
     fn default() -> Self {
         Self {
             levers: true,
-            stub_depth: std::env::var("AGNI_DRC_STUB_DEPTH")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(2),
-            max_examples: std::env::var("AGNI_DRC_EXAMPLES")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(8),
+            stub_depth: crate::config::get().signoff.drc_stub_depth,
+            max_examples: crate::config::get().signoff.drc_examples,
         }
     }
 }
@@ -1496,7 +1490,7 @@ fn check_nets(lay: &Layout, rep: &mut Report) {
                         (_, true) => "ERC.LOOP.2",
                         _ => "ERC.LOOP.1",
                     };
-                    if std::env::var("AGNI_DRC_LOOP_DUMP").is_ok() {
+                    if crate::config::get().diag.drc_loop_dump {
                         let cells: Vec<String> = mem
                             .iter()
                             .enumerate()
@@ -1597,7 +1591,7 @@ pub fn run_flow(
     let opts = Opts::default();
     let lay = Layout::from_flow(netlist, celllib, placement, routing, &opts);
     // AGNI_DRC_PROBE=x,y,z: dump the 3x3x3 block neighbourhood (debug)
-    if let Ok(v) = std::env::var("AGNI_DRC_PROBE") {
+    if let Some(v) = crate::config::get().diag.drc_probe.clone() {
         let c: Vec<i32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
         if c.len() == 3 {
             for dy in -1..=1 {

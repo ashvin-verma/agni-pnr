@@ -27,11 +27,11 @@ pub struct FlowConfig {
 
 impl Default for FlowConfig {
     fn default() -> Self {
-        let envi = |k: &str, d: i32| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+        let l = &crate::config::get().route.lattice;
         FlowConfig {
-            layers: envi("AGNI_LATTICE_LAYERS", 5),
-            gap_x: envi("AGNI_LATTICE_GAP_X", 2),
-            gap_z: envi("AGNI_LATTICE_GAP_Z", 6),
+            layers: l.layers,
+            gap_x: l.gap_x,
+            gap_z: l.gap_z,
             anneal: true,
         }
     }

@@ -649,7 +649,7 @@ impl McSim {
         self.settle(settle_ticks);
 
         if let Some(clk) = clock {
-            if std::env::var("AGNI_MC_PULSE").is_ok() && !self.clock_pins.is_empty() {
+            if crate::config::get().diag.mc_pulse && !self.clock_pins.is_empty() {
                 self.pulse_probe(clk, settle_ticks)?;
             } else {
                 self.set_input(clk, true)?;
