@@ -335,6 +335,31 @@ After: **0 HARD**, 37 failed nets, 480s.
 - **Constant nets**: resolved for picorv32 (none needed). Revisit only
   if a future design has constant-fed CELL inputs.
 
+## Run layer: design.yaml, run directories, farm (2026-12-03, branch run-layer)
+
+Reference: `docs/config.md`. Every flow knob is a typed key in `src/config.rs` (`config::get()`);
+no `std::env::var` for a knob outside that module.
+- **Config**: `--config design.yaml` (repeatable), `--set key=value`, on every subcommand. The 94
+  `AGNI_*` env vars still work for one release as a deprecated override (warning per var; table in
+  docs/config.md, `agni-pnr config --env-table`). Order: defaults < files < env < `--set`.
+  Invalid values and unknown keys are errors.
+- **Run dir** (`--run-dir`, default `runs/<time>-<cmd>-<pid>`): `manifest.json` (git rev, binary
+  hash, argv, resolved config + hash + sources, input file hashes) and `metrics.json` (failed nets,
+  hard-pass failures, DRC HARD, router/hold violations, route hash, wire blocks, repeaters, die,
+  reg2reg, high, period, lockstep, CHECK, wall, peak RSS). `route_hash` = sorted route dump, the
+  suite's bit-identity measure.
+- **flow**: `agni-pnr flow --config farm/designs/X.yaml [--set place.seed=2]`: gpl (or
+  `place.init`) + the sign-off of `test.kind`; replaces the flow.sh family.
+- **farm**: `agni-pnr farm farm/full.yaml` (suite + picorv32_macro, pico_soc, pico_soc_rf, SERV,
+  SHA-256 on seeds 1-3) through tmp/heavy.sh, QoR table, diff vs `farm/baselines/*.json` by QoR
+  envelopes (exact route hashes only for the suite). Large-design netlists not in git live in
+  `C:/Users/ashvi/agni-pnr/tmp/corpus/`.
+- **Hard errors now**: a cell type without a library cell (an unmapped `$mem_v2` used to become
+  1x1x1 NOT placeholders: set `synthesis.memories.regfile: macro`), `signoff.engine` other than
+  the in-process MCHPRS engines, `signoff.vanilla_rules: true` (until the vanilla-compat branch).
+- Adding a knob: a field in `src/config.rs` (with its default), read via `config::get()`, a row in
+  docs/config.md. No new env vars.
+
 ## Conventions
 
 - Rust 2021 edition, all deps in Cargo.toml.

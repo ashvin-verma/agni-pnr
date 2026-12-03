@@ -112,7 +112,7 @@ fn build_rig(ty: &str, seed: u64, n_foreign: usize) -> Option<Rig> {
         nets.push(LNet { id, name: format!("f{id}"), src, src_lever: true, src_strength: 16, sinks, clock: false });
         lever.push(Some(src));
     }
-    let cfg = PfConfig { verbose: std::env::var("AGNI_LATTICE_VERBOSE").is_ok(), ..Default::default() };
+    let cfg = PfConfig { verbose: crate::config::get().diag.lattice_verbose, ..Default::default() };
     let mut r = Router::new(&mut f.grid, nets, cfg);
     let res = r.run();
     if !res.converged {

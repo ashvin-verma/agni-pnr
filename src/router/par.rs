@@ -129,7 +129,7 @@ impl GridView for SpecGrid<'_> {
 /// long nets become eligible for speculation by estimated tube volume.
 fn spec_tiles() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_SPEC_TILES").map(|v| v == "1").unwrap_or(false))
+    *E.get_or_init(|| crate::config::get().route.parallel.spec_tiles)
 }
 
 pub(super) struct SpecResult {
@@ -169,7 +169,7 @@ fn speculate_net(
 /// sinks first; the attempt with fewer failed sinks is committed.
 pub(super) fn net_retry() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_NET_RETRY").map(|v| v == "1").unwrap_or(false))
+    *E.get_or_init(|| crate::config::get().route.parallel.net_retry)
 }
 
 /// Write-through view of the live grid that journals every cell word it
@@ -286,10 +286,7 @@ pub(super) fn route_net_retrying(
 /// half the logical CPUs leaves headroom for the main thread / other work and
 /// speculation hit-rate falls off past ~8 workers (more conflict re-runs).
 pub(super) fn par_threads() -> usize {
-    if let Some(n) = std::env::var("AGNI_THREADS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-    {
+    if let Some(n) = crate::config::get().route.parallel.threads {
         return n.max(1);
     }
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -357,12 +354,10 @@ pub(super) fn route_hard_pass(
     on_done: &mut dyn FnMut(usize, bool),
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let verify = std::env::var("AGNI_PAR_VERIFY")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    let batch = std::env::var("AGNI_PAR_BATCH")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
+    let pc = &crate::config::get().route.parallel;
+    let verify = pc.verify;
+    let batch = pc
+        .batch
         .unwrap_or(8 * threads)
         .max(1);
     let mut scratches: Vec<AstarScratch> =

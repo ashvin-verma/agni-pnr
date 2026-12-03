@@ -342,7 +342,7 @@ fn run(trials: usize, seed: u64, solid: bool, any_layer: bool, mutate: u32) -> F
 }
 
 fn trials(default: usize) -> usize {
-    std::env::var("AGNI_LATTICE_FUZZ_TRIALS").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    crate::config::get().diag.lattice_fuzz_trials.unwrap_or(default)
 }
 
 fn check_clean(st: &FuzzStats, what: &str) {

@@ -358,9 +358,7 @@ impl OccupancyGrid {
             pin_stub_depth: 1,
             src_stub_depth: 1,
             corridor_owner: HashMap::new(),
-            corridor_owned: std::env::var("AGNI_CORRIDOR_OWNED")
-                .map(|v| v != "0")
-                .unwrap_or(false),
+            corridor_owned: crate::config::get().route.corridor_owned,
             lever_cells: HashSet::new(),
             lever_guard: true,
             analog_nets: HashSet::new(),
@@ -1473,7 +1471,7 @@ pub(crate) mod prof {
     pub static POPS_BY_Y: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
     pub fn on() -> bool {
         static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *E.get_or_init(|| std::env::var("AGNI_PROF").map(|v| v == "1").unwrap_or(false))
+        *E.get_or_init(|| crate::config::get().diag.prof)
     }
     pub fn add(c: &AtomicU64, v: u64) {
         c.fetch_add(v, Relaxed);
@@ -1512,7 +1510,7 @@ pub(crate) mod prof {
 
 fn band_enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_BAND").map(|v| v != "0").unwrap_or(true))
+    *E.get_or_init(|| crate::config::get().route.band)
 }
 
 /// AGNI_SINK_BOOST (default on, =0 disables): on large designs (bounded_fallback) accept
@@ -1521,7 +1519,7 @@ fn band_enabled() -> bool {
 /// change 3).
 fn sink_boost_enabled() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_SINK_BOOST").map(|v| v != "0").unwrap_or(true))
+    *E.get_or_init(|| crate::config::get().route.sink_boost)
 }
 
 /// AGNI_FULL_STATE_RETRY=1 (change 4b): a hard-pass sink on a large design
@@ -1530,19 +1528,17 @@ fn sink_boost_enabled() -> bool {
 /// (long sinks) or its margin-16 window. AGNI_FULL_STATE_POPS (2 M) caps it.
 fn full_state_retry() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_FULL_STATE_RETRY").map(|v| v == "1").unwrap_or(false))
+    *E.get_or_init(|| crate::config::get().route.full_state.retry)
 }
 
 fn full_state_pops() -> usize {
     static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *E.get_or_init(|| {
-        std::env::var("AGNI_FULL_STATE_POPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000_000)
-    })
+    *E.get_or_init(|| crate::config::get().route.full_state.pops)
 }
 
 fn max_iter_override() -> Option<usize> {
     static E: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_MAX_ITER").ok().and_then(|v| v.parse().ok()))
+    *E.get_or_init(|| crate::config::get().route.max_iter)
 }
 
 /// Hard-pass pop budget mode (AGNI_CAP_MODE): `window` (default) sizes the
@@ -1553,7 +1549,7 @@ fn max_iter_override() -> Option<usize> {
 /// above 2 M cells ("itercap").
 fn cap_mode_window() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_CAP_MODE").map(|v| v != "fixed").unwrap_or(true))
+    *E.get_or_init(|| crate::config::get().route.cap.mode == crate::config::CapMode::Window)
 }
 
 const WINDOW_CAP_MAX: usize = 32_000_000;
@@ -1564,9 +1560,7 @@ const WINDOW_CAP_MAX: usize = 32_000_000;
 /// per cell; at 1x the B0 benchmark still capped 46 attempts.
 fn cap_mult() -> usize {
     static E: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *E.get_or_init(|| {
-        std::env::var("AGNI_CAP_MULT").ok().and_then(|v| v.parse().ok()).unwrap_or(4).max(1)
-    })
+    *E.get_or_init(|| crate::config::get().route.cap.mult.max(1))
 }
 
 /// Two-level (guide + tube) search, docs/routing_plan_long_nets.md change 2.
@@ -1585,14 +1579,12 @@ struct TubeCfg {
 fn tube_cfg() -> TubeCfg {
     static E: std::sync::OnceLock<TubeCfg> = std::sync::OnceLock::new();
     *E.get_or_init(|| {
-        let g = |k: &str, d: i64| -> i64 {
-            std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-        };
+        let t = &crate::config::get().route.tube;
         TubeCfg {
-            on: g("AGNI_TUBE", 1) == 1,
-            min_dist: g("AGNI_TUBE_MIN", 96).max(0) as u32,
-            tile: g("AGNI_TUBE_TILE", 8).max(1) as i32,
-            dilate: g("AGNI_TUBE_DILATE", 1).max(0) as i32,
+            on: t.enable,
+            min_dist: t.min_dist.max(0) as u32,
+            tile: t.tile.max(1) as i32,
+            dilate: t.dilate.max(0) as i32,
         }
     })
 }
@@ -1859,7 +1851,7 @@ fn guide_path<G: GridView>(
 
 fn hard_band_forced() -> bool {
     static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *E.get_or_init(|| std::env::var("AGNI_HARD_BAND").map(|v| v != "0").unwrap_or(true))
+    *E.get_or_init(|| crate::config::get().route.hard_band)
 }
 
 fn include_grid_pos(
@@ -2238,8 +2230,9 @@ fn route_guarded(
     grid.pin_stub_depth = pin_stub_depth(net_endpoints.len());
     grid.src_stub_depth = src_stub_depth(net_endpoints.len());
     // AGNI_STRICT_HAZARD=0/1 forces it (A/B)
-    grid.strict_hazard = std::env::var("AGNI_STRICT_HAZARD")
-        .map(|v| v == "1")
+    grid.strict_hazard = crate::config::get()
+        .route
+        .strict_hazard
         .unwrap_or(crate::celllib::is_large(net_endpoints.len()));
     for ne in &net_endpoints {
         claim_pin_access(&mut grid, ne, &top_level_ports);
@@ -2292,7 +2285,7 @@ fn route_guarded(
             });
             // other >200-sink nets share the y=6 plane with the clock and would
             // collide with its trunk: opt-in only (AGNI_SPINE_OTHERS=1)
-            let others = std::env::var("AGNI_SPINE_OTHERS").map(|v| v == "1").unwrap_or(false);
+            let others = crate::config::get().route.spine.others;
             if is_clock || (others && n > 200) {
                 spine_nets.insert(net.id);
             }
@@ -2553,9 +2546,9 @@ fn pin_claim_cells(
 /// shift8 in MCHPRS (8/8 -> 6/8), and the suite never seals a pin anyway.
 /// Depth 3/4 over-reserve small nets (small-net fails 15/20 vs 9; full 38).
 fn pin_stub_depth(n_nets: usize) -> i32 {
-    std::env::var("AGNI_PIN_STUB_DEPTH")
-        .ok()
-        .and_then(|s| s.parse().ok())
+    crate::config::get()
+        .route
+        .pin_stub_depth
         .unwrap_or(if crate::celllib::is_large(n_nets) { 2 } else { 1 })
 }
 
@@ -2565,15 +2558,15 @@ fn pin_stub_depth(n_nets: usize) -> i32 {
 /// input depth 2) depth 2 cut full-run failures 43 -> 35, small-net 9 -> 4;
 /// depth 3 was worse (38 / 8). Size-gated with `pin_stub_depth`.
 fn src_stub_depth(n_nets: usize) -> i32 {
-    std::env::var("AGNI_SRC_STUB_DEPTH")
-        .ok()
-        .and_then(|s| s.parse().ok())
+    crate::config::get()
+        .route
+        .src_stub_depth
         .unwrap_or(if crate::celllib::is_large(n_nets) { 2 } else { 1 })
 }
 
 fn pin_support_claims() -> bool {
     static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *B.get_or_init(|| std::env::var("AGNI_PIN_SUPPORT_CLAIMS").map(|v| v != "0").unwrap_or(true))
+    *B.get_or_init(|| crate::config::get().route.pin_support_claims)
 }
 
 fn claim_pin_access(
@@ -2775,7 +2768,7 @@ fn route_net<G: GridView>(
 /// AGNI_TIMING_ROUTE=1: after a complete route, re-route the nets on the worst
 /// setup paths with their critical sinks first (repair.rs `timing_pass`).
 fn timing_route() -> bool {
-    std::env::var("AGNI_TIMING_ROUTE").map(|v| v == "1").unwrap_or(false)
+    crate::config::get().route.timing_route.enable
 }
 
 /// Post-process one freshly found branch path against the net's tree state:
@@ -2916,7 +2909,7 @@ fn stratum_bounds(n: usize) -> Vec<(usize, usize)> {
 ///
 /// STRATA wins over SAMPLE wins over FIRST_N when several are set.
 fn build_attempt_mask(n: usize, route_first_n: usize) -> Vec<bool> {
-    if let Ok(spec) = std::env::var("AGNI_ROUTE_STRATA") {
+    if let Some(spec) = crate::config::get().diag.route_strata.clone() {
         let mut mask = vec![false; n];
         for part in spec.split(',') {
             let part = part.trim();
@@ -2949,10 +2942,7 @@ fn build_attempt_mask(n: usize, route_first_n: usize) -> Vec<bool> {
         );
         return mask;
     }
-    if let Some(k) = std::env::var("AGNI_ROUTE_SAMPLE")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .map(|k| k.max(1))
+    if let Some(k) = crate::config::get().diag.route_sample.map(|k| k.max(1))
     {
         let mask: Vec<bool> = (0..n).map(|i| i % k == 0).collect();
         log::info!(
@@ -3034,7 +3024,7 @@ fn route_with_negotiation(
     // (AGNI_CHECK=0 turns it off).
     // Large designs skip negotiation, so they are checked once (~2 s).
     let do_check =
-        config.check_invariants && std::env::var("AGNI_CHECK").map(|v| v != "0").unwrap_or(true);
+        config.check_invariants && crate::config::get().signoff.router_check;
 
     // --- Fast experiment loop knobs (env-gated, never set in normal runs) ---
     // AGNI_ROUTE_FIRST_N: attempt to route only the first N nets (by the
@@ -3046,9 +3036,9 @@ fn route_with_negotiation(
     //   benchmark finishes in minutes instead of hours.
     // AGNI_FAIL_DIAG=<path>: dump per-failed-net diagnostics after the hard
     //   pass (before negotiation) to <path>.
-    let env_usize = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
-    let route_first_n = env_usize("AGNI_ROUTE_FIRST_N").unwrap_or(net_endpoints.len());
-    let fail_diag_path = std::env::var("AGNI_FAIL_DIAG").ok();
+    let cfg = crate::config::get();
+    let route_first_n = cfg.diag.route_first_n.unwrap_or(net_endpoints.len());
+    let fail_diag_path = cfg.diag.fail_diag.clone();
     // AGNI_ROUTE_SAMPLE=K / AGNI_ROUTE_STRATA="lo-hi:K,lo-hi:K,..." — SIZE-
     //   STRATIFIED benchmark sampling. `attempt[i]` decides whether net i (in
     //   the smallest-bbox-first order) is routed at all. Un-attempted nets are
@@ -3090,8 +3080,8 @@ fn route_with_negotiation(
     let mut done = 0usize;
     let mut next_mark = 500usize;
     // AGNI_CKPT_SAVE / AGNI_CKPT_LOAD: hard-pass checkpoint (see ckpt.rs).
-    let ckpt_load = std::env::var("AGNI_CKPT_LOAD").ok();
-    let ckpt_save = std::env::var("AGNI_CKPT_SAVE").ok();
+    let ckpt_load = cfg.diag.ckpt_load.clone();
+    let ckpt_save = cfg.diag.ckpt_save.clone();
     let ckpt_fp = if ckpt_load.is_some() || ckpt_save.is_some() {
         ckpt::fingerprint(grid, net_endpoints, &attempt, route_first_n, config)
     } else {
@@ -3132,7 +3122,7 @@ fn route_with_negotiation(
         .filter(|&i| attempt[i] && !spine_done.contains(&i))
         .collect();
     let par_threads = par::par_threads();
-    let par_min_nets = env_usize("AGNI_PAR_MIN_NETS").unwrap_or(500);
+    let par_min_nets = cfg.route.parallel.min_nets;
     let use_par = par_threads > 1 && net_endpoints.len() >= par_min_nets;
     let mut hard_done = |idx: usize, ok: bool| {
         fully_routed[idx] = ok;
@@ -3190,6 +3180,7 @@ fn route_with_negotiation(
         net_endpoints.len(),
         attempted_total
     );
+    crate::run::metric("hard_failed", queue.len());
     prof::dump("hard-end");
     {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3306,7 +3297,9 @@ fn route_with_negotiation(
     // large designs. Reactive + size-gated ⇒ the crown-jewel suite is
     // untouched (every suite design routes in the hard pass, and even if one
     // failed it stays on the ≥3 threshold).
-    let corridor_min = env_usize("AGNI_CORRIDOR_MIN")
+    let corridor_min = cfg
+        .route
+        .corridor_min
         .map(|v| v as i32)
         .unwrap_or(if bounded_fallback { 1 } else { 3 });
     for (idx, ne) in net_endpoints.iter().enumerate() {
@@ -3342,17 +3335,15 @@ fn route_with_negotiation(
     // PROCESS_CAP / wall-time are overridable for the fast experiment loop so a
     // benchmark can bound negotiation to minutes (AGNI_NEG_PROCESS_CAP /
     // AGNI_NEG_MAX_SECS); default 60k processes, unbounded wall.
-    let process_cap: usize = env_usize("AGNI_NEG_PROCESS_CAP").unwrap_or(60_000);
-    let neg_max_secs: Option<f64> = std::env::var("AGNI_NEG_MAX_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok());
+    let process_cap: usize = cfg.route.negotiation.process_cap;
+    let neg_max_secs: Option<f64> = cfg.route.negotiation.max_secs;
     // Change 5 (docs/routing_plan_long_nets.md): on large designs negotiation
     // recovers nothing (picorv32 full run: 0 of 184 in 120 s; earlier 0 of 285
     // in 600 s while unrouted rose to 452) and the best-snapshot rule already
     // ships the hard-pass result, so it is skipped unless AGNI_NEG=1. This
     // overrides AGNI_NEG_MAX_SECS. Small designs are unaffected.
     let neg_max_secs = if bounded_fallback
-        && std::env::var("AGNI_NEG").map(|v| v != "1").unwrap_or(true)
+        && !cfg.route.negotiation.large
     {
         if !queue.is_empty() {
             log::info!(
@@ -3380,7 +3371,7 @@ fn route_with_negotiation(
     // 3288 / 5117 — both ~1200 attempts after their last global best). A
     // sampled benchmark must scale it with the sample or it will stop at a
     // different point on the recovery curve than the run it is predicting.
-    let no_improve_limit: usize = env_usize("AGNI_NEG_NO_IMPROVE").unwrap_or(1_200);
+    let no_improve_limit: usize = cfg.route.negotiation.no_improve;
 
     let mut requeues: Vec<u32> = vec![0; net_endpoints.len()];
     let mut processed = 0usize;
@@ -3413,9 +3404,7 @@ fn route_with_negotiation(
     // so the global unrouted count tracks real quality instead of cascade
     // backlog — which is what the best-snapshot checkpoint and NO_IMPROVE stop
     // both key on.
-    let victim_first = std::env::var("AGNI_NEG_VICTIM_FIRST")
-        .map(|v| v != "0")
-        .unwrap_or(false);
+    let victim_first = cfg.route.negotiation.victim_first;
     let mut evictions = 0usize;
     let mut collateral = 0usize;
     let mut window_ripups = 0usize;

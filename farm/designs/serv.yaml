@@ -1,0 +1,7 @@
+# SERV (olofk/serv, seq synthesis, enable flops). Netlist from the design2 branch (corpus dir).
+design:
+  top: serv_rf_top
+  netlist: C:/Users/ashvi/agni-pnr/tmp/corpus/serv_seq_synth.json
+test:
+  kind: vectors
+  vectors: examples/serv/serv.tv

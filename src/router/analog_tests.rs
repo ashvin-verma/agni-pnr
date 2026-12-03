@@ -43,6 +43,9 @@ fn analog_net_exact_strength_in_mchprs() {
         placement_init: None,
         refine_temp: 0.5,
         drc: true,
+        config: Vec::new(),
+        sets: Vec::new(),
+        run_dir: None,
     };
     let rc = crate::router::RouterConfig { routing_layers: 8, ..Default::default() };
     let (pl, rt) = crate::pnr_best_spacing(&nl, &lib, &cli, true, &rc).unwrap();

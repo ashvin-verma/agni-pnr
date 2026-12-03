@@ -260,7 +260,7 @@ impl<'a> LockstepPort<'a> {
             watch: Vec::new(),
             watch_edge: 0,
             mc_next_edge_hint: 0,
-            watch_on: std::env::var("AGNI_LOCKSTEP_SETTLE").map_or(false, |v| v == "1"),
+            watch_on: crate::config::get().signoff.lockstep.settle_watch,
             settle_summary: SettleSummary::default(),
         }
     }

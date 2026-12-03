@@ -1,0 +1,10 @@
+# 7-design suite: anneal placer, small-design path, combinational vectors in MCHPRS (sim-mc)
+design:
+  top: shift8
+  netlist: examples/shift8_synth.json
+place:
+  engine: anneal
+test:
+  kind: settle
+  vectors: examples/shift8.tv
+  settle_ticks: 128

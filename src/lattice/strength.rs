@@ -38,7 +38,7 @@ pub fn plan(net: &LNet, t: &Tree) -> Option<Vec<(N, N, u8)>> {
         for &(v, k) in children.get(&u).map(|c| c.as_slice()).unwrap_or(&[]) {
             let nv = need[&v];
             if nv > 15 {
-                if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+                if crate::config::get().diag.lattice_diag {
                     eprintln!("DIAG strength: net {} needs {} at {:?} (via chain too long)", net.name, nv, v);
                 }
                 return None;
@@ -52,7 +52,7 @@ pub fn plan(net: &LNet, t: &Tree) -> Option<Vec<(N, N, u8)>> {
         need.insert(u, n);
     }
     if net.src_strength < need[&net.src] {
-        if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+        if crate::config::get().diag.lattice_diag {
             eprintln!("DIAG strength: net {} needs {} at source, has {}", net.name, need[&net.src], net.src_strength);
         }
         return None;
@@ -90,7 +90,7 @@ type RepMap = HashMap<(N, N), u8>;
 fn equalize(net: &LNet, children: &HashMap<N, Vec<(N, Mv)>>, reps: &mut Vec<(N, N, u8)>) -> Option<()> {
     let mut rep: RepMap = reps.iter().map(|&(u, v, d)| ((u, v), d)).collect();
     let sinks: HashSet<N> = net.sinks.iter().map(|s| s.0).collect();
-    let diag = std::env::var("AGNI_LATTICE_DIAG").is_ok();
+    let diag = crate::config::get().diag.lattice_diag;
     fn count(u: N, ch: &HashMap<N, Vec<(N, Mv)>>, sinks: &HashSet<N>, rep: &mut RepMap, diag: bool) -> Option<i32> {
         let kids = ch.get(&u).cloned().unwrap_or_default();
         if kids.is_empty() {

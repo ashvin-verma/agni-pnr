@@ -116,8 +116,7 @@ pub const LARGE_DESIGN_NETS: usize = 500;
 /// Does a design with `n_nets` nets get the large-design defaults?
 /// AGNI_LARGE_NETS moves the threshold (experiments only).
 pub fn is_large(n_nets: usize) -> bool {
-    let t = std::env::var("AGNI_LARGE_NETS").ok().and_then(|s| s.parse().ok());
-    n_nets > t.unwrap_or(LARGE_DESIGN_NETS)
+    crate::config::get().is_large(n_nets)
 }
 
 #[derive(Debug, Clone)]
@@ -135,9 +134,10 @@ impl CellLibrary {
     /// Default library; comparator-based alternates are selected by env
     /// (AGNI_CELL_XOR=cmp, AGNI_CELL_MUX=cmp), otherwise the classic cells.
     pub fn new() -> Self {
-        let on = |k: &str| std::env::var(k).map(|v| v == "cmp").unwrap_or(false);
-        let mut lib = Self::with_alternates(on("AGNI_CELL_XOR"), on("AGNI_CELL_MUX"));
-        if std::env::var("AGNI_DFF").map_or(false, |v| v == "fall") {
+        use crate::config::{CellVariant, DffMode};
+        let s = &crate::config::get().synthesis;
+        let mut lib = Self::with_alternates(s.cells.xor == CellVariant::Cmp, s.cells.mux == CellVariant::Cmp);
+        if s.dff == DffMode::Fall {
             lib.use_dff_fall();
         }
         lib
@@ -150,14 +150,16 @@ impl CellLibrary {
     /// hold is checked at sign-off either way.
     pub fn for_netlist(nl: &crate::netlist::Netlist) -> Self {
         let mut lib = Self::new();
-        if std::env::var("AGNI_DFF").is_err() && is_large(nl.nets.len()) {
+        use crate::config::DffMode;
+        let dff = crate::config::get().synthesis.dff;
+        if dff == DffMode::Auto && is_large(nl.nets.len()) {
             lib.use_dff_fall();
         }
         // ROM macros register their address in falling-launch flops, so the
         // design's flops must launch on the fall too
         if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_ROM_")) && !lib.dff_fall {
-            if std::env::var("AGNI_DFF").map_or(false, |v| v == "classic") {
-                panic!("ROM macros need the falling-launch flops (AGNI_DFF=classic was given)");
+            if dff == DffMode::Classic {
+                panic!("ROM macros need the falling-launch flops (synthesis.dff = classic was given)");
             }
             lib.use_dff_fall();
         }
@@ -293,6 +295,28 @@ impl CellLibrary {
 
     pub fn get(&self, name: &str) -> Option<&CellDef> {
         self.cells.get(name)
+    }
+
+    /// Every cell type of the netlist has a definition. An unknown type is an
+    /// error, never a stand-in cell: an unmapped `$mem_v2` used to be placed
+    /// as a 1x1x1 NOT and "route" with 0 failed nets.
+    pub fn check_netlist(&self, nl: &crate::netlist::Netlist) -> anyhow::Result<()> {
+        let mut missing: std::collections::BTreeMap<&str, usize> = Default::default();
+        for c in &nl.cells {
+            if self.get(&c.cell_type).is_none() {
+                *missing.entry(c.cell_type.as_str()).or_default() += 1;
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let list: Vec<String> = missing.iter().map(|(t, n)| format!("{} x{}", t, n)).collect();
+        let hint = if missing.contains_key("$mem_v2") {
+            "; a $mem_v2 register file needs synthesis.memories.regfile: macro (was AGNI_MEM_MACRO=1), or synthesize memories to flops"
+        } else {
+            ""
+        };
+        anyhow::bail!("netlist '{}': no cell definition for {}{}", nl.top_module, list.join(", "), hint)
     }
 
     fn register_builtins(&mut self) {

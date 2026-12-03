@@ -232,7 +232,7 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
     })
 }
 
-/// `AGNI_MEM_MACRO=1`: unmapped `$mem_v2` register files become one
+/// `synthesis.memories.regfile: macro` (was `AGNI_MEM_MACRO=1`): unmapped `$mem_v2` register files become one
 /// `$__AGNI_RF_{words}x{bits}_` macro cell (`celllib::mem::regfile`) with
 /// one-bit ports C, WE, WA[i], WD[b], RA1[i], RA2[i], RD1[b], RD2[b].
 /// Only the shape the macro implements is accepted; anything else is an
@@ -241,10 +241,10 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
 /// enable; RD_EN tied 1, no read resets; no INIT; same-edge read of the
 /// written word = new data (RD_TRANSPARENCY_MASK) or undefined
 /// (RD_COLLISION_X_MASK) - the macro is write-first.
-/// Without the env, a `$mem_v2` cell is passed through unchanged (and the
-/// flow rejects it as an unknown cell type).
+/// Without it (`synthesis.memories.regfile: none`), a `$mem_v2` cell is
+/// passed through unchanged and `CellLibrary::check_netlist` rejects it.
 fn lower_memories(cells: &HashMap<String, YosysCell>) -> Result<HashMap<String, YosysCell>> {
-    let on = std::env::var("AGNI_MEM_MACRO").map_or(false, |v| v == "1");
+    let on = crate::config::get().synthesis.memories.regfile == crate::config::RegfileMap::Macro;
     let mut out = HashMap::with_capacity(cells.len());
     for (name, c) in cells {
         // a memory without write ports is a ROM: always lowered

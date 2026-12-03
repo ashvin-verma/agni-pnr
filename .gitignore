@@ -6,3 +6,5 @@ sim-env/logs/
 sim-env/world/
 tmp/
 *.log
+runs/
+__pycache__/

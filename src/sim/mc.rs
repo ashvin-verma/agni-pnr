@@ -649,7 +649,7 @@ impl McSim {
         self.settle(settle_ticks);
 
         if let Some(clk) = clock {
-            if std::env::var("AGNI_MC_PULSE").is_ok() && !self.clock_pins.is_empty() {
+            if crate::config::get().diag.mc_pulse && !self.clock_pins.is_empty() {
                 self.pulse_probe(clk, settle_ticks)?;
             } else {
                 self.set_input(clk, true)?;
@@ -1215,6 +1215,9 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
         placement_init: None,
         refine_temp: 0.5,
         drc: false,
+        config: Vec::new(),
+        sets: Vec::new(),
+        run_dir: None,
     };
     let rc = crate::router::RouterConfig {
         routing_layers: 8,

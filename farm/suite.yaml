@@ -1,0 +1,13 @@
+# The 7-design suite (anneal placer: no seed dimension). Run from the repo root:
+#   agni-pnr farm farm/suite.yaml [--bin B] [--update-baseline]
+baseline: farm/baselines/suite.json
+envelope:
+  exact: true             # the suite must route bit-identically (refactors)
+designs:
+  - {name: xor_gate, config: farm/designs/xor_gate.yaml, peak_gb: 0.3}
+  - {name: counter4, config: farm/designs/counter4.yaml, peak_gb: 0.3}
+  - {name: adder4, config: farm/designs/adder4.yaml, peak_gb: 0.3}
+  - {name: sevenseg, config: farm/designs/sevenseg.yaml, peak_gb: 0.3}
+  - {name: alu4, config: farm/designs/alu4.yaml, peak_gb: 0.3}
+  - {name: shift8, config: farm/designs/shift8.yaml, peak_gb: 0.3}
+  - {name: mult4, config: farm/designs/mult4.yaml, peak_gb: 0.3}

@@ -1,0 +1,16 @@
+# picorv32 with the 32x32 register-file macro (tier), picorv32 bus program, full-pin lockstep.
+# Netlist: tmp/rfm/picorv32_macro.json (not tracked; copied to the corpus dir).
+design:
+  top: picorv32
+  netlist: C:/Users/ashvi/agni-pnr/tmp/corpus/picorv32_macro.json
+synthesis:
+  memories:
+    regfile: macro          # was AGNI_MEM_MACRO=1; without it the netlist is rejected
+place:
+  engine: gpl
+test:
+  kind: cpu
+  cycles: 1100
+signoff:
+  lockstep:
+    dump: 0

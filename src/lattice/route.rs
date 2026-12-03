@@ -322,7 +322,7 @@ impl<'a> Router<'a> {
             let mut ok = false;
             for _attempt in 0..12 {
                 let Some(path) = self.astar(ni, &in_tree, &sink_set, s, via_cost, &banned) else {
-                    if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+                    if crate::config::get().diag.lattice_diag {
                         eprintln!("DIAG2 net {} no A* path to {:?} (banned {})", id, s, banned.len());
                     }
                     break;
@@ -362,7 +362,7 @@ impl<'a> Router<'a> {
                     }
                     let n = self.trees[ni].claims.len() - committed.len();
                     self.trees[ni].claims.truncate(n);
-                    if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+                    if crate::config::get().diag.lattice_diag {
                         eprintln!("DIAG2 net {} self-conflict on move {:?} (path len {})", id, b, path.len());
                     }
                     banned.insert(b);
@@ -377,7 +377,7 @@ impl<'a> Router<'a> {
                 break;
             }
             if !ok {
-                if std::env::var("AGNI_LATTICE_DIAG").is_ok() {
+                if crate::config::get().diag.lattice_diag {
                     let mut esc = vec![];
                     for (di, dj) in DIRS {
                         for (dk, k) in [(0, Mv::Flat), (1, Mv::Up)] {

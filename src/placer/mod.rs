@@ -14,10 +14,7 @@ const DETAIL_PASSES: usize = 3;
 /// spacing: every port net funnels through this one row, and pitch is
 /// the row's routing capacity.
 fn port_pitch() -> i32 {
-    std::env::var("AGNI_PORT_PITCH")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(4)
+    crate::config::get().place.port_pitch
 }
 const TOP_LEVEL_PORT_CELL_ID: CellId = u32::MAX;
 
@@ -36,11 +33,7 @@ pub const TIER_PITCH: i32 = 12;
 
 /// Number of stacked logic layers: 2 with `AGNI_3D=1`, else 1.
 pub fn tiers() -> usize {
-    match std::env::var("AGNI_3D").as_deref() {
-        Ok("1") => 2,
-        Ok("0") | Err(_) => 1,
-        Ok(v) => panic!("AGNI_3D={}: expected 0 or 1", v),
-    }
+    crate::config::get().place.layers as usize
 }
 
 /// Stacked layers: (cells per layer, nets with endpoints on more than one
@@ -98,12 +91,7 @@ pub struct PlacerConfig {
 
 impl Default for PlacerConfig {
     fn default() -> Self {
-        let envi = |k: &str, d: i32| {
-            std::env::var(k)
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(d)
-        };
+        let pc = &crate::config::get().place;
         Self {
             chunk_size: 16,
             max_chunks_x: 4,
@@ -113,8 +101,8 @@ impl Default for PlacerConfig {
             // rules a routed wire reserves a 3-wide corridor, so tight
             // channels saturate and nets flood-fail near the port row.
             // At 8, the 40-70 cell designs route cleanly (see run_suite).
-            cell_spacing_x: envi("AGNI_SPACING_X", 8),
-            cell_spacing_z: envi("AGNI_SPACING_Z", 8),
+            cell_spacing_x: pc.spacing_x,
+            cell_spacing_z: pc.spacing_z,
         }
     }
 }
@@ -192,16 +180,12 @@ fn with_die_growth<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
 /// Target padded utilisation for large designs: `AGNI_TARGET_UTIL` (0 = the
 /// old fixed 10/3 rule), default `DEFAULT_TARGET_UTIL`.
 fn target_util() -> Option<f64> {
-    let u = std::env::var("AGNI_TARGET_UTIL")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .unwrap_or(DEFAULT_TARGET_UTIL);
+    let u = crate::config::get().place.target_util;
     (u > 0.0).then_some(u)
 }
 
-/// Packing efficiency assumed for several macro footprints in the die
-/// (`effective_area`): the footprints with spacing fill at most this share.
-const MACRO_PACK: f64 = 0.5;
+// Packing efficiency assumed for several macro footprints in the die
+// (`effective_area`): config key `place.macro_pack` (0.5).
 
 /// Row pitch of the standard cells (macros span many rows).
 fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
@@ -274,10 +258,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let per_row = (port_bits + tiers() as i64 - 1) / tiers() as i64;
     let port_span = (per_row * i64::from(port_pitch()) + 4) as i32;
 
-    let die_scale = std::env::var("AGNI_DIE_SCALE")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|f| *f > 0.0);
+    let die_scale = crate::config::get().place.die_scale.filter(|f| *f > 0.0);
     let util = if die_scale.is_none() && crate::celllib::is_large(netlist.nets.len()) {
         target_util()
     } else {
@@ -292,7 +273,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     };
     // Several macros: their whole footprints must fit side by side (the
     // macro slots in `import::abacus_legalize`), whatever covers the logic
-    // tier. Floor: the padded footprints at MACRO_PACK, each side at least
+    // tier. Floor: the padded footprints at place.macro_pack, each side at least
     // the largest macro plus margins. One macro keeps the old rule.
     let macro_defs: Vec<&CellDef> = netlist
         .cells
@@ -307,7 +288,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
             .sum();
         let pitch = std_row_pitch(netlist, celllib, spacing_z);
         (
-            target.max((area as f64 / MACRO_PACK).ceil() as i64),
+            target.max((area as f64 / crate::config::get().place.macro_pack).ceil() as i64),
             macro_defs.iter().map(|d| d.width + 2 * spacing_x).max().unwrap_or(0),
             macro_defs.iter().map(|d| d.depth + pitch + spacing_z).max().unwrap_or(0),
         )
@@ -348,7 +329,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     if need_x > cfg_x || need_z > cfg_z {
         let rule = match (util, die_scale) {
             (Some(u), _) => format!("target {}", u),
-            (None, Some(f)) => format!("AGNI_DIE_SCALE {}", f),
+            (None, Some(f)) => format!("place.die_scale {}", f),
             (None, None) => "10/3 rule".to_string(),
         };
         log::info!(
@@ -364,6 +345,8 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
             if grow > 0 { format!(", grown x{:.2} per side", g) } else { String::new() }
         );
     }
+    crate::run::metric("die", format!("{}x{}", need_x, need_z));
+    crate::run::metric("die_grow_steps", grow);
     (need_x, need_z)
 }
 
@@ -1218,13 +1201,13 @@ fn placement_is_legal(state: &PlacementState) -> bool {
     true
 }
 
+/// The library cell for a netlist cell type. An unknown type is a bug or a
+/// missing mapping (an unlowered `$mem_v2` without the register-file macro):
+/// `CellLibrary::check_netlist` reports it before placement, and this panics
+/// rather than place a stand-in cell.
 fn cell_def_for<'a>(celllib: &'a CellLibrary, cell_type: &str) -> &'a CellDef {
     celllib.get(cell_type).unwrap_or_else(|| {
-        log::warn!(
-            "no cell definition for '{}', using 1x1x1 placeholder",
-            cell_type
-        );
-        celllib.get("$_NOT_").unwrap()
+        panic!("no cell definition for '{}' (see CellLibrary::check_netlist)", cell_type)
     })
 }
 

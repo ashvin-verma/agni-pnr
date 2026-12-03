@@ -1,8 +1,9 @@
-//! Hard-pass checkpoint/resume (AGNI_CKPT_SAVE / AGNI_CKPT_LOAD).
+//! Hard-pass checkpoint/resume (diag.ckpt_save / diag.ckpt_load, were
+//! AGNI_CKPT_SAVE / AGNI_CKPT_LOAD).
 //!
-//! The hard pass reads no negotiation knob (corridor_sinks is empty during it,
-//! so AGNI_BAND / AGNI_CORRIDOR_OWNED / corridor_min are inert), so its end
-//! state is a config-independent snapshot. Format: little-endian raw dumps;
+//! The hard pass reads tube, band, full-state and cap knobs, so the
+//! fingerprint includes `Config::layout_hash` (every placement and route key):
+//! a checkpoint is only resumed under the config that produced it. Format: little-endian raw dumps;
 //! bool arrays bit-packed, u32 arrays stored sparsely.
 use super::*;
 use std::io::{Read, Write};
@@ -83,6 +84,9 @@ pub(super) fn fingerprint(
         }
     }
     h = fnv(h, init_desc.as_bytes());
+    // every layout-deciding config key (route.tube, route.hard_band,
+    // route.full_state, ...): a checkpoint never resumes under another config
+    h = fnv(h, &crate::config::get().layout_hash().to_le_bytes());
     for c in [route_first_n as i64, config.max_iterations as i64, config.routing_layers as i64,
               config.isolation_gap as i64, config.bend_penalty as i64, config.via_penalty as i64,
               crate::celllib::is_large(net_endpoints.len()) as i64] {

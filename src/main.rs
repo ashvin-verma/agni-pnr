@@ -1,11 +1,15 @@
 mod celllib;
 mod clocked_cmds;
+mod config;
 mod drc;
+mod farm;
+mod flow;
 mod export;
 mod lattice;
 mod netlist;
 mod placer;
 mod router;
+mod run;
 mod sim;
 mod vec_lockstep;
 
@@ -74,6 +78,21 @@ pub(crate) struct Cli {
     /// summary. Also enabled by AGNI_DRC=1.
     #[arg(long, global = true)]
     drc: bool,
+
+    /// Design configuration (design.yaml, docs/config.md); repeat to layer
+    /// several files (later wins). The deprecated AGNI_* env vars override
+    /// it, `--set` overrides both.
+    #[arg(long = "config", global = true)]
+    config: Vec<PathBuf>,
+
+    /// Override one config key: `--set place.seed=3` (repeatable)
+    #[arg(long = "set", global = true)]
+    sets: Vec<String>,
+
+    /// Run directory for manifest.json and metrics.json (default
+    /// runs/<UTC time>-<command>-<pid>)
+    #[arg(long, global = true)]
+    run_dir: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -227,6 +246,18 @@ enum Commands {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Config-driven flow (docs/config.md): place (gpl, or a saved
+    /// place.init) + route + sign-off + the test in test.kind, into a run dir
+    Flow(flow::FlowArgs),
+    /// Regression farm: a matrix of designs x seeds x configs through
+    /// tmp/heavy.sh in parallel, a QoR table and a diff against a baseline
+    Farm(farm::FarmArgs),
+    /// Print the resolved configuration (YAML) and, with --env-table, the
+    /// deprecated env var -> key table
+    Config {
+        #[arg(long)]
+        env_table: bool,
+    },
     /// Run full flow: synth check + PNR + post-PNR sim
     Test {
         /// Verilog source file
@@ -250,8 +281,67 @@ enum Commands {
 fn main() -> Result<()> {
     env_logger::init();
     let cli = Cli::parse();
+    config::install(&cli.config, &cli.sets)?;
+    let cmd = command_name(&cli);
+    if matches!(cli.command, Some(Commands::Config { .. }) | Some(Commands::Farm(_))) {
+        return dispatch(cli);
+    }
+    run::install_panic_hook();
+    run::start(&cmd, cli.run_dir.as_deref())?;
+    match dispatch(cli) {
+        Ok(()) => {
+            run::finish("ok", 0);
+            Ok(())
+        }
+        Err(e) => {
+            run::metric("error", format!("{:#}", e));
+            if run::get_metric("check").is_none() && format!("{:#}", e).contains("SIGN-OFF FAIL") {
+                run::metric("check", "FAIL");
+            }
+            run::finish("error", 1);
+            Err(e)
+        }
+    }
+}
 
+fn command_name(cli: &Cli) -> String {
+    let s = match &cli.command {
+        None | Some(Commands::Build { .. }) => "build",
+        Some(Commands::Sim { .. }) => "sim",
+        Some(Commands::SimCpu { .. }) => "sim-cpu",
+        Some(Commands::SimMc { .. }) => "sim-mc",
+        Some(Commands::SimMcClocked(_)) => "sim-mc-clocked",
+        Some(Commands::SimMcLockstep(_)) => "sim-mc-lockstep",
+        Some(Commands::SimCpuMc(_)) => "sim-cpu-mc",
+        Some(Commands::RouteBench { .. }) => "route-bench",
+        Some(Commands::Drc { .. }) => "drc",
+        Some(Commands::PlaceExport { .. }) => "place-export",
+        Some(Commands::Flow(_)) => "flow",
+        Some(Commands::Farm(_)) => "farm",
+        Some(Commands::Config { .. }) => "config",
+        Some(Commands::ExportVanilla { .. }) => "export-vanilla",
+        Some(Commands::Test { .. }) => "test",
+    };
+    s.to_string()
+}
+
+pub(crate) fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
+        Some(Commands::Flow(a)) => {
+            let cli = Cli { command: None, ..cli };
+            flow::run(&a, &cli)
+        }
+        Some(Commands::Farm(a)) => farm::run(&a),
+        Some(Commands::Config { env_table }) => {
+            print!("{}", serde_yaml_ng::to_string(config::get())?);
+            if env_table {
+                println!("# deprecated env var -> config key");
+                for (e, k) in config::env_table() {
+                    println!("# {:<26} {}", e, k);
+                }
+            }
+            Ok(())
+        }
         Some(Commands::Sim {
             ref netlist,
             ref testbench,
@@ -352,15 +442,13 @@ fn main() -> Result<()> {
         Some(Commands::PlaceExport { netlist, out }) => {
             let nl = netlist::parse_yosys_json(&std::fs::read_to_string(&netlist)?)?;
             let lib = celllib::CellLibrary::for_netlist(&nl);
+            lib.check_netlist(&nl)?;
             let mut config = placer::PlacerConfig {
                 max_chunks_x: cli.max_chunks_x,
                 max_chunks_z: cli.max_chunks_z,
                 ..Default::default()
             };
-            if let Some(z) = std::env::var("AGNI_SPACING_Z_OVERRIDE")
-                .ok()
-                .and_then(|s| s.parse().ok())
-            {
+            if let Some(z) = config::get().place.spacing_z_override {
                 config.cell_spacing_z = z;
             }
             let v = placer::export_problem(&nl, &lib, &config)?;
@@ -400,9 +488,7 @@ pub(crate) fn pnr_best_spacing(
     // Diagnostic hook: AGNI_ONLY_SPACING=N restricts the ladder to a single
     // spacing so a design's routing can be studied in isolation under debug
     // logging. Never set in normal runs.
-    let only_spacing: Option<i32> = std::env::var("AGNI_ONLY_SPACING")
-        .ok()
-        .and_then(|s| s.parse().ok());
+    let only_spacing: Option<i32> = config::get().place.only_spacing;
     let single;
     let spacings: &[i32] = if let Some(sp) = only_spacing {
         single = [sp];
@@ -424,10 +510,9 @@ pub(crate) fn pnr_best_spacing(
     // straight-flat approach room that sealed/strength-starved sinks need)
     // while the chip is only ~4% full — widening z costs abundant z-area, not
     // x. Left unset (None) keeps square spacing, so the suite is untouched.
-    let spacing_z_override: Option<i32> = std::env::var("AGNI_SPACING_Z_OVERRIDE")
-        .ok()
-        .and_then(|s| s.parse().ok());
+    let spacing_z_override: Option<i32> = config::get().place.spacing_z_override;
 
+    celllib.check_netlist(netlist)?;
     let mut best: Option<(placer::Placement, router::RoutingResult)> = None;
     for &sp in spacings {
         let placer_config = placer::PlacerConfig {
@@ -491,7 +576,40 @@ pub(crate) fn pnr_best_spacing(
         }
     }
 
-    Ok(best.expect("spacing ladder is never empty"))
+    let best = best.expect("spacing ladder is never empty");
+    record_pnr_metrics(netlist, &best.0, &best.1);
+    Ok(best)
+}
+
+/// QoR of the chosen placement and route (run::metric).
+fn record_pnr_metrics(nl: &netlist::Netlist, pl: &placer::Placement, rt: &router::RoutingResult) {
+    use run::metric;
+    metric("top", nl.top_module.clone());
+    metric("cells", nl.cells.len());
+    metric("nets", nl.nets.len());
+    metric("failed_nets", rt.stats.failed_nets);
+    metric("router_violations", rt.violations.len());
+    metric("wire_blocks", rt.stats.total_wire_blocks);
+    metric("repeaters", rt.stats.total_repeaters);
+    metric("route_hash", format!("{:016x}", route_hash(nl, pl, rt)));
+    let (mut lo, mut hi) = ((i32::MAX, i32::MAX, i32::MAX), (i32::MIN, i32::MIN, i32::MIN));
+    let mut see = |p: &celllib::Pos3| {
+        lo = (lo.0.min(p.x), lo.1.min(p.y), lo.2.min(p.z));
+        hi = (hi.0.max(p.x), hi.1.max(p.y), hi.2.max(p.z));
+    };
+    pl.cell_positions.values().for_each(&mut see);
+    rt.wires.iter().flat_map(|w| w.path.iter()).for_each(&mut see);
+    if lo.0 <= hi.0 {
+        metric("extent", format!("{}x{}x{}", hi.0 - lo.0 + 1, hi.1 - lo.1 + 1, hi.2 - lo.2 + 1));
+    }
+}
+
+/// Order-independent hash of the routed layout: the sorted lines of
+/// `dump_routes` (the suite's bit-identity check), FNV-1a 64.
+pub(crate) fn route_hash(nl: &netlist::Netlist, pl: &placer::Placement, rt: &router::RoutingResult) -> u64 {
+    let mut lines: Vec<String> = dump_routes_text(nl, pl, rt).lines().map(|s| s.to_string()).collect();
+    lines.sort_unstable();
+    config::fnv(lines.join("\n").as_bytes())
 }
 
 pub(crate) fn do_pnr(
@@ -506,10 +624,10 @@ pub(crate) fn do_pnr(
         routing_layers: cli.routing_layers,
         ..Default::default()
     };
-    if let Some(v) = std::env::var("AGNI_VIA_PENALTY").ok().and_then(|s| s.parse().ok()) {
+    if let Some(v) = config::get().route.via_penalty {
         router_config.via_penalty = v;
     }
-    if let Some(v) = std::env::var("AGNI_BEND_PENALTY").ok().and_then(|s| s.parse().ok()) {
+    if let Some(v) = config::get().route.bend_penalty {
         router_config.bend_penalty = v;
     }
     pnr_best_spacing(netlist, &celllib, cli, cli.anneal, &router_config)
@@ -564,10 +682,13 @@ fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
 
 /// On for large designs, `--drc` or AGNI_DRC=1; AGNI_DRC=0 turns it off.
 fn drc_enabled(nl: &netlist::Netlist, cli: &Cli) -> bool {
+    use config::Auto3;
     cli.drc
-        || std::env::var("AGNI_DRC")
-            .map(|v| v == "1")
-            .unwrap_or(celllib::is_large(nl.nets.len()))
+        || match config::get().signoff.drc {
+            Auto3::On => true,
+            Auto3::Off => false,
+            Auto3::Auto => celllib::is_large(nl.nets.len()),
+        }
 }
 
 /// Independent sign-off check of the final layout; returns the HARD count.
@@ -583,6 +704,7 @@ pub(crate) fn maybe_drc(
     let celllib = celllib::CellLibrary::for_netlist(nl);
     let rep = drc::run_flow(nl, &celllib, placement, routing);
     print!("{}", rep.summary());
+    run::metric("drc_hard", rep.hard());
     rep.hard()
 }
 
@@ -683,6 +805,15 @@ pub(crate) fn dump_routes(
     placement: &placer::Placement,
     routing: &router::RoutingResult,
 ) -> Result<()> {
+    std::fs::write(path, dump_routes_text(nl, placement, routing))?;
+    Ok(())
+}
+
+fn dump_routes_text(
+    nl: &netlist::Netlist,
+    placement: &placer::Placement,
+    routing: &router::RoutingResult,
+) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     for w in &routing.wires {
@@ -700,8 +831,7 @@ pub(crate) fn dump_routes(
             let _ = writeln!(s, "C {} {} {},{},{} {}", c.id, c.cell_type, p.x, p.y, p.z, c.name);
         }
     }
-    std::fs::write(path, s)?;
-    Ok(())
+    s
 }
 
 /// Loaded programs on the gate-level model (plus fault injection).
@@ -744,7 +874,7 @@ fn run_cpu_programs(
     println!("{} of {} programs pass, {} cycles", pass, progs.len(), cycles);
     if pass < progs.len() {
         println!("CHECK FAIL");
-        std::process::exit(1);
+        run::exit(1);
     }
     println!("CHECK PASS: {} programs", pass);
     Ok(())
@@ -798,7 +928,7 @@ fn run_sim_cpu(
             return Ok(());
         }
         println!("CHECK FAIL");
-        std::process::exit(1);
+        run::exit(1);
     }
     let report = sim::cpu_harness::run(&mut cpu_sim, reset_cycles, cycles)?;
     println!(
@@ -817,7 +947,7 @@ fn run_sim_cpu(
         Ok(())
     } else {
         println!("CHECK FAIL");
-        std::process::exit(1);
+        run::exit(1);
     }
 }
 
@@ -913,7 +1043,7 @@ fn run_sim_mc(
         // AGNI_DUMP_ROUTES=<path>: text dump of every routed branch
         // ("W <net> x,y,z ...") and repeater ("R x,y,z <facing>") for diffing
         // two layouts of the same design.
-        if let Ok(dump) = std::env::var("AGNI_DUMP_ROUTES") {
+        if let Some(dump) = config::get().diag.dump_routes.clone() {
             dump_routes(&dump, &nl, &placement, &routing)?;
         }
         let mc = sim::mc::McSim::load(&schem_path)?;
@@ -972,12 +1102,14 @@ fn run_sim_mc(
 
     println!("{}", mc.burn.line("sim-mc run, interpreted engine"));
     println!("{}/{} passed (in MCHPRS)", passed, total);
+    run::metric("vectors", format!("{}/{}", passed, total));
+    run::metric("burnouts", mc.burn.burnouts);
     if mc.burn.burnouts > 0 {
         println!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mc.burn.burnouts);
-        std::process::exit(1);
+        run::exit(1);
     }
     if passed < total {
-        std::process::exit(1);
+        run::exit(1);
     }
     Ok(())
 }
@@ -1024,7 +1156,7 @@ fn run_test_vectors(post_pnr: &mut sim::redstone::PostPnrSim, tb: &sim::Testbenc
 
     println!("{}/{} passed", passed, total);
     if passed < total {
-        std::process::exit(1);
+        run::exit(1);
     }
     Ok(())
 }

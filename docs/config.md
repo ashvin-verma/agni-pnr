@@ -1,0 +1,313 @@
+# Run configuration, run directories and the regression farm
+
+The run layer (docs/arch_review.md, investment 1). Three parts:
+
+1. **`design.yaml`**: one typed configuration (`src/config.rs`) for every knob the flow reads.
+   It replaces the 94 `AGNI_*` environment variables, which still work for one transition
+   release as a deprecated override.
+2. **Run directory**: every command writes `manifest.json` (what ran, on what) and `metrics.json`
+   (what came out).
+3. **Farm**: `agni-pnr farm MATRIX.yaml` runs designs x seeds x configs in parallel through
+   `tmp/heavy.sh`, prints a QoR table and diffs it against a stored baseline with QoR envelopes.
+
+## 1. Configuration
+
+### Resolution order
+
+Later wins:
+
+1. defaults (the `Default` impls in `src/config.rs`; identical to the old built-in defaults);
+2. each `--config FILE` (repeatable: a base file plus an overlay);
+3. deprecated `AGNI_*` env vars (each one set logs `deprecated: AGNI_X=v -> config key k`);
+4. each `--set key=value` (value parsed as a YAML scalar: `--set place.seed=3`,
+   `--set route.tube.enable=false`).
+
+`--config`, `--set` and `--run-dir` are global flags: they work with every subcommand
+(`route-bench`, `sim-cpu-mc`, `sim-mc-lockstep`, ...), not only `flow`.
+`agni-pnr config [--env-table]` prints the resolved configuration as YAML.
+
+Unknown keys, wrong types and invalid env values are errors (an env value the old code would have
+silently ignored, such as `AGNI_CHECK=2x` or `AGNI_3D=yes`, now stops the run).
+
+`Option` keys (`~`/null in YAML) mean "auto": the code picks the value it picked before when the
+env var was unset, mostly by design size (`flow.large_nets`, 500 nets).
+
+### Format
+
+YAML with Hammer-style namespaces. Nested maps and flattened dotted keys both work:
+
+```yaml
+design:
+  top: picorv32
+  netlist: C:/Users/ashvi/agni-pnr/tmp/corpus/picorv32_macro.json
+synthesis:
+  memories: {regfile: macro}   # was AGNI_MEM_MACRO=1
+place.seed: 3                  # Hammer-style flattened key
+place.timing_weight: 8
+test:
+  kind: cpu
+  cycles: 1100
+```
+
+### Sections
+
+| section | contents |
+|---|---|
+| `design` | `top`, `netlist`, `verilog` and `synth_script` (provenance), `clock` |
+| `synthesis` | `dff` (auto / fall / classic), `cells.xor`, `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
+| `flow` | `large_nets` (the size gate, 500) |
+| `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
+| `macros` | `placement` (tier / edge), `cache` |
+| `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `lattice` |
+| `signoff` | `engine`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `period` (policy sta / fixed, `margin`, `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
+| `test` | `kind` (none / settle / vectors / cpu / wishbone), `vectors`, `settle_ticks`, `max_vectors`, `programs`, `wb_program`, `wb_expect`, `cycles`, `reset_cycles`, `extra_args` |
+| `diag` | sampling, dumps, checkpoints, probes (never part of a signed-off result) |
+| `tools` | `python`, `gpl` |
+
+`place.*` keys other than the old env knobs (`engine`, `seed`, `timing_weight`, `init`, ...), `signoff.period`,
+`signoff.lockstep.enable/dump` and `test.*` are read by `flow` only; the other subcommands keep their
+CLI flags for these.
+
+### Sign-off engine and vanilla rules
+
+`signoff.engine`:
+
+| value | meaning | status |
+|---|---|---|
+| `mchprs-redpiler` | MCHPRS 8734f72, un-optimised redpiler, in process (default, today's sign-off) | built |
+| `mchprs-interp` | MCHPRS interpreted engine | built |
+| `mchprs-fork-vanilla` | the agni-parity MCHPRS fork in vanilla mode | not yet: error |
+| `vanilla` | a vanilla Minecraft server | not yet: error |
+
+`signoff.vanilla_rules` (default `true`, was `AGNI_VANILLA`, `0` = off) selects the vanilla rule
+set (`drc::vanilla_rules()`): VAN/ANA DRC classes, `McSim::load` pastes the settled vanilla
+schematic, torch burnout (VAN.BURN.2, interpreted engine) fails sign-off, and `build` also writes
+`<out>.vanilla.schem`. Vanilla is the main flow; `false` is the MCHPRS-only rule set.
+
+An engine or rule set this build does not have is an error at startup, never a fallback.
+
+### Silent-degradation guards
+
+Errors (the run stops):
+- a netlist cell type without a library definition (`CellLibrary::check_netlist`, called before
+  placement and in `place-export`; `placer::cell_def_for` panics as a backstop). The case that
+  motivated it: an unmapped `$mem_v2` register file became 160 1x1x1 NOT cells and `route-bench`
+  reported "0 failed nets" for a CPU without a register file. The message names
+  `synthesis.memories.regfile: macro`;
+- an invalid env value, unknown key, `place.layers` other than 1 or 2, `target_util` outside [0, 1],
+  `period.policy: fixed` without `period_rt`, an unavailable engine, `macro_pack` outside (0, 1];
+- `signoff.period.in_lead_rt` with `test.kind: vectors` (that harness derives the input delay).
+
+Warnings (logged at start and stored in `manifest.json` as `config_warnings`): net sampling
+(`diag.route_first_n/route_sample/route_strata`), a wall-clock negotiation bound, router check or
+DRC switched off, `die_scale` overriding `target_util`, a checkpoint resume, `place.init` with a seed.
+
+The hard-pass checkpoint fingerprint (`src/router/ckpt.rs`) includes `Config::layout_hash` (every
+synthesis, flow, place, macros and route key), so a checkpoint never resumes under another config.
+
+### Environment variable -> key
+
+Every `AGNI_*` name the code read, generated from `src/config.rs` (`agni-pnr config --env-table`).
+Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = set at all.
+
+| env var | key | value |
+|---|---|---|
+| `AGNI_DFF` | `synthesis.dff` | fall, classic, auto |
+| `AGNI_CELL_XOR` | `synthesis.cells.xor` | cmp, std |
+| `AGNI_CELL_MUX` | `synthesis.cells.mux` | cmp, std |
+| `AGNI_MEM_MACRO` | `synthesis.memories.regfile` | 1 -> macro, 0 -> none |
+| `AGNI_LARGE_NETS` | `flow.large_nets` | integer |
+| `AGNI_3D` | `place.layers` | 1 -> 2, 0 -> 1 |
+| `AGNI_TARGET_UTIL` | `place.target_util` | number |
+| `AGNI_MACRO_PACK` | `place.macro_pack` | number |
+| `AGNI_DIE_SCALE` | `place.die_scale` | number |
+| `AGNI_SPACING_X` | `place.spacing_x` | integer |
+| `AGNI_SPACING_Z` | `place.spacing_z` | integer |
+| `AGNI_SPACING_Z_OVERRIDE` | `place.spacing_z_override` | integer |
+| `AGNI_ONLY_SPACING` | `place.only_spacing` | integer |
+| `AGNI_PORT_PITCH` | `place.port_pitch` | integer |
+| `AGNI_MACRO_PLACE` | `macros.placement` | tier, edge |
+| `AGNI_MACRO_CACHE` | `macros.cache` | string |
+| `AGNI_VIA_PENALTY` | `route.via_penalty` | integer |
+| `AGNI_BEND_PENALTY` | `route.bend_penalty` | integer |
+| `AGNI_STRICT_HAZARD` | `route.strict_hazard` | on1 |
+| `AGNI_PIN_STUB_DEPTH` | `route.pin_stub_depth` | integer |
+| `AGNI_SRC_STUB_DEPTH` | `route.src_stub_depth` | integer |
+| `AGNI_PIN_SUPPORT_CLAIMS` | `route.pin_support_claims` | off0 |
+| `AGNI_CORRIDOR_MIN` | `route.corridor_min` | integer |
+| `AGNI_CORRIDOR_OWNED` | `route.corridor_owned` | off0 |
+| `AGNI_BAND` | `route.band` | off0 |
+| `AGNI_VANILLA` | `signoff.vanilla_rules` | off0 |
+| `AGNI_HARD_BAND` | `route.hard_band` | off0 |
+| `AGNI_SINK_BOOST` | `route.sink_boost` | off0 |
+| `AGNI_MAX_ITER` | `route.max_iter` | integer |
+| `AGNI_FULL_STATE_RETRY` | `route.full_state.retry` | on1 |
+| `AGNI_FULL_STATE_POPS` | `route.full_state.pops` | integer |
+| `AGNI_CAP_MODE` | `route.cap.mode` | fixed, window |
+| `AGNI_CAP_MULT` | `route.cap.mult` | integer |
+| `AGNI_TUBE` | `route.tube.enable` | on1 |
+| `AGNI_TUBE_MIN` | `route.tube.min_dist` | integer |
+| `AGNI_TUBE_TILE` | `route.tube.tile` | integer |
+| `AGNI_TUBE_DILATE` | `route.tube.dilate` | integer |
+| `AGNI_TIMING_ROUTE` | `route.timing_route.enable` | on1 |
+| `AGNI_TR_NETS` | `route.timing_route.nets` | integer |
+| `AGNI_TR_ROUNDS` | `route.timing_route.rounds` | integer |
+| `AGNI_TR_WINDOW` | `route.timing_route.window_pct` | integer |
+| `AGNI_NEG` | `route.negotiation.large` | on1 |
+| `AGNI_NEG_PROCESS_CAP` | `route.negotiation.process_cap` | integer |
+| `AGNI_NEG_MAX_SECS` | `route.negotiation.max_secs` | number |
+| `AGNI_NEG_NO_IMPROVE` | `route.negotiation.no_improve` | integer |
+| `AGNI_NEG_VICTIM_FIRST` | `route.negotiation.victim_first` | off0 |
+| `AGNI_SINK_REPAIR` | `route.repair.enable` | on1 |
+| `AGNI_REPAIR_POPS` | `route.repair.pops` | integer |
+| `AGNI_REPAIR_SINK_POPS` | `route.repair.sink_pops` | integer |
+| `AGNI_REPAIR_TRIES` | `route.repair.tries` | integer |
+| `AGNI_REPAIR_PENALTY` | `route.repair.penalty` | integer |
+| `AGNI_REPAIR_FREEZE` | `route.repair.freeze` | integer |
+| `AGNI_REPAIR_RIPS` | `route.repair.rips` | integer |
+| `AGNI_REPAIR_PASSES` | `route.repair.passes` | integer |
+| `AGNI_REPAIR_TIER` | `route.repair.tier` | integer |
+| `AGNI_REPAIR_VERIFY` | `route.repair.verify` | on1 |
+| `AGNI_PAR_MIN_NETS` | `route.parallel.min_nets` | integer |
+| `AGNI_THREADS` | `route.parallel.threads` | integer |
+| `AGNI_PAR_BATCH` | `route.parallel.batch` | integer |
+| `AGNI_PAR_VERIFY` | `route.parallel.verify` | on1 |
+| `AGNI_SPEC_TILES` | `route.parallel.spec_tiles` | on1 |
+| `AGNI_NET_RETRY` | `route.parallel.net_retry` | on1 |
+| `AGNI_CLOCK_SPINE` | `route.spine.enable` | on1 |
+| `AGNI_SPINE_MIN_SINKS` | `route.spine.min_sinks` | integer |
+| `AGNI_SPINE_PAD_DELAYS` | `route.spine.pad_delays` | on1 |
+| `AGNI_SPINE_BALANCE` | `route.spine.balance` | on1 |
+| `AGNI_SPINE_OTHERS` | `route.spine.others` | on1 |
+| `AGNI_SPINE_NOPAD` | `route.spine.nopad` | present |
+| `AGNI_SPINE_STUB_MAX` | `route.spine.stub_max` | integer |
+| `AGNI_SPINE_Y` | `route.spine.y` | integer |
+| `AGNI_SPINE_REP` | `route.spine.rep` | integer |
+| `AGNI_LATTICE_LAYERS` | `route.lattice.layers` | integer |
+| `AGNI_LATTICE_GAP_X` | `route.lattice.gap_x` | integer |
+| `AGNI_LATTICE_GAP_Z` | `route.lattice.gap_z` | integer |
+| `AGNI_DRC` | `signoff.drc` | 1 -> on, 0 -> off |
+| `AGNI_DRC_STUB_DEPTH` | `signoff.drc_stub_depth` | integer |
+| `AGNI_DRC_EXAMPLES` | `signoff.drc_examples` | integer |
+| `AGNI_CHECK` | `signoff.router_check` | off0 |
+| `AGNI_LOCKSTEP_SETTLE` | `signoff.lockstep.settle_watch` | on1 |
+| `AGNI_TIMING` | `signoff.timing_report` | integer |
+| `AGNI_PROF` | `diag.prof` | on1 |
+| `AGNI_FAIL_DIAG` | `diag.fail_diag` | string |
+| `AGNI_DUMP_ROUTES` | `diag.dump_routes` | string |
+| `AGNI_ROUTE_FIRST_N` | `diag.route_first_n` | integer |
+| `AGNI_ROUTE_SAMPLE` | `diag.route_sample` | integer |
+| `AGNI_ROUTE_STRATA` | `diag.route_strata` | string |
+| `AGNI_CKPT_SAVE` | `diag.ckpt_save` | string |
+| `AGNI_CKPT_LOAD` | `diag.ckpt_load` | string |
+| `AGNI_DRC_PROBE` | `diag.drc_probe` | string |
+| `AGNI_DRC_LOOP_DUMP` | `diag.drc_loop_dump` | present |
+| `AGNI_MC_PULSE` | `diag.mc_pulse` | present |
+| `AGNI_LATTICE_DIAG` | `diag.lattice_diag` | present |
+| `AGNI_LATTICE_VERBOSE` | `diag.lattice_verbose` | present |
+| `AGNI_LATTICE_FUZZ_TRIALS` | `diag.lattice_fuzz_trials` | integer |
+
+Not mapped (test-only, never read by a flow): `OFF`, `RF_TIER`, `RF_POINTS` and similar knobs of
+ignored tests in `src/celllib/mem_tests.rs`. `TEMP`/`TMP` (the temp dir) are the OS's.
+
+## 2. Run directory
+
+`--run-dir DIR` (default `runs/<UTC yyyymmdd-hhmmss>-<command>-<pid>/`, gitignored).
+
+`manifest.json`, written at start:
+- `git_rev` (embedded at build time by `build.rs`; `+dirty` when tracked files differed),
+  `binary`, `binary_hash` (FNV-1a 64 of the executable);
+- `command`, `argv`, `cwd`, `started_utc`;
+- `config` (fully resolved), `config_hash`, `config_non_default`, `config_sources` (files, env vars
+  with their keys and values, `--set`s), `config_warnings`;
+- `inputs`: FNV-1a 64 of every file named on the command line or in the config (netlist,
+  positions, vectors, programs).
+
+`metrics.json`, written at exit (normal end, `run::exit`, error or panic):
+- `status` (ok / fail / error / panic), `exit_code`, `wall_s`, `peak_rss_mb` (peak working set,
+  read in-process with `K32GetProcessMemoryInfo`), `git_rev`, `binary_hash`, `config_hash`;
+- `qor`:
+
+| key | from |
+|---|---|
+| `top`, `cells`, `nets` | netlist |
+| `die`, `die_grow_steps` | `placer::effective_area` |
+| `extent` | bounding box of cells and wires |
+| `hard_failed` | nets left after the hard pass |
+| `repair_failed_before`, `route_state_hash` | sink repair (large designs) |
+| `failed_nets`, `router_violations`, `wire_blocks`, `repeaters` | final route |
+| `route_hash` | FNV-1a 64 of the sorted route dump (wires, repeaters, cell positions): the same content the suite's bit-identity check compares |
+| `drc_hard` | DRC/ERC deck HARD count (when the deck ran) |
+| `hold_violations` | hold sign-off |
+| `reg2reg`, `raw_period`, `period`, `high` | STA and the clock used |
+| `lockstep_wrong` | cycles with any pin differing |
+| `burnouts` | VAN.BURN.2 measured torch burnouts (interpreted engine runs) |
+| `vectors` | vectors passed (`settle`, `vectors`) |
+| `check` | PASS / FAIL |
+| `seed`, `place_engine`, `positions_hash`, `gpl_s`, `signoff_argv` | `flow` |
+| `error`, `panic` | on failure |
+
+## 3. Flow
+
+```sh
+agni-pnr flow --config farm/designs/pico_soc.yaml --set place.seed=2 --run-dir tmp/r/psoc_s2
+```
+
+1. Placement: `place.init` if set; else `place.engine: gpl` runs `place-export` in process and
+   `python tools/gpl/gpl.py --seed S [--timing-w W] [gpl_args]` (`problem.json`, `positions.json`,
+   `gpl.log` in the run dir); `anneal` / `rows` place inside the sign-off command.
+2. Sign-off: the subcommand `test.kind` names, with flags built from the config
+   (`flow --dry-run` prints them): `none` -> `route-bench`, `settle` -> `sim-mc`, `vectors` ->
+   `sim-mc-lockstep`, `cpu` -> `sim-cpu-mc --compare-gate-level --lockstep N`, `wishbone` ->
+   `sim-cpu-mc --wb-program`.
+3. `TEMP`/`TMP` point at the run dir (schematics, macro timing cache unless `macros.cache`), as
+   `examples/rom/flow.sh` did, so parallel runs never share a schematic file.
+
+## 4. Farm
+
+```sh
+agni-pnr farm farm/suite.yaml                     # 7-design suite, exact route hashes
+agni-pnr farm farm/full.yaml                      # suite + 5 large designs x seeds 1-3
+agni-pnr farm farm/full.yaml --only pico --bin tmp/x/agni-x.exe
+agni-pnr farm farm/full.yaml --collect-only       # re-read run dirs, table + diff only
+agni-pnr farm farm/full.yaml --update-baseline    # store this run as the baseline
+```
+
+Run it from the repository root (design paths are relative to it). The farm itself is light and
+is not queued; each job is `bash tmp/heavy.sh <bin> flow --config D [--config C...] --set ...
+--run-dir OUT/<design>/<config>/s<seed>` with `HEAVY_PEAK_GB` = the design's `peak_gb`.
+`--jobs` (8) bounds how many wait in the queue at once; heavy.sh decides what runs.
+
+Matrix file:
+
+```yaml
+baseline: farm/baselines/full.json
+seeds: [1, 2, 3]                 # gpl designs only; anneal / place.init designs run once
+configs:                         # default: one config named "default"
+  - {name: default}
+  - {name: tw8, sets: [place.timing_weight=8]}
+envelope: {period_pct: 5, wire_blocks_pct: 5, repeaters_pct: 5, wall_pct: 50, rss_pct: 25,
+           wall_min_s: 10, rss_min_mb: 64, exact: false}   # these are the defaults
+designs:
+  - {name: pico_soc, config: farm/designs/pico_soc.yaml, peak_gb: 2}
+  - {name: serv, config: farm/designs/serv.yaml, peak_gb: 1.2, seeds: [1], sets: [...]}
+heavy: /c/Users/ashvi/agni-pnr/tmp/heavy.sh   # default
+bash: C:/Program Files/Git/bin/bash.exe      # default (not WSL's bash)
+```
+
+Output: `OUT/results.json` (one row per run: metrics flattened), the table, and the diff.
+
+**The cross-commit oracle is a QoR envelope, not bit-identical routes** (arch_review 6.8), because
+GPU gpl is not reproducible at a fixed seed. Per (design, config):
+- `check` may not go from all-PASS to any FAIL;
+- `failed_nets`, `drc_hard`, `router_violations`, `hold_violations`, `lockstep_wrong`, `burnouts` may not go
+  from 0 to non-zero;
+- the median over seeds of `period`, `wire_blocks`, `repeaters`, `wall_s`, `peak_rss_mb` must be at
+  most the baseline's worst seed x (1 + tolerance); wall time and RSS may also always grow by
+  `wall_min_s` / `rss_min_mb` (sub-second suite jobs are noise);
+- route hashes are reported (`routes identical` / `routes changed`); with `exact: true` (the suite,
+  and refactors run on saved placements) a change is a regression.
+
+Corpus: the 7-design suite and pico_soc / pico_soc_rf are tracked. picorv32 + register-file macro,
+SERV and SHA-256 netlists are not; the design files read them from
+`C:/Users/ashvi/agni-pnr/tmp/corpus/` (copied from `tmp/rfm/` and the design2 branch).

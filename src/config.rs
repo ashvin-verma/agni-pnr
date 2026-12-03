@@ -1,0 +1,888 @@
+//! The typed run configuration (`design.yaml`), docs/config.md.
+//!
+//! One `Config` holds every knob the flow reads. It is resolved once per
+//! process, in this order (later wins):
+//!   1. the defaults below (`Default` impls),
+//!   2. each `--config FILE` (YAML, Hammer-shaped namespaces; nested maps or
+//!      flattened dotted keys such as `place.seed: 3`),
+//!   3. the deprecated `AGNI_*` environment variables, through the single
+//!      table `ENV` (each one set logs a deprecation warning),
+//!   4. each `--set key=value` (YAML scalar).
+//! The rest of the code reads `config::get()`; nothing outside this module
+//! calls `std::env::var` for a flow knob.
+//!
+//! `Option` fields are "auto": the code picks a value that depends on the
+//! design (mostly `celllib::is_large`), exactly as it did when the env var was
+//! unset.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::OnceLock;
+
+macro_rules! section {
+    ($(#[$m:meta])* $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty = $d:expr),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name { $($(#[$fm])* pub $f: $t),* }
+        impl Default for $name {
+            fn default() -> Self { Self { $($f: $d),* } }
+        }
+    };
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub design: Design,
+    pub synthesis: Synthesis,
+    pub flow: Flow,
+    pub place: Place,
+    pub macros: Macros,
+    pub route: Route,
+    pub signoff: Signoff,
+    pub test: Test,
+    pub diag: Diag,
+    pub tools: Tools,
+}
+
+section!(
+    /// What is being built (Hammer: `synthesis.inputs`).
+    Design {
+        /// top module name (informational; checked against the netlist)
+        top: Option<String> = None,
+        /// Yosys JSON netlist
+        netlist: Option<String> = None,
+        /// Verilog sources and the synthesis script (provenance only: the
+        /// flow starts from the netlist)
+        verilog: Vec<String> = Vec::new(),
+        synth_script: Option<String> = None,
+        /// clock port name
+        clock: String = "clk".into(),
+    }
+);
+
+section!(
+    /// Library choices made at netlist import.
+    Synthesis {
+        /// flop cell: auto (falling-edge launch above `flow.large_nets`), fall, classic. AGNI_DFF
+        dff: DffMode = DffMode::Auto,
+        /// AGNI_CELL_XOR / AGNI_CELL_MUX
+        cells: CellAlts = CellAlts::default(),
+        memories: Memories = Memories::default(),
+    }
+);
+
+section!(CellAlts {
+    xor: CellVariant = CellVariant::Std,
+    mux: CellVariant = CellVariant::Std,
+});
+
+section!(Memories {
+    /// 32x32 2R1W `$mem_v2`: `macro` lowers it to the generated register-file
+    /// macro; `none` leaves it unmapped, which is an error unless synthesis
+    /// mapped memories to flops. AGNI_MEM_MACRO
+    regfile: RegfileMap = RegfileMap::None,
+});
+
+section!(
+    /// Flow-wide policy.
+    Flow {
+        /// designs with more nets get the large-design defaults. AGNI_LARGE_NETS
+        large_nets: usize = crate::celllib::LARGE_DESIGN_NETS,
+    }
+);
+
+section!(
+    /// Placement (Hammer: `par.inputs` placement keys).
+    Place {
+        /// gpl (GPU global placer, tools/gpl), anneal, rows; used by `flow`
+        engine: PlaceEngine = PlaceEngine::Gpl,
+        /// gpl seed (`flow`)
+        seed: u32 = 1,
+        /// gpl --timing-w (`flow`); the gpl default is 5
+        timing_weight: Option<f64> = None,
+        /// extra gpl.py arguments (`flow`)
+        gpl_args: Vec<String> = Vec::new(),
+        /// reuse a saved positions.json instead of running the placer (`flow`)
+        init: Option<String> = None,
+        /// slot-anneal temperature when refining `init` (`flow`)
+        refine_temp: f64 = 0.0,
+        /// stacked logic layers, 1 or 2. AGNI_3D
+        layers: u32 = 1,
+        /// padded utilisation per layer for large designs; 0 = old 10/3 rule. AGNI_TARGET_UTIL
+        target_util: f64 = 0.8,
+        /// with >= 2 macros the die holds at least their padded footprints / macro_pack. AGNI_MACRO_PACK
+        macro_pack: f64 = 0.5,
+        /// scales the old die rule; overrides target_util. AGNI_DIE_SCALE
+        die_scale: Option<f64> = None,
+        /// AGNI_SPACING_X / AGNI_SPACING_Z (placer default spacing)
+        spacing_x: i32 = 8,
+        spacing_z: i32 = 8,
+        /// z spacing used by the spacing ladder and place-export. AGNI_SPACING_Z_OVERRIDE
+        spacing_z_override: Option<i32> = None,
+        /// restrict the small-design spacing ladder to one value. AGNI_ONLY_SPACING
+        only_spacing: Option<i32> = None,
+        /// top-level port pitch on the I/O row. AGNI_PORT_PITCH
+        port_pitch: i32 = 4,
+        /// --max-chunks-x / --max-chunks-z (`flow`)
+        max_chunks: Option<i32> = None,
+    }
+);
+
+section!(Macros {
+    /// tier (body under the logic) or edge (flat, snapped to a die edge). AGNI_MACRO_PLACE
+    placement: MacroPlace = MacroPlace::Tier,
+    /// ROM timing cache dir; default `%TEMP%/agni_macro_cache`. AGNI_MACRO_CACHE
+    cache: Option<String> = None,
+});
+
+section!(
+    /// Router knobs (Hammer: `par.inputs` routing keys).
+    Route {
+        /// A* staircase / bend cost. AGNI_VIA_PENALTY / AGNI_BEND_PENALTY
+        via_penalty: Option<u32> = None,
+        bend_penalty: Option<u32> = None,
+        /// strict own-cell contact rule; auto = large designs. AGNI_STRICT_HAZARD
+        strict_hazard: Option<bool> = None,
+        /// pin / source stub depth; auto = 2 large, 1 small. AGNI_PIN_STUB_DEPTH / AGNI_SRC_STUB_DEPTH
+        pin_stub_depth: Option<i32> = None,
+        src_stub_depth: Option<i32> = None,
+        /// AGNI_PIN_SUPPORT_CLAIMS
+        pin_support_claims: bool = true,
+        /// reactive corridor sink minimum; auto = 1 large, 3 small. AGNI_CORRIDOR_MIN
+        corridor_min: Option<usize> = None,
+        /// AGNI_CORRIDOR_OWNED
+        corridor_owned: bool = false,
+        /// strength-banded pin-funnel A*. AGNI_BAND
+        band: bool = true,
+        /// AGNI_HARD_BAND
+        hard_band: bool = true,
+        /// AGNI_SINK_BOOST
+        sink_boost: bool = true,
+        /// overrides the router's max_iterations. AGNI_MAX_ITER
+        max_iter: Option<usize> = None,
+        full_state: FullState = FullState::default(),
+        cap: Cap = Cap::default(),
+        tube: Tube = Tube::default(),
+        timing_route: TimingRoute = TimingRoute::default(),
+        negotiation: Negotiation = Negotiation::default(),
+        repair: Repair = Repair::default(),
+        parallel: Parallel = Parallel::default(),
+        spine: Spine = Spine::default(),
+        lattice: Lattice = Lattice::default(),
+    }
+);
+
+section!(FullState {
+    /// AGNI_FULL_STATE_RETRY
+    retry: bool = false,
+    /// AGNI_FULL_STATE_POPS
+    pops: usize = 2_000_000,
+});
+
+section!(Cap {
+    /// AGNI_CAP_MODE
+    mode: CapMode = CapMode::Window,
+    /// AGNI_CAP_MULT
+    mult: usize = 4,
+});
+
+section!(Tube {
+    /// AGNI_TUBE
+    enable: bool = true,
+    /// AGNI_TUBE_MIN / AGNI_TUBE_TILE / AGNI_TUBE_DILATE
+    min_dist: i64 = 96,
+    tile: i64 = 8,
+    dilate: i64 = 1,
+});
+
+section!(TimingRoute {
+    /// AGNI_TIMING_ROUTE
+    enable: bool = false,
+    /// AGNI_TR_NETS / AGNI_TR_ROUNDS / AGNI_TR_WINDOW (% of the worst path)
+    nets: usize = 40,
+    rounds: usize = 4,
+    window_pct: usize = 15,
+});
+
+section!(Negotiation {
+    /// run negotiation on large designs too. AGNI_NEG
+    large: bool = false,
+    /// AGNI_NEG_PROCESS_CAP
+    process_cap: usize = 60_000,
+    /// wall-clock bound (non-deterministic). AGNI_NEG_MAX_SECS
+    max_secs: Option<f64> = None,
+    /// AGNI_NEG_NO_IMPROVE
+    no_improve: usize = 1_200,
+    /// AGNI_NEG_VICTIM_FIRST
+    victim_first: bool = false,
+});
+
+section!(Repair {
+    /// tiered sink repair; auto = large designs. AGNI_SINK_REPAIR
+    enable: Option<bool> = None,
+    /// AGNI_REPAIR_POPS
+    pops: u64 = 4_000_000_000,
+    /// AGNI_REPAIR_SINK_POPS
+    sink_pops: u64 = 80_000_000,
+    /// AGNI_REPAIR_TRIES
+    tries: usize = 6,
+    /// AGNI_REPAIR_PENALTY
+    penalty: u32 = 60,
+    /// AGNI_REPAIR_FREEZE
+    freeze: usize = 2000,
+    /// AGNI_REPAIR_RIPS
+    rips: usize = 24,
+    /// AGNI_REPAIR_PASSES
+    passes: usize = 16,
+    /// highest tier; auto = all. AGNI_REPAIR_TIER
+    tier: Option<usize> = None,
+    /// AGNI_REPAIR_VERIFY
+    verify: bool = false,
+});
+
+section!(Parallel {
+    /// AGNI_PAR_MIN_NETS
+    min_nets: usize = 500,
+    /// worker threads; auto = half the CPUs, 1..8. AGNI_THREADS
+    threads: Option<usize> = None,
+    /// AGNI_PAR_BATCH (auto = 8 x threads)
+    batch: Option<usize> = None,
+    /// AGNI_PAR_VERIFY
+    verify: bool = false,
+    /// AGNI_SPEC_TILES
+    spec_tiles: bool = false,
+    /// AGNI_NET_RETRY
+    net_retry: bool = false,
+});
+
+section!(Spine {
+    /// AGNI_CLOCK_SPINE
+    enable: bool = false,
+    /// AGNI_SPINE_MIN_SINKS
+    min_sinks: usize = 200,
+    /// AGNI_SPINE_PAD_DELAYS
+    pad_delays: bool = false,
+    /// AGNI_SPINE_BALANCE
+    balance: bool = false,
+    /// AGNI_SPINE_OTHERS
+    others: bool = false,
+    /// AGNI_SPINE_NOPAD
+    nopad: bool = false,
+    /// AGNI_SPINE_STUB_MAX / AGNI_SPINE_Y / AGNI_SPINE_REP
+    stub_max: i32 = 16,
+    y: i32 = 6,
+    rep: i32 = 8,
+});
+
+section!(Lattice {
+    /// AGNI_LATTICE_LAYERS / AGNI_LATTICE_GAP_X / AGNI_LATTICE_GAP_Z
+    layers: i32 = 5,
+    gap_x: i32 = 2,
+    gap_z: i32 = 6,
+});
+
+section!(
+    /// Sign-off (Hammer: `drc`, `sim` and timing keys).
+    Signoff {
+        /// the engine that is the truth for the in-world run
+        engine: Engine = Engine::MchprsRedpiler,
+        /// route and check under the vanilla-Minecraft rule set (VAN/ANA DRC,
+        /// settled vanilla schem, torch-burnout sign-off). AGNI_VANILLA=0 turns it off
+        vanilla_rules: bool = true,
+        /// DRC/ERC deck: auto (large designs), on, off. AGNI_DRC
+        drc: Auto3 = Auto3::Auto,
+        /// AGNI_DRC_STUB_DEPTH / AGNI_DRC_EXAMPLES
+        drc_stub_depth: i32 = 2,
+        drc_examples: usize = 8,
+        /// router invariant checker. AGNI_CHECK
+        router_check: bool = true,
+        period: Period = Period::default(),
+        lockstep: Lockstep = Lockstep::default(),
+        /// print the N worst timing endpoints. AGNI_TIMING
+        timing_report: Option<usize> = None,
+    }
+);
+
+section!(Period {
+    /// sta: (raw STA period) x margin, at least the every-pin-settled bound; fixed: `period_rt`
+    policy: PeriodPolicy = PeriodPolicy::Sta,
+    margin: f64 = 1.25,
+    period_rt: Option<u32> = None,
+    high_rt: Option<u32> = None,
+    hold_margin_rt: i32 = 16,
+    in_lead_rt: Option<u32> = None,
+    apply_delay_rt: Option<u32> = None,
+    /// extra periods to try (`--sweep-rt`)
+    sweep_rt: Vec<u32> = Vec::new(),
+});
+
+section!(Lockstep {
+    /// compare every cell pin with gate level each cycle (cpu tests)
+    enable: bool = true,
+    /// divergent cycles to dump
+    dump: usize = 3,
+    /// follow late pins to see whether they settle. AGNI_LOCKSTEP_SETTLE
+    settle_watch: bool = false,
+});
+
+section!(
+    /// The test the design runs in sign-off (Hammer: `sim.inputs`).
+    Test {
+        /// none (route + DRC + hold only), settle (sim-mc: combinational
+        /// vectors, settle after each input change), vectors (sim-mc-lockstep),
+        /// cpu (sim-cpu-mc, picorv32 bus), wishbone (sim-cpu-mc --wb-program)
+        kind: TestKind = TestKind::None,
+        /// .tv file (settle, vectors)
+        vectors: Option<String> = None,
+        /// settle: game ticks after each input change (upper bound)
+        settle_ticks: Option<u32> = None,
+        max_vectors: Option<usize> = None,
+        /// program images (cpu): `--program`
+        programs: Vec<String> = Vec::new(),
+        /// wishbone image and expected stores
+        wb_program: Option<String> = None,
+        wb_expect: Option<String> = None,
+        reset_cycles: Option<u32> = None,
+        cycles: Option<u32> = None,
+        /// further sign-off command arguments, passed through verbatim
+        extra_args: Vec<String> = Vec::new(),
+    }
+);
+
+section!(
+    /// Diagnostics: never change a full route's result (sampling does: see
+    /// `Config::warnings`).
+    Diag {
+        /// AGNI_PROF
+        prof: bool = false,
+        /// AGNI_FAIL_DIAG (path)
+        fail_diag: Option<String> = None,
+        /// AGNI_DUMP_ROUTES (path)
+        dump_routes: Option<String> = None,
+        /// AGNI_ROUTE_FIRST_N / AGNI_ROUTE_SAMPLE / AGNI_ROUTE_STRATA
+        route_first_n: Option<usize> = None,
+        route_sample: Option<usize> = None,
+        route_strata: Option<String> = None,
+        /// AGNI_CKPT_SAVE / AGNI_CKPT_LOAD (paths)
+        ckpt_save: Option<String> = None,
+        ckpt_load: Option<String> = None,
+        /// AGNI_DRC_PROBE (x,y,z)
+        drc_probe: Option<String> = None,
+        /// AGNI_DRC_LOOP_DUMP
+        drc_loop_dump: bool = false,
+        /// AGNI_MC_PULSE
+        mc_pulse: bool = false,
+        /// AGNI_LATTICE_DIAG / AGNI_LATTICE_VERBOSE / AGNI_LATTICE_FUZZ_TRIALS
+        lattice_diag: bool = false,
+        lattice_verbose: bool = false,
+        lattice_fuzz_trials: Option<usize> = None,
+    }
+);
+
+section!(
+    /// External tools used by `flow`.
+    Tools {
+        python: String = "python".into(),
+        gpl: String = "tools/gpl/gpl.py".into(),
+    }
+);
+
+macro_rules! enum_kebab {
+    ($(#[$m:meta])* $name:ident { $($v:ident = $s:literal),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+        pub enum $name { $(#[serde(rename = $s)] $v),* }
+        impl $name {
+            pub fn as_str(self) -> &'static str { match self { $(Self::$v => $s),* } }
+        }
+    };
+}
+
+enum_kebab!(DffMode { Auto = "auto", Fall = "fall", Classic = "classic" });
+enum_kebab!(CellVariant { Std = "std", Cmp = "cmp" });
+enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
+enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
+enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
+enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
+enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
+enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
+enum_kebab!(TestKind { None = "none", Settle = "settle", Vectors = "vectors", Cpu = "cpu", Wishbone = "wishbone" });
+enum_kebab!(
+    /// `mchprs-redpiler` / `mchprs-interp`: MCHPRS 8734f72, in process (today).
+    /// `mchprs-fork-vanilla`: the agni-parity MCHPRS fork in vanilla mode.
+    /// `vanilla`: a vanilla Minecraft server. The last two are not built yet.
+    Engine {
+        MchprsRedpiler = "mchprs-redpiler",
+        MchprsInterp = "mchprs-interp",
+        MchprsForkVanilla = "mchprs-fork-vanilla",
+        Vanilla = "vanilla",
+    }
+);
+
+impl Engine {
+    /// `--backend` value of the in-process harness, or an error for an
+    /// engine this build cannot run.
+    pub fn backend(self) -> Result<&'static str> {
+        match self {
+            Engine::MchprsRedpiler => Ok("redpiler"),
+            Engine::MchprsInterp => Ok("interp"),
+            e => bail!(
+                "signoff.engine '{}' is not available in this build (the in-process engines are mchprs-redpiler and mchprs-interp)",
+                e.as_str()
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The deprecated environment table: every AGNI_* name, its key, and how its
+// string maps to the typed value. The conversions reproduce what the code
+// accepted before (`v == "1"`, `v != "0"`, presence, numbers), except that a
+// value the old code would have silently ignored is now an error.
+
+#[derive(Clone, Copy)]
+enum Kind {
+    /// on iff the value is "1" (old `v == "1"`)
+    On1,
+    /// on unless the value is "0" (old `v != "0"`)
+    Off0,
+    /// on when set at all (old `is_ok()`)
+    Present,
+    Int,
+    Float,
+    Str,
+    /// fixed string -> JSON value table
+    Map(&'static [(&'static str, &'static str)]),
+}
+
+use Kind::*;
+
+pub const LARGE: &str = "flow.large_nets";
+
+static ENV: &[(&str, &str, Kind)] = &[
+    // synthesis / library
+    ("AGNI_DFF", "synthesis.dff", Map(&[("fall", "\"fall\""), ("classic", "\"classic\""), ("auto", "\"auto\"")])),
+    ("AGNI_CELL_XOR", "synthesis.cells.xor", Map(&[("cmp", "\"cmp\""), ("std", "\"std\"")])),
+    ("AGNI_CELL_MUX", "synthesis.cells.mux", Map(&[("cmp", "\"cmp\""), ("std", "\"std\"")])),
+    ("AGNI_MEM_MACRO", "synthesis.memories.regfile", Map(&[("1", "\"macro\""), ("0", "\"none\"")])),
+    ("AGNI_LARGE_NETS", LARGE, Int),
+    // placement
+    ("AGNI_3D", "place.layers", Map(&[("1", "2"), ("0", "1")])),
+    ("AGNI_TARGET_UTIL", "place.target_util", Float),
+    ("AGNI_MACRO_PACK", "place.macro_pack", Float),
+    ("AGNI_DIE_SCALE", "place.die_scale", Float),
+    ("AGNI_SPACING_X", "place.spacing_x", Int),
+    ("AGNI_SPACING_Z", "place.spacing_z", Int),
+    ("AGNI_SPACING_Z_OVERRIDE", "place.spacing_z_override", Int),
+    ("AGNI_ONLY_SPACING", "place.only_spacing", Int),
+    ("AGNI_PORT_PITCH", "place.port_pitch", Int),
+    // macros
+    ("AGNI_MACRO_PLACE", "macros.placement", Map(&[("tier", "\"tier\""), ("edge", "\"edge\"")])),
+    ("AGNI_MACRO_CACHE", "macros.cache", Str),
+    // router
+    ("AGNI_VIA_PENALTY", "route.via_penalty", Int),
+    ("AGNI_BEND_PENALTY", "route.bend_penalty", Int),
+    ("AGNI_STRICT_HAZARD", "route.strict_hazard", On1),
+    ("AGNI_PIN_STUB_DEPTH", "route.pin_stub_depth", Int),
+    ("AGNI_SRC_STUB_DEPTH", "route.src_stub_depth", Int),
+    ("AGNI_PIN_SUPPORT_CLAIMS", "route.pin_support_claims", Off0),
+    ("AGNI_CORRIDOR_MIN", "route.corridor_min", Int),
+    ("AGNI_CORRIDOR_OWNED", "route.corridor_owned", Off0),
+    ("AGNI_BAND", "route.band", Off0),
+    ("AGNI_VANILLA", "signoff.vanilla_rules", Off0),
+    ("AGNI_HARD_BAND", "route.hard_band", Off0),
+    ("AGNI_SINK_BOOST", "route.sink_boost", Off0),
+    ("AGNI_MAX_ITER", "route.max_iter", Int),
+    ("AGNI_FULL_STATE_RETRY", "route.full_state.retry", On1),
+    ("AGNI_FULL_STATE_POPS", "route.full_state.pops", Int),
+    ("AGNI_CAP_MODE", "route.cap.mode", Map(&[("fixed", "\"fixed\""), ("window", "\"window\"")])),
+    ("AGNI_CAP_MULT", "route.cap.mult", Int),
+    ("AGNI_TUBE", "route.tube.enable", On1),
+    ("AGNI_TUBE_MIN", "route.tube.min_dist", Int),
+    ("AGNI_TUBE_TILE", "route.tube.tile", Int),
+    ("AGNI_TUBE_DILATE", "route.tube.dilate", Int),
+    ("AGNI_TIMING_ROUTE", "route.timing_route.enable", On1),
+    ("AGNI_TR_NETS", "route.timing_route.nets", Int),
+    ("AGNI_TR_ROUNDS", "route.timing_route.rounds", Int),
+    ("AGNI_TR_WINDOW", "route.timing_route.window_pct", Int),
+    ("AGNI_NEG", "route.negotiation.large", On1),
+    ("AGNI_NEG_PROCESS_CAP", "route.negotiation.process_cap", Int),
+    ("AGNI_NEG_MAX_SECS", "route.negotiation.max_secs", Float),
+    ("AGNI_NEG_NO_IMPROVE", "route.negotiation.no_improve", Int),
+    ("AGNI_NEG_VICTIM_FIRST", "route.negotiation.victim_first", Off0),
+    ("AGNI_SINK_REPAIR", "route.repair.enable", On1),
+    ("AGNI_REPAIR_POPS", "route.repair.pops", Int),
+    ("AGNI_REPAIR_SINK_POPS", "route.repair.sink_pops", Int),
+    ("AGNI_REPAIR_TRIES", "route.repair.tries", Int),
+    ("AGNI_REPAIR_PENALTY", "route.repair.penalty", Int),
+    ("AGNI_REPAIR_FREEZE", "route.repair.freeze", Int),
+    ("AGNI_REPAIR_RIPS", "route.repair.rips", Int),
+    ("AGNI_REPAIR_PASSES", "route.repair.passes", Int),
+    ("AGNI_REPAIR_TIER", "route.repair.tier", Int),
+    ("AGNI_REPAIR_VERIFY", "route.repair.verify", On1),
+    ("AGNI_PAR_MIN_NETS", "route.parallel.min_nets", Int),
+    ("AGNI_THREADS", "route.parallel.threads", Int),
+    ("AGNI_PAR_BATCH", "route.parallel.batch", Int),
+    ("AGNI_PAR_VERIFY", "route.parallel.verify", On1),
+    ("AGNI_SPEC_TILES", "route.parallel.spec_tiles", On1),
+    ("AGNI_NET_RETRY", "route.parallel.net_retry", On1),
+    ("AGNI_CLOCK_SPINE", "route.spine.enable", On1),
+    ("AGNI_SPINE_MIN_SINKS", "route.spine.min_sinks", Int),
+    ("AGNI_SPINE_PAD_DELAYS", "route.spine.pad_delays", On1),
+    ("AGNI_SPINE_BALANCE", "route.spine.balance", On1),
+    ("AGNI_SPINE_OTHERS", "route.spine.others", On1),
+    ("AGNI_SPINE_NOPAD", "route.spine.nopad", Present),
+    ("AGNI_SPINE_STUB_MAX", "route.spine.stub_max", Int),
+    ("AGNI_SPINE_Y", "route.spine.y", Int),
+    ("AGNI_SPINE_REP", "route.spine.rep", Int),
+    ("AGNI_LATTICE_LAYERS", "route.lattice.layers", Int),
+    ("AGNI_LATTICE_GAP_X", "route.lattice.gap_x", Int),
+    ("AGNI_LATTICE_GAP_Z", "route.lattice.gap_z", Int),
+    // sign-off
+    ("AGNI_DRC", "signoff.drc", Map(&[("1", "\"on\""), ("0", "\"off\"")])),
+    ("AGNI_DRC_STUB_DEPTH", "signoff.drc_stub_depth", Int),
+    ("AGNI_DRC_EXAMPLES", "signoff.drc_examples", Int),
+    ("AGNI_CHECK", "signoff.router_check", Off0),
+    ("AGNI_LOCKSTEP_SETTLE", "signoff.lockstep.settle_watch", On1),
+    ("AGNI_TIMING", "signoff.timing_report", Int),
+    // diagnostics
+    ("AGNI_PROF", "diag.prof", On1),
+    ("AGNI_FAIL_DIAG", "diag.fail_diag", Str),
+    ("AGNI_DUMP_ROUTES", "diag.dump_routes", Str),
+    ("AGNI_ROUTE_FIRST_N", "diag.route_first_n", Int),
+    ("AGNI_ROUTE_SAMPLE", "diag.route_sample", Int),
+    ("AGNI_ROUTE_STRATA", "diag.route_strata", Str),
+    ("AGNI_CKPT_SAVE", "diag.ckpt_save", Str),
+    ("AGNI_CKPT_LOAD", "diag.ckpt_load", Str),
+    ("AGNI_DRC_PROBE", "diag.drc_probe", Str),
+    ("AGNI_DRC_LOOP_DUMP", "diag.drc_loop_dump", Present),
+    ("AGNI_MC_PULSE", "diag.mc_pulse", Present),
+    ("AGNI_LATTICE_DIAG", "diag.lattice_diag", Present),
+    ("AGNI_LATTICE_VERBOSE", "diag.lattice_verbose", Present),
+    ("AGNI_LATTICE_FUZZ_TRIALS", "diag.lattice_fuzz_trials", Int),
+];
+
+/// The env -> key table, for docs and `config --env-table`.
+pub fn env_table() -> Vec<(&'static str, &'static str)> {
+    ENV.iter().map(|(e, k, _)| (*e, *k)).collect()
+}
+
+fn env_value(name: &str, raw: &str, kind: Kind) -> Result<Value> {
+    let bool01 = |want: bool| -> Result<Value> {
+        match raw {
+            "0" | "false" => Ok(Value::Bool(false)),
+            "1" | "true" => Ok(Value::Bool(true)),
+            _ => bail!("{}={}: expected 0 or 1 (default {})", name, raw, if want { "on" } else { "off" }),
+        }
+    };
+    Ok(match kind {
+        On1 => bool01(false)?,
+        Off0 => bool01(true)?,
+        Present => Value::Bool(true),
+        Int => {
+            let v: i64 = raw.trim().parse().with_context(|| format!("{}={}: expected an integer", name, raw))?;
+            Value::from(v)
+        }
+        Float => {
+            let v: f64 = raw.trim().parse().with_context(|| format!("{}={}: expected a number", name, raw))?;
+            Value::from(v)
+        }
+        Str => Value::String(raw.to_string()),
+        Map(t) => match t.iter().find(|(k, _)| *k == raw) {
+            Some((_, j)) => serde_json::from_str(j).unwrap(),
+            None => bail!(
+                "{}={}: expected one of {}",
+                name,
+                raw,
+                t.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
+            ),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+
+/// Where each non-default key came from, for the log and the manifest.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Provenance {
+    pub files: Vec<String>,
+    /// deprecated env vars that were set: (name, key, value)
+    pub env: Vec<(String, String, String)>,
+    pub sets: Vec<String>,
+}
+
+pub struct Resolved {
+    pub cfg: Config,
+    pub prov: Provenance,
+}
+
+fn set_path(root: &mut Value, path: &str, v: Value) -> Result<()> {
+    let mut cur = root;
+    let parts: Vec<&str> = path.split('.').collect();
+    for (i, p) in parts.iter().enumerate() {
+        let obj = cur
+            .as_object_mut()
+            .with_context(|| format!("config key '{}': '{}' is not a section", path, parts[..i].join(".")))?;
+        if !obj.contains_key(*p) {
+            bail!("unknown config key '{}' (no '{}')", path, p);
+        }
+        if i + 1 == parts.len() {
+            obj.insert(p.to_string(), v);
+            return Ok(());
+        }
+        cur = obj.get_mut(*p).unwrap();
+    }
+    unreachable!()
+}
+
+fn merge(dst: &mut Value, src: Value, at: &str) -> Result<()> {
+    match src {
+        Value::Object(m) => {
+            for (k, v) in m {
+                let path = if at.is_empty() { k.clone() } else { format!("{}.{}", at, k) };
+                if k.contains('.') {
+                    // Hammer-style flattened key
+                    set_path(dst, &path, v)?;
+                    continue;
+                }
+                let d = dst
+                    .as_object_mut()
+                    .with_context(|| format!("config key '{}': parent is not a section", path))?;
+                match d.get_mut(&k) {
+                    None => bail!("unknown config key '{}'", path),
+                    Some(slot) if slot.is_object() && v.is_object() => merge(slot, v, &path)?,
+                    Some(slot) => *slot = v,
+                }
+            }
+            Ok(())
+        }
+        Value::Null => Ok(()),
+        _ => bail!("config at '{}' must be a map", if at.is_empty() { "<root>" } else { at }),
+    }
+}
+
+/// Resolve the configuration from files, env and `--set`s.
+pub fn resolve(files: &[std::path::PathBuf], sets: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<Resolved> {
+    let mut v = serde_json::to_value(Config::default())?;
+    let mut prov = Provenance::default();
+    for f in files {
+        let text = std::fs::read_to_string(f).with_context(|| format!("reading config {}", f.display()))?;
+        let y: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&text).with_context(|| format!("parsing {}", f.display()))?;
+        let j: Value = serde_json::to_value(y)?;
+        merge(&mut v, j, "").with_context(|| format!("in {}", f.display()))?;
+        prov.files.push(f.display().to_string());
+    }
+    for (name, key, kind) in ENV {
+        if let Some(raw) = env(name) {
+            let val = env_value(name, &raw, *kind)?;
+            set_path(&mut v, key, val)?;
+            prov.env.push((name.to_string(), key.to_string(), raw));
+        }
+    }
+    for s in sets {
+        let (k, val) = s.split_once('=').with_context(|| format!("--set {}: expected key=value", s))?;
+        let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(val).with_context(|| format!("--set {}", s))?;
+        set_path(&mut v, k.trim(), serde_json::to_value(y)?)?;
+        prov.sets.push(s.clone());
+    }
+    let cfg: Config = serde_json::from_value(v).context("config")?;
+    cfg.validate()?;
+    Ok(Resolved { cfg, prov })
+}
+
+impl Config {
+    /// Combinations that cannot work: an error, never a silent fallback.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=2).contains(&self.place.layers) {
+            bail!("place.layers = {}: 1 or 2", self.place.layers);
+        }
+        self.signoff.engine.backend()?;
+        if self.place.target_util < 0.0 || self.place.target_util > 1.0 {
+            bail!("place.target_util = {}: expected 0 (old rule) or a fraction in (0, 1]", self.place.target_util);
+        }
+        if !(self.place.macro_pack > 0.0 && self.place.macro_pack <= 1.0) {
+            bail!("place.macro_pack = {}: expected a fraction in (0, 1]", self.place.macro_pack);
+        }
+        if self.signoff.period.policy == PeriodPolicy::Fixed && self.signoff.period.period_rt.is_none() {
+            bail!("signoff.period.policy = fixed needs signoff.period.period_rt");
+        }
+        Ok(())
+    }
+
+    /// Settings that make a run not a full, signed-off result. Logged at
+    /// start and stored in the manifest.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        let d = &self.diag;
+        if d.route_first_n.is_some() || d.route_sample.is_some() || d.route_strata.is_some() {
+            w.push("diag.route_first_n/route_sample/route_strata: only a sample of nets is routed".into());
+        }
+        if self.route.negotiation.max_secs.is_some() {
+            w.push("route.negotiation.max_secs: a wall-clock bound makes the route machine-dependent".into());
+        }
+        if !self.signoff.router_check {
+            w.push("signoff.router_check = false: router invariants are not checked".into());
+        }
+        if self.signoff.drc == Auto3::Off {
+            w.push("signoff.drc = off: the DRC/ERC deck does not run".into());
+        }
+        if self.place.die_scale.is_some() && self.place.target_util != Place::default().target_util {
+            w.push("place.die_scale overrides place.target_util".into());
+        }
+        if self.diag.ckpt_load.is_some() {
+            w.push("diag.ckpt_load: the hard pass is resumed from a checkpoint".into());
+        }
+        if self.place.init.is_some() && self.place.seed != Place::default().seed {
+            w.push("place.init is set: place.seed is ignored".into());
+        }
+        w
+    }
+
+    pub fn is_large(&self, n_nets: usize) -> bool {
+        n_nets > self.flow.large_nets
+    }
+
+    /// FNV-1a 64 of the canonical JSON (sorted keys).
+    pub fn hash(&self) -> String {
+        format!("{:016x}", fnv(serde_json::to_string(self).unwrap().as_bytes()))
+    }
+
+    /// Hash of the sections that decide the routed layout (for checkpoints).
+    pub fn layout_hash(&self) -> u64 {
+        let s = serde_json::to_string(&(&self.synthesis, &self.flow, &self.place, &self.macros, &self.route)).unwrap();
+        fnv(s.as_bytes())
+    }
+
+    /// Non-default keys, `key = value`, sorted.
+    pub fn diff_from_default(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let a = serde_json::to_value(self).unwrap();
+        let b = serde_json::to_value(Config::default()).unwrap();
+        fn walk(a: &Value, b: &Value, at: &str, out: &mut Vec<(String, String)>) {
+            match (a, b) {
+                (Value::Object(x), Value::Object(y)) => {
+                    for (k, v) in x {
+                        let p = if at.is_empty() { k.clone() } else { format!("{}.{}", at, k) };
+                        walk(v, y.get(k).unwrap_or(&Value::Null), &p, out);
+                    }
+                }
+                _ if a != b => out.push((at.to_string(), a.to_string())),
+                _ => {}
+            }
+        }
+        walk(&a, &b, "", &mut out);
+        out
+    }
+}
+
+pub fn fnv(b: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &x in b {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------
+// The process-wide instance
+
+static CFG: OnceLock<Resolved> = OnceLock::new();
+
+fn process_env(k: &str) -> Option<String> {
+    #[allow(clippy::disallowed_methods)]
+    std::env::var(k).ok()
+}
+
+/// Install the resolved configuration (once, at startup) and log it.
+pub fn install(files: &[std::path::PathBuf], sets: &[String]) -> Result<&'static Resolved> {
+    let r = resolve(files, sets, &process_env)?;
+    for (name, key, raw) in &r.prov.env {
+        eprintln!("WARNING deprecated: {}={} -> config key {} (set it in design.yaml or with --set)", name, raw, key);
+    }
+    if CFG.set(r).is_err() {
+        bail!("configuration installed twice");
+    }
+    let r = CFG.get().unwrap();
+    for w in r.cfg.warnings() {
+        eprintln!("WARNING config: {}", w);
+    }
+    Ok(r)
+}
+
+/// The resolved configuration. Without `install` (unit tests, tools), the
+/// defaults plus the deprecated env vars.
+pub fn get() -> &'static Config {
+    &resolved().cfg
+}
+
+pub fn resolved() -> &'static Resolved {
+    CFG.get_or_init(|| match resolve(&[], &[], &process_env) {
+        Ok(r) => r,
+        Err(e) => panic!("configuration: {:#}", e),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn env_table_keys_exist_and_convert() {
+        // every key in the table is a real path, and a typical value converts
+        let base = serde_json::to_value(Config::default()).unwrap();
+        for (name, key, kind) in ENV {
+            let mut v = base.clone();
+            let raw = match kind {
+                Int => "3",
+                Float => "0.5",
+                Str => "x",
+                Map(t) => t[0].0,
+                _ => "1",
+            };
+            let val = env_value(name, raw, *kind).unwrap();
+            set_path(&mut v, key, val).unwrap_or_else(|e| panic!("{}: {}", name, e));
+            serde_json::from_value::<Config>(v).unwrap_or_else(|e| panic!("{} -> {}: {}", name, key, e));
+        }
+        let mut names: Vec<_> = ENV.iter().map(|e| e.0).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), ENV.len(), "duplicate env name");
+    }
+
+    #[test]
+    fn precedence_and_semantics() {
+        let dir = std::env::temp_dir().join("agni_cfg_test.yaml");
+        std::fs::write(&dir, "place:\n  seed: 7\n  layers: 2\nroute.tube.enable: false\nsynthesis:\n  memories: {regfile: macro}\n").unwrap();
+        let r = resolve(
+            &[dir.clone()],
+            &["place.seed=9".into()],
+            &env_of(&[("AGNI_3D", "0"), ("AGNI_BAND", "0"), ("AGNI_CHECK", "2x")]),
+        );
+        assert!(r.is_err(), "AGNI_CHECK=2x must be an error");
+        let r = resolve(&[dir], &["place.seed=9".into()], &env_of(&[("AGNI_3D", "0"), ("AGNI_BAND", "0")])).unwrap();
+        assert_eq!(r.cfg.place.seed, 9);
+        assert_eq!(r.cfg.place.layers, 1, "env overrides the file");
+        assert!(!r.cfg.route.tube.enable, "flattened dotted key");
+        assert!(!r.cfg.route.band);
+        assert_eq!(r.cfg.synthesis.memories.regfile, RegfileMap::Macro);
+        assert!(resolve(&[], &["place.sede=1".into()], &env_of(&[])).is_err());
+        assert!(resolve(&[], &["signoff.engine=vanilla".into()], &env_of(&[])).is_err());
+        // vanilla rules: on by default, AGNI_VANILLA=0 (or the key) turns them off
+        let d = resolve(&[], &[], &env_of(&[])).unwrap();
+        assert!(d.cfg.signoff.vanilla_rules);
+        assert_eq!(d.cfg.place.macro_pack, 0.5);
+        assert!(!resolve(&[], &[], &env_of(&[("AGNI_VANILLA", "0")])).unwrap().cfg.signoff.vanilla_rules);
+        assert!(resolve(&[], &[], &env_of(&[("AGNI_VANILLA", "1")])).unwrap().cfg.signoff.vanilla_rules);
+        assert!(resolve(&[], &["place.macro_pack=0".into()], &env_of(&[])).is_err());
+    }
+}
