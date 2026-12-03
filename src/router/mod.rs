@@ -341,6 +341,9 @@ struct OccupancyGrid {
     /// analog nets (`Netlist::analog_nets`): A* never places a repeater on
     /// them and prunes any state whose strength reaches 0
     analog_nets: HashSet<NetId>,
+    /// no routed wire directly on a cell block (see `passability`);
+    /// AGNI_CELL_TOP_GUARD=0 turns it off (diagnostics only)
+    cell_top_guard: bool,
 }
 
 impl OccupancyGrid {
@@ -364,6 +367,7 @@ impl OccupancyGrid {
             lever_cells: HashSet::new(),
             lever_guard: true,
             analog_nets: HashSet::new(),
+            cell_top_guard: std::env::var("AGNI_CELL_TOP_GUARD").map_or(true, |v| v != "0"),
         }
     }
 
@@ -821,7 +825,7 @@ trait GridView {
             // solid there is the cell's own (weak power, ERC.HOT.4). The
             // isolation ring only looks cardinally, so an isolated block on
             // a cell's top layer slipped through (pico_dma8_rf s1).
-            if self.cell_wire_hazard(bidx) && !self.cell_ports(idx) {
+            if self.base().cell_top_guard && self.cell_wire_hazard(bidx) && !self.cell_ports(idx) {
                 return None;
             }
             if let Some(other) = self.net_at_index(bidx) {

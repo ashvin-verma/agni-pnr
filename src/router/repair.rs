@@ -224,7 +224,7 @@ impl GridView for SoftGrid<'_> {
         }
         let bidx = self.index(Pos3::new(pos.x, pos.y - 1, pos.z))?;
         // a cell block below is no support (see `GridView::passability`)
-        if self.cell_wire_hazard(bidx) && !self.cell_ports(idx) {
+        if self.g.cell_top_guard && self.cell_wire_hazard(bidx) && !self.cell_ports(idx) {
             return None;
         }
         if let Some(o) = self.net_at_index(bidx) {
