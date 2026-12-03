@@ -133,17 +133,17 @@ MCHPRS ground truth (18 micro-tests):
 
 Added on branch `vanilla-compat`; the audit behind them is `docs/vanilla_compat.md`. Every rule
 here is a check only: none changes a route, so none costs QoR. MCHPRS cannot verify them (that is
-the point); their ground truth is the vanilla source, to be confirmed in-game.
+the point); their ground truth is public documentation (Minecraft Wiki, tags as in `docs/vanilla_compat.md`), and in-game tests where the documentation is silent.
 
 | ID | Class | Rule | Rationale | Enforced today | Ground truth |
 |---|---|---|---|---|---|
-| VAN.SUP.2 | HARD | A wall torch's attach block is solid. | Vanilla pops it. | celllib by construction | [V] |
-| VAN.STACK.1 | HARD | No dust directly on dust, any nets (same net included). | MCHPRS conducts dust-on-dust; in vanilla the upper dust is unsupported. Complements SHORT.3 (different potentials only) and SUP.1. | router: VIA.1 + exporter supports | [V]; MCHPRS side [prim] `cross_wire_stack_negative` |
+| VAN.SUP.2 | HARD | A wall torch's attach block is solid. | Vanilla pops it. | celllib by construction | [W: Redstone_Torch#Breaking] |
+| VAN.STACK.1 | HARD | No dust directly on dust, any nets (same net included). | MCHPRS conducts dust-on-dust; in vanilla the upper dust is unsupported. Complements SHORT.3 (different potentials only) and SUP.1. | router: VIA.1 + exporter supports | [U] dust on dust (in-game test); MCHPRS side [prim] `cross_wire_stack_negative` |
 | VAN.BLK.1 | HARD | Every cell/macro block is in `VANILLA_PALETTE`. | Pistons, observers, containers, cauldrons etc. behave differently or not at all in MCHPRS. | celllib | [M] `prim_engine_quirks` (MCHPRS side) |
-| VAN.PRI.1 | HARD | No diode faces a diode that faces back at it. | MCHPRS gives a diode facing any diode Highest priority; vanilla excludes the head-on case. | celllib, router (repeaters only face dust) | [S] `repeater.rs` vs [V] vanilla diode priority |
-| VAN.PRI.2 | PRACTICE | A lock race is not tied on priority (the locked repeater does not also face a diode). | A tie is decided by insertion order, i.e. by update order, which differs. | – | [S]/[V] |
-| VAN.BURN.1 | PRACTICE | Static torch burnout bound: at most 14 event slots in any 30 rt at each torch. | Vanilla burns a torch out at 8 turn-offs in 60 game ticks. The static bound ignores logical masking (a screen); the per-cycle workload bound (`BurnDyn`, sign-off error with `AGNI_VANILLA=1`) and the measurement VAN.BURN.2 (`TorchMonitor`, sign-off error wherever the interpreted engine runs) decide. | – | [V]; measured margins in vanilla_compat.md |
-| VAN.CHUNK.1 | INFO | Chunks the build spans. | Vanilla ticks redstone only in loaded chunks; `export-vanilla` writes forceload commands. | – | [V] |
+| VAN.PRI.1 | HARD | No diode faces a diode that faces back at it. | MCHPRS gives a diode facing any diode Highest priority; vanilla excludes the head-on case. | celllib, router (repeaters only face dust) | [S] `repeater.rs` vs [W: Tick#Order_and_priority] |
+| VAN.PRI.2 | PRACTICE | A lock race is not tied on priority (the locked repeater does not also face a diode). | A tie is decided by insertion order, i.e. by update order, which differs. | – | [S] / [W: Tick#Order_and_priority] scheduling order; update order [U] |
+| VAN.BURN.1 | PRACTICE | Static torch burnout bound: at most 14 event slots in any 30 rt at each torch. | Vanilla burns a torch out at 8 turn-offs in 60 game ticks. The static bound ignores logical masking (a screen); the per-cycle workload bound (`BurnDyn`, sign-off error with `AGNI_VANILLA=1`) and the measurement VAN.BURN.2 (`TorchMonitor`, sign-off error wherever the interpreted engine runs) decide. | – | [W: Redstone_Torch#Behavior]; measured margins in vanilla_compat.md |
+| VAN.CHUNK.1 | INFO | Chunks the build spans. | Vanilla ticks redstone only in loaded chunks; `export-vanilla` writes forceload commands. | – | [W: Simulation_distance, Commands/forceload] |
 | ANA.REP.1 | HARD | No repeater or comparator on an analog net. | It regenerates the strength: the value is lost. | A* (no repeater sites on analog nets) | analog test |
 | ANA.LEN.1 | HARD | Analog sink loss <= the net's dust budget. | – | A* sink minimum = drive - budget | analog test |
 | ANA.STR.1 | HARD | Analog sink strength from the DRC's max-propagation equals the router's tree prediction. | A merge or same-net shortcut changes the value. | – | `analog_net_exact_strength_in_mchprs`: predicted 3, MCHPRS 3 |

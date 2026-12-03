@@ -1,10 +1,10 @@
 //! Vanilla torch burnout (rule VAN.BURN.1): a static bound on how often each
 //! redstone torch can turn off.
 //!
-//! Vanilla Minecraft records
-//! every turn-off of a torch. When a torch has 8 records within 60 game
-//! ticks (30 rt), it burns out and stays off for 160 game ticks: the
-//! circuit is wrong. MCHPRS has no burnout, so sign-off in MCHPRS cannot
+//! Vanilla Minecraft burns a torch out when it is forced to turn off more
+//! than eight times in 60 game ticks (Minecraft Wiki, Redstone_Torch,
+//! Behavior; we use the stricter 8 turn-offs in 30 rt). It then stays off
+//! until its recent turn-offs drop below that: the circuit is wrong. MCHPRS has no burnout, so sign-off in MCHPRS cannot
 //! see it.
 //!
 //! The bound is an event-time analysis over one clock period, built from
