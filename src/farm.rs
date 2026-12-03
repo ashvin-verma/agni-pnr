@@ -101,7 +101,9 @@ struct ConfigEntry {
 }
 
 /// Allowed regression of the median over seeds, relative to the baseline's
-/// worst seed, in percent. `exact` also requires equal route hashes.
+/// worst seed, in percent. `wall_min_s` / `rss_min_mb` are absolute floors
+/// for the noisy resource metrics (a 0.3 s job taking 0.5 s is not a
+/// regression). `exact` also requires equal route hashes.
 #[derive(Deserialize, Clone, Serialize)]
 #[serde(deny_unknown_fields, default)]
 struct Envelope {
@@ -110,11 +112,13 @@ struct Envelope {
     repeaters_pct: f64,
     wall_pct: f64,
     rss_pct: f64,
+    wall_min_s: f64,
+    rss_min_mb: f64,
     exact: bool,
 }
 impl Default for Envelope {
     fn default() -> Self {
-        Envelope { period_pct: 5.0, wire_blocks_pct: 5.0, repeaters_pct: 5.0, wall_pct: 50.0, rss_pct: 25.0, exact: false }
+        Envelope { period_pct: 5.0, wire_blocks_pct: 5.0, repeaters_pct: 5.0, wall_pct: 50.0, rss_pct: 25.0, wall_min_s: 10.0, rss_min_mb: 64.0, exact: false }
     }
 }
 
@@ -348,12 +352,13 @@ fn diff(old: &[Value], new: &[Value], env: &Envelope) -> usize {
         g
     };
     let (go, gn) = (group(old), group(new));
-    let checks: &[(&str, f64)] = &[
-        ("period", env.period_pct),
-        ("wire_blocks", env.wire_blocks_pct),
-        ("repeaters", env.repeaters_pct),
-        ("wall_s", env.wall_pct),
-        ("peak_rss_mb", env.rss_pct),
+    // (key, percent, absolute floor on the allowed increase)
+    let checks: &[(&str, f64, f64)] = &[
+        ("period", env.period_pct, 0.0),
+        ("wire_blocks", env.wire_blocks_pct, 0.0),
+        ("repeaters", env.repeaters_pct, 0.0),
+        ("wall_s", env.wall_pct, env.wall_min_s),
+        ("peak_rss_mb", env.rss_pct, env.rss_min_mb),
     ];
     let zero_keys = ["failed_nets", "drc_hard", "router_violations", "hold_violations", "lockstep_wrong"];
     let mut bad = 0;
@@ -377,19 +382,20 @@ fn diff(old: &[Value], new: &[Value], env: &Envelope) -> usize {
                 regress.push(format!("{} {} (was 0)", k, now));
             }
         }
-        for (k, pct) in checks {
+        for (k, pct, floor) in checks {
             let b: Vec<f64> = base.iter().filter_map(|r| num(&r[*k])).collect();
             let n: Vec<f64> = rows.iter().filter_map(|r| num(&r[*k])).collect();
             let (Some(bmax), Some(bmin), Some(nm)) = (b.iter().cloned().reduce(f64::max), b.iter().cloned().reduce(f64::min), median(n)) else {
                 continue;
             };
-            let lim = bmax * (1.0 + pct / 100.0);
+            let lim = (bmax * (1.0 + pct / 100.0)).max(bmax + floor);
             let bm = median(b).unwrap();
             let rel = if bm != 0.0 { (nm - bm) / bm * 100.0 } else { 0.0 };
             if nm > lim {
-                regress.push(format!("{} {:.0} > {:.0} (baseline {:.0}..{:.0} +{}%)", k, nm, lim, bmin, bmax, pct));
+                let fl = if *floor > 0.0 { format!(", at least +{}", floor) } else { String::new() };
+                regress.push(format!("{} {:.1} > {:.1} (baseline {:.1}..{:.1} +{}%{})", k, nm, lim, bmin, bmax, pct, fl));
             } else if nm < bmin && rel.abs() >= 0.5 {
-                notes.push(format!("{} {:.0} better (baseline {:.0}..{:.0})", k, nm, bmin, bmax));
+                notes.push(format!("{} {:.1} better (baseline {:.1}..{:.1})", k, nm, bmin, bmax));
             }
         }
         let hashes = |rs: &[Value]| {

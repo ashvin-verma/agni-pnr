@@ -282,7 +282,8 @@ seeds: [1, 2, 3]                 # gpl designs only; anneal / place.init designs
 configs:                         # default: one config named "default"
   - {name: default}
   - {name: tw8, sets: [place.timing_weight=8]}
-envelope: {period_pct: 5, wire_blocks_pct: 5, repeaters_pct: 5, wall_pct: 50, rss_pct: 25, exact: false}
+envelope: {period_pct: 5, wire_blocks_pct: 5, repeaters_pct: 5, wall_pct: 50, rss_pct: 25,
+           wall_min_s: 10, rss_min_mb: 64, exact: false}   # these are the defaults
 designs:
   - {name: pico_soc, config: farm/designs/pico_soc.yaml, peak_gb: 2}
   - {name: serv, config: farm/designs/serv.yaml, peak_gb: 1.2, seeds: [1], sets: [...]}
@@ -298,7 +299,8 @@ GPU gpl is not reproducible at a fixed seed. Per (design, config):
 - `failed_nets`, `drc_hard`, `router_violations`, `hold_violations`, `lockstep_wrong` may not go
   from 0 to non-zero;
 - the median over seeds of `period`, `wire_blocks`, `repeaters`, `wall_s`, `peak_rss_mb` must be at
-  most the baseline's worst seed x (1 + tolerance);
+  most the baseline's worst seed x (1 + tolerance); wall time and RSS may also always grow by
+  `wall_min_s` / `rss_min_mb` (sub-second suite jobs are noise);
 - route hashes are reported (`routes identical` / `routes changed`); with `exact: true` (the suite,
   and refactors run on saved placements) a change is a regression.
 
