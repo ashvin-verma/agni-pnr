@@ -1,6 +1,6 @@
 # Cell library improvements: comparator XOR, pulsed-latch flops
 
-Branch `cell-lib` (from master e5e302b). Two library changes, each measured end to end
+Branch `cell-lib` (rebased on master f5195c1). Two library changes, each measured end to end
 (place, route, DRC/ERC sign-off, hold, STA, MCHPRS run with full-pin lockstep).
 
 ## 1. Comparator XOR (`AGNI_CELL_XOR=cmp`)
@@ -69,4 +69,96 @@ default change touches every route and every agent's baselines, so it should lan
 commit on master (one line in `CellLibrary::new`: `AGNI_CELL_XOR` != `classic` -> cmp).
 
 
-PART2_PLACEHOLDER
+## 2. Pulsed-latch registers (`AGNI_DFF=pulse`, experimental, off by default)
+
+### The cells (`src/celllib/seq.rs`)
+
+- **Latch lane:** D wire -> 2 pad repeaters -> S repeater -> Q. S is locked by an L repeater
+  facing its side. Lock line = NOT C (torch) OR C delayed by one repeater (`PULSE_REP_DELAY` = 3
+  ticks). S is open for 2 rt starting 2 rt after the C rise. The C fall makes no second pulse.
+- **One pulse generator per flop**, inside the cell. Footprint: `$_DFF_P_` 5x5 (Q at z=4, c2q 3 rt),
+  `$_DFFE_PP_` 9x5. The enable drives the latch's own lock through a wall torch (E lane at x=8).
+  Compare: the fall flop is 5x9 / 9x9.
+- **Hold padding in the cell:** each D/E lane has 2 pad repeaters, base delay 1. After routing,
+  `sim::hold::pad_pulse` raises them by 0..6 rt per pin (`RoutingResult.cell_pad`,
+  `celllib::seq::pad_delays`). The exporter writes the delays (`export::apply_cell_pads`). Each
+  padded rt adds 1 rt of setup and removes 1 rt of hold. STA and hold both read the pad
+  (`sim::hold::pad_of`).
+- **Timing model:**
+  - D: setup 2, hold 2.
+  - E: setup 3, hold 2. E acts through its torch.
+  - c2q: 3.
+  - The rule is correct iff `S delay <= pulse <= S delay + h`, with at least 1 rt of logic between
+    latches.
+- **STA / hold** (`sim/clocked.rs`, `sim/hold.rs`):
+  - Pulsed latches launch and capture on the rise. Macros keep launching on the fall, so there
+    is a second STA pass for macro-launched paths (`reg2reg_mac`, `settle_mac`).
+  - The period floor includes `2 * PULSE_MIN_HALF`.
+  - Hold is analysed per capture pin, minus its pad. It is a hard check at sign-off, unchanged.
+
+### MCHPRS proof (all pass; `cargo test --release -- pulse_ --nocapture`)
+
+| test | what | result |
+|---|---|---|
+| `gate_dff_pulse`, `gate_dffe_pulse` | random D/E vs gate model, every input at strengths {1, 2, 8, 15} | pass |
+| `pulse_pins` | pin strength needed / given | D 1, C 3, E 1; Q drives 15 |
+| `pulse_capture_window` | D change at offset o from C rise, captured? | D: captured for o <= 0, not for o >= +1 (both edges) -> setup 2 / hold 2 keep 2 / 1 rt margin. E: captured for o <= -2 (rise) / -1 (fall), not for o >= 0 -> setup 3 |
+| | c2q | 3 rt = `delay_ticks` |
+| `pulse_chain_hold_rule` | latch -> h rt logic -> latch, sweep h and clock skew | every case with model slack >= 0 is correct in MCHPRS (asserted); printed list of correct-at-negative-slack cases is empty, i.e. the model is exact on this sweep |
+| `pulse_min_widths` | random D, C high / low widths | works from high 2 rt, low 3 rt; `PULSE_MIN_HALF` = 6 kept as margin |
+
+Vanilla:
+- Torch burnout: each flop torch toggles twice per clock period (2 turn-offs per >= 12 rt).
+  Vanilla allows 8 in 30 rt, so there is no risk at any legal period.
+- Same-tick races: the pulse is 2 rt wide and the hold analysis demands `PAD_TARGET` = 2 rt
+  of slack, so no capture depends on MCHPRS tick priority.
+- The pad repeaters are ordinary repeaters with a delay state.
+
+### End-to-end results (binary `tmp/cl/agni-pl1.exe` = this branch rebased on master f5195c1)
+
+| design | flops | die | period | hold | lockstep / CHECK |
+|---|---|---|---|---|---|
+| 7-design suite | pulse | counter4 807 -> 754 wire, shift8 748 -> 737; rest have no flops (same routes as master) | — | 0 violations (worst flop slack 4 / 2 rt, no pads needed) | **all 7 pass gate level + MCHPRS, 0 HARD** |
+| SERV s1 | default (= fall, large design) | 1520x1520 | 579 | 0 viol | 0 of 3870 differ, PASS |
+| SERV s1 | fall | 1520x1520 | 574 | 0 viol | PASS |
+| SERV s1 | **pulse** | 1520x1520 | (483 by STA) | **2696 pairs / 334 of 1336 flops violate, worst -28 after padding**; PAD padded 1279 pins, 802 needed > 6 rt | **FAIL** (diverges at cycle 1) |
+| picorv32+macro s1 | fall (default) | 1648x1312 | 665 | 0 viol | PASS |
+| picorv32+macro s1 | **pulse** | 1648x1296 | (557 by STA) | **441 pairs / 24 capture cells violate, worst -56 (into the RF macro WE)**; 63 flop pins need > 6 rt, 48 macro pins cannot be padded | **FAIL** (RF contents at cycle 16) |
+
+Routing is clean on every run: 0 failed nets, 0 HARD, 0 router violations.
+
+### Why it fails at scale: clock skew, not the cell
+
+The clock tree on these dies has arrival times of 3..256 rt (SERV) and 3..230 rt (picorv32).
+- The **fall flop** launches half a period after the capture edge, so its hold margin is the
+  clock high time. That is why large designs already switch to it (`LARGE_DESIGN_NETS`).
+- A **pulsed latch** launches and captures on the same edge. Hold slack is
+  `c2q + path - skew - 2`. Every pair whose capture clock arrives more than about path + 1 rt
+  after its launch clock violates.
+- On SERV, 7,412 pairs violate before padding. Most need 7-40 rt, more than 2 in-cell
+  repeaters (6 rt) can add.
+- The period gain the STA shows (SERV 574 -> 483, picorv32 665 -> 557) is real only once hold
+  is met.
+
+### Options (design fork; nothing changed by default)
+
+1. **Low-skew clock first (recommended).** Balance clock arrivals with a skew-bounded tree
+   (H-tree or matched-delay spine) so `max |skew|` between connected flops is under about 3 rt.
+   Pulsed latches then need almost no padding, as the suite shows. The tree costs repeaters
+   and area, and it belongs to the clock-signoff / router owners. Pulsed latches are only worth
+   it on top of that tree.
+2. **Router min-delay padding.** Detour or add repeaters on hold-critical nets after routing,
+   driven by `pad_pulse`'s per-pin deficit. Small for 7-40 rt deficits, but it touches the
+   router and repair (another agent's area), and it adds the delay to setup on the same paths.
+3. **Deeper in-cell pad** (4 repeaters: 0..14 rt, +2 blocks of cell length). Cheap and local,
+   but it still leaves the 20-40 rt tail on SERV and the macro pins.
+4. **Hybrid:** pulsed latches only in small, low-skew designs (the suite) or in clock regions
+   with a local tree; fall flops elsewhere. Low value: small designs are not period-bound by
+   the flop.
+
+Recommendation: keep `AGNI_DFF=pulse` as an opt-in experiment. Do not use it on large designs
+until there is a low-skew clock tree (option 1), then re-measure (option 2 as the fallback for the
+residue). The cells, timing model, padding hook and hold sign-off are in place and proven in
+MCHPRS; the sign-off catches the failure (hold is never waived), so the flag cannot silently
+produce a broken build.
+

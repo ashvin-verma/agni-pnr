@@ -669,3 +669,31 @@ The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules
 - **Analog nets:** `(* agni_analog = L *)` on a wire. The router uses no repeater and keeps
   the strength budget to the sink. `RoutingResult.analog` predicts each sink strength. Test:
   predicted 3, MCHPRS 3.
+
+## Cell library: comparator XOR, pulsed latches (2026-12-03, branch cell-lib)
+
+Details, tables and the MCHPRS proofs: `docs/cell_lib.md`.
+
+- **Comparator XOR (`AGNI_CELL_XOR=cmp`, 7x7 instead of 7x18).**
+  - Bug fixed: the exporter left the cell's comparators on air, giving 586 HARD SUP.1 on hw1.
+    `assemble_layout` now puts a support under cell comparators. DRC PIN.2 exempts supports
+    under a cell's own blocks.
+  - Default routes are unchanged: suite md5s are the same as master.
+  - Results with cmp, all clean (0 HARD, 0 hold, lockstep, CHECK PASS):
+    - hw1 period 175 -> 149, blocks -15%.
+    - bnr 203 -> 185.
+    - picorv32+macro 665 -> 548 and 635 -> 531, die -15%.
+    - SHA-256 839 -> 798, die -15%.
+    - tnr: 2 of 3 seeds win.
+  - **Recommended as the default**: a one-line change in `CellLibrary::new`. It is not flipped on
+    the branch because it changes every baseline.
+- **Pulsed-latch flops (`AGNI_DFF=pulse`, opt-in).**
+  - Cells: 5x5 DFF / 9x5 DFFE, each with its own pulse generator. Setup 2 / hold 2 (E setup 3),
+    c2q 3.
+  - In-cell hold pads go to 0..6 rt, set after routing (`sim::hold::pad_pulse`,
+    `RoutingResult.cell_pad`).
+  - STA and hold are pulse-aware. Hold stays a hard sign-off check.
+  - Suite: all 7 pass.
+  - SERV and picorv32+macro FAIL hold. Clock arrival spans 3..256 rt, and a same-edge latch
+    has no high-time margin.
+  - Do not use it on large designs until there is a low-skew clock tree (see the doc's options).
