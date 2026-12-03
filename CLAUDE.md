@@ -445,12 +445,13 @@ arms "must end in trap"; a sibling `.exp` file (from the ISS) is the exact expec
 
 ## Clock speed (2026-11-25)
 
-Period = (reg2reg + clock high) x 1.25. Both parts were cut on picorv32:
+Period = (reg2reg + clock high) x 1.25 (x 1.10 and two-speed sign-off since 2026-12-03, see "Clock sign-off
+contract"). Both parts were cut on picorv32:
 
 - **High time from hold analysis** (`sim/hold.rs`, `hold_plan` in `clocked_cmds.rs`): the smallest
   high with min-path hold slack >= `--hold-margin-rt` (16) at 1 rt per gate: 65-89 rt instead of
   skew + 8 = ~450. The input delay is bounded the same way. The report prints the true worst slack.
-- **Timing-driven placement** (`tools/gpl/gpl.py --timing-w 5 --timing-span 0.2`, default since 2026-12-02, was 1; 0 = off):
+- **Timing-driven placement** (`tools/gpl/gpl.py --timing-w 8 --timing-span 0.2`, 8 since 2026-12-03, 5 since 2026-12-02, was 1; 0 = off):
   placement STA every 10 iterations, critical driver->sink distances added to the objective.
   reg2reg 840 -> ~520 at +0-1% HPWL. Two chip-spanning register-select nets were the whole problem.
 - **Timing re-route** (`AGNI_TIMING_ROUTE=1`, off; +4-6 min): after a complete route, nets on the
@@ -468,6 +469,34 @@ Period = (reg2reg + clock high) x 1.25. Both parts were cut on picorv32:
   MUX 7362.B -> DFF 11196; s11: NAND 8691 -> MUX 8692.B -> DFF 11178). `AGNI_LOCKSTEP_SETTLE=1`
   follows such pins: t11 at 670 rt had 98 late pins over 49 cycles, all settled by rise+3,
   0 D pins wrong, 0 cycles with a wrong flop Q, bus equal; at 737 rt (`observe_period`) lockstep clean.
+
+## Clock sign-off contract (2026-12-03, branch clock-signoff)
+
+Design note, evidence and vanilla notes: `docs/signoff.md`. The published period no longer comes from the
+checker (`observe_period` set it in 21 of 22 runs).
+- **Two speeds** (`--signoff two-speed`, default; `lockstep` = old rule). Run 1 at **P = ceil(raw STA x 1.10)**:
+  every flop Q, macro RD bit and register-file storage bit read once per cycle inside its own stable window
+  (`sim::lockstep::StatePlan`: from E + clk arrival + launch + clk->Q/access to the next launch, 2 rt guard;
+  probes run inside `Engine::advance_to`), output ports 1 rt before each edge, plus the harness checks.
+  Run 2 on a fresh world at max(P, `observe_period`): the old every-pin lockstep (masked-fault coverage).
+  Needs `--lockstep N` on sim-cpu-mc; sim-mc-lockstep always does both. `CLOCK:` line prints raw, P, the
+  settled period and the old rule's number on the same route.
+- **Inputs at the hold plan in both harnesses** (sim-mc-lockstep used last clock arrival + 2; `--apply-delay-rt`
+  overrides). Raw now also covers apply + in2out + 1 (ports are sampled at speed).
+- **Margin 1.10** (`--sta-margin`, was 1.25): `--sweep-frac` reruns the at-speed check at fractions of raw; on 22
+  routes of 6 designs nothing failed at >= raw, the closest failure was SERV at 0.975-0.981 x raw (bit-serial,
+  critical path exercised every cycle); CPUs first fail at 0.73-0.95 (vectors don't exercise the worst path).
+  The 10% is a guard for vanilla tick order and unexercised paths, not a measured need.
+- **gpl `--timing-w 8`** (was 5): raw STA median picorv32+macro 471 -> 406, VexRiscv 382 -> 355, SERV 364 -> 346,
+  pico_sa_rf 548 -> 499; SHA-256 and pico_soc_rf equal within seed noise; no routability cost.
+- **Results**: period before -> after (median, rt; all 0 failed / 0 HARD / 0 router / 0 hold, both runs clean, CHECK
+  PASS, 2+ seeds): picorv32+macro 632 -> 449, VexRiscv+macro 541 -> 391, SERV 577 -> 382, SHA-256 844 -> 626,
+  pico_soc_rf 592 -> 481, **pico_sa_rf 846 -> 549** (s1 864 -> 537). Logs `tmp/clk/` in the branch worktree.
+- `--break-net` on reg_pc[2]: at-speed state check fails while the bus trace still matches; on count_instr[0] the
+  state stays right (masked) and only the every-pin run fails. `sim-mc-clocked --compare-gate-level` (small
+  designs) also waits for every net to settle (counter4 failed at 1.10 x raw otherwise).
+- Vanilla: nothing here is MCHPRS-only; torch burnout (> 8 toggles / 30 rt) is a per-cycle glitch property, not a
+  period one (P >= 300 rt), and nothing measures it yet (open).
 
 ## VexRiscv bring-up (2026-11-29, branch vexriscv)
 
