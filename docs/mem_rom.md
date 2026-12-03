@@ -462,3 +462,30 @@ cheap enough for this branch:
 - Recommendation: R1x2 (two stacked R1 planes, section 1.1: 6 blocks²/bit footprint, digital,
   same tests) is the cheaper next density step for the stage 3/4 weight ROMs; the analog cell only
   pays together with an analog consumer (primitives.md item 3).
+
+**End to end** (rebased on master f5195c1, vanilla rules on; seed 11; logs in the worktree's
+`tmp/r2/`, gitignored). Every run: 0 failed after sink repair, 0 HARD (non-HARD hits are
+VAN.BURN.1 PRACTICE and VAN.CHUNK.1 INFO from the vanilla deck), 0 router violations, 0 hold
+violations, gate level all vectors, lockstep 0 differing cycles, CHECK PASS.
+
+| design | ROM | access | period (rt) | register / input paths | wall, peak | log |
+|---|---|---|---|---|---|---|
+| pico_soc (256x32) | 1-D (`AGNI_ROM_MUX=0`) | 126 | 823 | 764 / 823 | 972 s, 1.56 GB | `ps1d/` (base 01468f5) |
+| pico_soc (256x32) | 2-D, M=4 | 90 | **793** | 756 / 793 | 824 s, 1.59 GB | `n_ps/` |
+| pico_soc1k (1024x32) | 1-D (`AGNI_ROM_MUX=0`) | 386 | 2014 | 1886 / 1827 | 2071 s, 4.50 GB | `n_p1k1d/` |
+| pico_soc1k (1024x32) | 2-D, M=8 | 150 | **841** | 793 / 841 | 935 s, 1.67 GB | `n_p1k/` |
+| romseq (32x16) | 1-D (pick) | 41 | 164 | 141 / 55 | 35 s | `n_rs/` |
+| mac (64x32) | 1-D (pick) | 58 | 306 | 306 / 231 | 136 s | `n_mac/` |
+
+pico_soc's period is set by the input paths (resetn to ~1600 flops) and the clock arrival
+spread (up to ~350 rt), not by the ROM: the ROM read sits inside a 380 rt reg2reg budget either
+way, so the 36 rt access gain is not what moves the period; 823 -> 793 is within the
+placement-to-placement spread of these runs (one seed each; not a claimed 30 rt gain). romseq and mac keep the 1-D geometry block for
+block (same cache key family, `-m0`), periods 164 and 306 (309 on the old base). `cargo test
+--release` 136 passed; 7-design suite 7/7 at gate level and in MCHPRS.
+
+At 1024 words the ROM decides the design: the 1-D macro (185 x 4139) does not fit the 2192 die,
+legalization grows it 7 times to 4272 x 4256 (util 0.21), the logic spreads, and every path
+lengthens (reg2reg 1114, clock arrival up to 707 rt): **2014 rt**. The 2-D macro (858 x 587) fits
+the same 2192 die as pico_soc: **841 rt, 2.4x faster**, 2.2x less wall time, 2.7x less memory
+(the 1-D run peaked at 4.5 GB against the 2.2 GB declared to heavy.sh).

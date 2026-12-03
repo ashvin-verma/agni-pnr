@@ -599,7 +599,7 @@ GPU gpl is not reproducible at a fixed seed, so the earlier s11 538 (scale 0.6, 
   contents. Forces `dff_fall` (panics with `AGNI_DFF=classic`) and needs the tier mode.
 - **Timing per shape, at build time**: `celllib/macro_sta.rs` (STA over the macro's own blocks) + a redpiler
   corner spot check (`rom::spot_check`); cached in `AGNI_MACRO_CACHE` (default `%TEMP%/agni_macro_cache`,
-  bump `rom::GEOMETRY_VERSION` when the layout changes). Access 41 / 58 / 126 rt for 32x16 / 64x32 / 256x32.
+  bump `rom::GEOMETRY_VERSION` when the layout changes). Access 41 / 58 rt for 32x16 / 64x32 (1-D); 256x32 126 rt 1-D, 90 rt as the 2-D ROM now picks (below).
 - **Gate model**: `sim::redstone::Mem` with `write: None`; lockstep/clocked treat the ROM as a flop.
 - **Small designs**: the 10/3 die counts only the riser strips, so a big ROM does not fit at first; master's
   auto-grow (`with_die_growth`) grows it (romseq: one step).
@@ -632,7 +632,11 @@ ROMs pick a 2-D organisation per shape; no env needed. Design note and numbers: 
   1414 -> **265** (261, M=16). Also 1024x64 190 (M=4), 4096x64 346 (M=8). Blocks/bit 26-31 -> 18-20,
   footprint 22-25 -> 14-18 blocks²/bit; 4096x32 is 1642 x 1131.
 - `pico_soc1k` (`pico_prog.py 1k`): picorv32 + 1024x32 ROM, code blocks at words 0/300/800/1010, tables at
-  960 and 512+16k; 33 stores, 2026 cycles. Results: E2E_RESULTS
+  960 and 512+16k; 33 stores, 2026 cycles. Seed 11, all 0 failed / 0 HARD /
+  0 router / 0 hold, lockstep clean, CHECK PASS: pico_soc1k 1-D **2014 rt** (ROM 185x4139 forces the die
+  to 4272x4256, 2071 s, 4.5 GB) -> 2-D **841 rt** (2192 die, 935 s, 1.67 GB); pico_soc 823 -> 793 (its
+  period is input-path/skew bound, not ROM bound; within placement spread); romseq 164, mac 306 unchanged
+  (1-D picked). Logs in the rom-2d worktree's `tmp/r2/` (n_p1k, n_p1k1d, n_ps, ps1d, n_rs, n_mac).
 - Container/composter cell: assessed, not built (column ADC, 7-block analog segments, composter level 7
   is not stable in vanilla, containers outside the vanilla palette). Next density step: R1x2 (two planes).
 
