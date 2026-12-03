@@ -197,11 +197,18 @@ new (SA 0.5-3 s, plus 300 iterations).
   clock skew. The CPU SoCs are mixed within seed noise (pico_sa s1 -22 rt, s2 +64 rt; pico_soc
   -4/-17 rt).
 
-### 4.2 Ablation (rombank32b, pack 0.7, s1)
+### 4.2 Ablation (rombank32b, pack 0.7)
 
-Legalize only, no SA (`--macro-sa-moves 1`), then the 300 pinned iterations: wire 747,671, period
-509 (high 49). With SA: wire 691,583 (-7.5%), period 524 (high 74). So the SA buys the wirelength
-and costs the high time; the pinned re-placement alone does not raise it.
+Legalize only, no SA (`--macro-sa-moves 1`), then the 300 pinned iterations, against the full flow:
+
+| seed | wire, legalize only -> + SA | period (high), legalize only -> + SA |
+|---|---|---|
+| s1 | 747,671 -> 691,583 (-7.5%) | 509 (49) -> 524 (74) |
+| s2 | 922,088 -> 639,598 (-31%) | 585 (74) -> 489 (65) |
+
+The SA is what buys the wirelength (on s2 the greedy legalization alone, 0.7 packing, is far worse
+than master's flow). The high time moves both ways, so it is not caused by the SA alone; the
+rombank16 pattern (4.1) is the clearest sign that macro moves affect hold through the clock tree.
 
 ### 4.3 Clock-skew term (`--macro-hold-w`)
 
