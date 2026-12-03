@@ -297,8 +297,185 @@ def write_sa():
     print("pico_sa.hex + sa_w0..3.hex: %d expected stores" % len(exp))
 
 
+# ---- pico_dma (picorv32 + DMA-fed N x N systolic array, pico_dma.v / sa_dma.v)
+
+DMA_DEPTH = 32  # rows per buffer (AW = 5)
+DMA_QD = 2      # descriptor queue depth
+DMA_V = 32      # activation vectors the CPU writes (fills the buffer)
+
+
+def dma_weights(n):
+    """W[k][i][j]: signed int8 weight of PE (i, j) in set k (deterministic)."""
+    import random
+    rng = random.Random(4000 + n)
+    w = [[[rng.randint(-128, 127) for _ in range(n)] for _ in range(n)] for _ in range(SA_SETS)]
+    # set 15: the int8 corners
+    w[15] = [[(127, -128, 1, -1, 0, 64, -64, 2)[(i + 3 * j) % 8] for j in range(n)] for i in range(n)]
+    w[15][0] = [-128] * n
+    return w
+
+
+def dma_acts(n):
+    import random
+    rng = random.Random(9000 + n)
+    v = [[rng.randint(-128, 127) for _ in range(n)] for _ in range(DMA_V)]
+    v[3] = [-128] * n
+    v[4] = [127] * n
+    v[6] = [-128 if i % 2 else 127 for i in range(n)]
+    return v
+
+
+def dma_descs():
+    """(src, len, sstride, dst, dstride, wsel, acc). Strides and addresses mod DEPTH."""
+    return [
+        (0, 16, 1, 0, 1, 3, 0),     # long stream
+        (16, 8, 1, 16, 1, 3, 0),    # same weights: follows back to back
+        (0, 4, 3, 24, 1, 15, 0),    # weight switch (corners), stride 3
+        (1, 4, 3, 24, 1, 9, 1),     # accumulate onto rows 24..27 (K tiling)
+        (5, 1, 1, 28, 1, 9, 0),
+        (6, 5, 1, 28, 0, 9, 1),     # reduction: 5 vectors summed into row 28
+        (2, 5, 255, 29, 1, 3, 0),   # stride -1 from row 2 (wraps), dst wraps 29..1
+    ]
+
+
+def dma_model(n):
+    """Result RAMs after the DMA run, from the matrix arithmetic alone."""
+    m = 0xFFFFFFFF
+    w, x = dma_weights(n), dma_acts(n)
+    res = [[None] * DMA_DEPTH for _ in range(n)]
+    for src, ln, ss, dst, ds, k, acc in dma_descs():
+        for v in range(ln):
+            a, d = (src + v * ss) % DMA_DEPTH, (dst + v * ds) % DMA_DEPTH
+            for j in range(n):
+                y = sum(x[a][i] * w[k][i][j] for i in range(n))
+                res[j][d] = ((res[j][d] if acc else 0) + y) & m
+    return res
+
+
+def pack_words(xs):
+    """int8 lanes -> 32-bit words, 4 lanes per word, lane 0 in the low byte."""
+    return [pack8(xs[b:b + 4]) for b in range(0, len(xs), 4)]
+
+
+def program_dma(n):
+    a = Asm()
+    nb = n // 4
+    T = 96  # data at word 96: activations (DMA_V * nb words), then descriptors
+    acts = sum((pack_words(v) for v in dma_acts(n)), [])
+    descs = dma_descs()
+    dtab = []
+    for src, ln, ss, dst, ds, k, acc in descs:
+        dtab += [(dst << 24) | ((ss & 255) << 16) | (ln << 8) | src, (acc << 16) | (k << 8) | (ds & 255)]
+    a.li(1, MMIO)
+    a.li(20, MMIO + 0x1000)
+    a.li(22, MMIO + 0x2000)
+    # fill the activation buffer from the table
+    a.li(2, 4 * T)
+    a.addi(3, 0, len(acts))
+    a.addi(4, 20, 0)
+    a.label("fill")
+    a.lw(6, 2, 0)
+    a.sw(6, 4, 0)
+    a.addi(2, 2, 4)
+    a.addi(4, 4, 4)
+    a.addi(3, 3, -1)
+    a.bne(3, 0, "fill")
+    for b in range(nb):         # read back row 5 (CPU port of the buffer)
+        a.lw(8, 20, 4 * (5 * nb + b))
+        a.sw(8, 1, 0)
+    a.lw(8, 1, 0x4C)            # CAPS
+    a.sw(8, 1, 0)
+    # push the descriptors (wait while the queue is full)
+    a.li(2, 4 * (T + len(acts)))
+    a.addi(3, 0, len(descs))
+    a.addi(9, 0, DMA_QD)
+    a.label("desc")
+    a.lw(6, 2, 0)
+    a.lw(7, 2, 4)
+    a.label("full")
+    a.lw(8, 1, 0x48)
+    a.srli(8, 8, 8)
+    a.andi(8, 8, 0xFF)
+    a.beq(8, 9, "full")
+    a.sw(6, 1, 0x40)
+    a.sw(7, 1, 0x44)
+    a.addi(2, 2, 8)
+    a.addi(3, 3, -1)
+    a.addi(10, 3, DMA_QD - len(descs))
+    a.bne(10, 0, "nogo")  # queue full for the first time: start the engine
+    a.addi(10, 0, 1)
+    a.sw(10, 1, 0x50)
+    a.label("nogo")
+    a.bne(3, 0, "desc")
+    # wait until every descriptor is done
+    a.addi(9, 0, len(descs))
+    a.label("poll")
+    a.lw(8, 1, 0x48)
+    a.andi(8, 8, 0xFF)
+    a.bne(8, 9, "poll")
+    # read every result row, column by column, and store it
+    a.addi(7, 0, 0)
+    a.addi(12, 22, 0)
+    a.addi(11, 0, DMA_DEPTH)
+    a.label("row")
+    for j in range(n):
+        a.lw(8, 12, 4 * DMA_DEPTH * j)
+        a.sw(8, 1, 0)
+        a.add(7, 7, 8)
+    a.addi(12, 12, 4)
+    a.addi(11, 11, -1)
+    a.bne(11, 0, "row")
+    a.sw(7, 1, 0)       # checksum
+    a.li(18, 123456789)
+    a.sw(18, 1, 0)
+    a.label("spin")
+    a.jal(0, "spin")
+    a.link()
+    assert len(a.code) <= T, len(a.code)
+    img = a.code + [0] * (T - len(a.code)) + acts + dtab
+    assert len(img) <= ROM_WORDS, len(img)
+    img += [0] * (ROM_WORDS - len(img))
+    return img
+
+
+def expected_dma(n):
+    m = 0xFFFFFFFF
+    nb = n // 4
+    out = pack_words(dma_acts(n)[5])
+    out.append((n << 24) | (8 << 16) | (5 << 8) | DMA_QD)
+    res = dma_model(n)
+    ck = 0
+    for r in range(DMA_DEPTH):
+        for j in range(n):
+            assert res[j][r] is not None, (j, r)
+            out.append(res[j][r])
+            ck = (ck + res[j][r]) & m
+    out.append(ck)
+    out.append(123456789)
+    return out
+
+
+def write_dma(n):
+    assert n % 4 == 0 and 4 <= n <= 8
+    w = dma_weights(n)
+    for i in range(n):
+        with open("dma%d_w%02d.hex" % (n, i), "w") as f:
+            f.write("\n".join("%0*x" % (2 * n, sum((w[k][i][j] & 0xFF) << (8 * j) for j in range(n)))
+                              for k in range(SA_SETS)) + "\n")
+    img = program_dma(n)
+    with open("pico_dma%d.hex" % n, "w") as f:
+        f.write("\n".join("%08x" % v for v in img) + "\n")
+    exp = expected_dma(n)
+    with open("pico_dma%d.exp" % n, "w") as f:
+        f.write("\n".join("%08x" % v for v in exp) + "\n")
+    print("pico_dma%d.hex + dma%d_w00..%02d.hex: %d expected stores" % (n, n, n - 1, len(exp)))
+
+
 if __name__ == "__main__":
     import sys
+    if sys.argv[1:2] == ["dma"]:
+        write_dma(int(sys.argv[2]) if len(sys.argv) > 2 else 4)
+        sys.exit(0)
     if sys.argv[1:] == ["sa"]:
         write_sa()
         sys.exit(0)
