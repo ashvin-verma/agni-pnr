@@ -617,6 +617,8 @@ Any number of tier macros per design (register files and ROMs). Design note and 
 - Results (all 0 failed / 0 HARD / 0 router / 0 hold, lockstep clean, CHECK PASS): rom2 s1-3 144-152 rt;
   **pico_soc_rf s11 600 rt** (s1 584; was 815 with flops), 1488x1472, 191 s / 767 MB; **pico_sa_rf s1 864 rt**
   (s2 827), 15,763 cells + 6 macros, 2496x2496, 537 s / 1.87 GB. 0-1 macro unchanged: route hashes
-  pico_soc s11 0792423f99ace96e, picorv32+macro p11 38523fd3fb83e1eb.
+  pico_soc s11 0792423f99ace96e (same counts on master); picorv32+macro p11: master and this branch both give
+  196874ecedb0591e when run from the repo root, but 38523fd3fb83e1eb from the agent worktree -- the route
+  depends on the working directory (open: find the cwd-relative input, e.g. a cache or a relative path).
 - Open: small designs export gpl at spacing 8 but route at 4 (positions rescaled, legalizer moves macros);
   greedy macro slots, not a packer; pico_sa period bound by resetn input paths and clock skew.
