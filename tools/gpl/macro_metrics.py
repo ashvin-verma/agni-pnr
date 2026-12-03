@@ -30,7 +30,8 @@ def row(log):
     disp, mx = 0, 0
     if pos is not None and fixed:
         # cell index -> name: the order of the problem file's cells
-        prob = [f for f in os.listdir(os.path.dirname(log)) if f.endswith(".prob.json") and os.path.basename(base).startswith(f[:-10])]
+        design = re.sub(r"_s\d+$", "", os.path.basename(base))
+        prob = [f for f in os.listdir(os.path.dirname(log)) if f == design + ".prob.json"]
         names = None
         if prob:
             P = json.load(open(os.path.join(os.path.dirname(log), prob[0])))

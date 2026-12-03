@@ -61,11 +61,63 @@ class MacroPlacer:
 
     # ---- 1. greedy legalization (the Rust rule, run here so gpl sees it)
     def legalize(self, ox, oz):
-        """ox, oz: macro origins (float). Returns (X, R) int arrays or None."""
+        """ox, oz: macro origins (float). Greedy from three orders (largest
+        first, west first, north first), the least total squared
+        displacement wins; if none fits, a shelf packing. Returns (X, R) int
+        arrays or None."""
+        orders = [
+            sorted(range(self.k), key=lambda i: (-int(self.w[i]) * int(self.d[i]), i)),
+            sorted(range(self.k), key=lambda i: (ox[i], i)),
+            sorted(range(self.k), key=lambda i: (oz[i], i)),
+        ]
+        best = None
+        for order in orders:
+            r = self._greedy(ox, oz, order)
+            if r is None:
+                continue
+            c = float(((r[0] - ox) ** 2 + (r[1] * self.pitch - oz) ** 2).sum())
+            if best is None or c < best[0]:
+                best = (c, r)
+        if best is not None:
+            return best[1]
+        r = self._shelf(ox, oz)
+        if r is not None:
+            self.log("[gpl] macro legalization: greedy found no slot, shelf packing used")
+        return r
+
+    def _shelf(self, ox, oz):
+        """Shelves: macros by depth (deepest first) left to right; a shelf
+        holds macros while they fit the die width, the next shelf starts one
+        spacing below its deepest macro (row-snapped). Within the shelves
+        the macros keep their gpl x order."""
+        k = self.k
+        order = sorted(range(k), key=lambda i: (-int(self.d[i]), i))
+        shelves, cur, wsum = [], [], self.sx
+        for i in order:
+            if cur and wsum + self.w[i] + self.sx > self.W - self.sx:
+                shelves.append(cur)
+                cur, wsum = [], self.sx
+            cur.append(i)
+            wsum += self.w[i] + self.sx
+        if cur:
+            shelves.append(cur)
+        X = np.zeros(k, int)
+        R = np.zeros(k, int)
+        r = 1
+        for sh in shelves:
+            sh = sorted(sh, key=lambda i: (ox[i], i))
+            x = self.sx
+            for i in sh:
+                X[i], R[i] = x, r
+                x += self.w[i] + self.sx
+            deep = max(self.d[i] for i in sh)
+            r += -(-(deep + self.sz) // self.pitch)
+        return (X, R) if self.legal(X, R) else None
+
+    def _greedy(self, ox, oz, order):
         k = self.k
         X = np.full(k, -10**9, int)
         R = np.full(k, -10**6, int)
-        order = sorted(range(k), key=lambda i: (-int(self.w[i]) * int(self.d[i]), i))
         done = []
         for i in order:
             x0 = int(min(max(round(ox[i]), self.x_lo), self.x_hi[i]))
