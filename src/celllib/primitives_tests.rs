@@ -20,7 +20,7 @@ use mchprs_blocks::blocks::{Block, Comparator, ComparatorMode, LeverFace, Redsto
 use mchprs_blocks::{BlockDirection as D, BlockFacing, BlockPos};
 use mchprs_redpiler::{Compiler, CompilerOptions, TaskMonitor};
 use mchprs_world::testing::TestWorld;
-use mchprs_world::World;
+use mchprs_world::{Parity, World};
 use std::sync::Arc;
 
 const OX: i32 = 48;
@@ -143,8 +143,17 @@ impl Proto {
         lv
     }
     fn build(&self, mode: Mode) -> Dut {
+        self.build_with(mode, None)
+    }
+    /// `parity: Some(..)` sets the world's parity mode (agni-parity fork) and drives the
+    /// interpreted engine with `mchprs_redstone::tick_world`, which keeps the clock that
+    /// torch burnout needs and runs piston block events.
+    fn build_with(&self, mode: Mode, parity: Option<Parity>) -> Dut {
         // TestWorld is not Clone: rebuild from the placed list
         let mut w = TestWorld::new(self.w.x_size, self.w.y_size, self.w.z_size);
+        if let Some(parity) = parity {
+            w.redstone.parity = parity;
+        }
         for &pos in &self.placed {
             w.set_block(pos, self.w.get_block(pos));
             if let Some(be) = self.w.get_block_entity(pos) {
@@ -154,7 +163,14 @@ impl Proto {
         for &pos in &self.placed {
             mchprs_redstone::update(w.get_block(pos), &mut w, pos);
         }
-        let mut d = Dut { w, rp: None, levers: self.levers.clone(), lv: vec![false; self.levers.len()], now: 0 };
+        let mut d = Dut {
+            w,
+            rp: None,
+            levers: self.levers.clone(),
+            lv: vec![false; self.levers.len()],
+            now: 0,
+            world_tick: parity.is_some(),
+        };
         d.settle(2000);
         if mode != Mode::Interp {
             let bounds = (
@@ -177,6 +193,8 @@ pub(crate) struct Dut {
     levers: Vec<BlockPos>,
     lv: Vec<bool>,
     now: u64,
+    /// interpreted engine: tick with `mchprs_redstone::tick_world` instead of the classic loop
+    world_tick: bool,
 }
 
 impl Dut {
@@ -208,6 +226,7 @@ impl Dut {
         self.now += 1;
         match &mut self.rp {
             Some(c) => c.tick(),
+            None if self.world_tick => mchprs_redstone::tick_world(&mut self.w),
             None => {
                 let w = &mut self.w;
                 w.to_be_ticked.sort_by_key(|e| (e.ticks_left, e.tick_priority));
@@ -229,7 +248,10 @@ impl Dut {
     fn pending(&mut self) -> bool {
         match &mut self.rp {
             Some(c) => c.has_pending_ticks(),
-            None => !self.w.to_be_ticked.is_empty(),
+            None => {
+                let r = &self.w.redstone;
+                !self.w.to_be_ticked.is_empty() || !r.block_events.is_empty() || !r.moving_blocks.is_empty()
+            }
         }
     }
     fn settle(&mut self, max: u32) -> u32 {
@@ -400,10 +422,13 @@ fn prim_device_delays() {
 fn prim_engine_quirks() {
     // blocks that do not exist or are inert
     for name in ["minecraft:piston", "minecraft:sticky_piston", "minecraft:dropper", "minecraft:daylight_detector", "minecraft:sculk_sensor"] {
-        println!("PRIM|quirk|block {} known to MCHPRS: {}", name, Block::from_name(name).is_some());
-        assert!(Block::from_name(name).is_none());
+        let known = Block::from_name(name).is_some();
+        println!("PRIM|quirk|block {} known to MCHPRS: {}", name, known);
+        // the agni-parity fork adds pistons (interpreted engine only; redpiler refuses them)
+        assert_eq!(known, name.ends_with("piston"), "{name}");
     }
-    // observer: a known block with no behaviour (and no redpiler node)
+    // observer: upstream MCHPRS had no behaviour for it; the agni-parity fork makes it pulse
+    // for 1 rt whenever the watched block changes, on every engine
     for mode in ALL {
         let mut pr = Proto::new();
         pr.lever(0, 0, 0);
@@ -416,11 +441,11 @@ fn prim_engine_quirks() {
             d.set(0, k % 2 == 0);
             for _ in 0..3 {
                 d.tick();
-                seen += d.read(3, 0, 0) as u32;
+                seen += (d.read(3, 0, 0) > 0) as u32;
             }
         }
         println!("PRIM|quirk|{:?}|observer watching a toggling wire: output seen {} times", mode, seen);
-        assert_eq!(seen, 0);
+        assert_eq!(seen, 10, "one 1 rt pulse per toggle");
     }
     // no torch burnout: a torch toggled every rt for 400 rt keeps following
     for mode in ALL {
@@ -498,8 +523,8 @@ fn prim_engine_quirks() {
         let wc = pr.build(mode).read(2, 0, 0);
         println!("PRIM|quirk|{:?}|water cauldron level 3 -> comparator {} (vanilla 3)", mode, wc);
     }
-    // an EMPTY cauldron behind a comparator panics (has_override lists
-    // Cauldron, get_override has no arm for it)
+    // an EMPTY cauldron behind a comparator: upstream MCHPRS panicked (it listed
+    // the cauldron as readable but had no value for it); the agni-parity fork reads 0
     let r = std::panic::catch_unwind(|| {
         let mut pr = Proto::new();
         pr.put(0, 0, 0, Block::Cauldron {});
@@ -507,7 +532,7 @@ fn prim_engine_quirks() {
         pr.build(Mode::Interp);
     });
     println!("PRIM|quirk|empty cauldron behind a comparator panics MCHPRS: {}", r.is_err());
-    assert!(r.is_err());
+    assert!(r.is_ok());
 }
 
 // ------------------------------------------------------------------ Part B
@@ -1161,4 +1186,96 @@ fn prim_pulsed_latch() {
         // the working point used in docs/primitives.md
         assert_eq!(pulsed_shift(mode, 1, 1, 6, 1).0, 0);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// agni-parity fork: observers, torch burnout, pistons (see the fork's PARITY.md)
+
+/// An observer watching a wire pulses for exactly 1 rt, 1 rt after the wire changes, on
+/// every engine; the repeater behind it stretches nothing (delay 1).
+#[test]
+fn prim_observer_pulse() {
+    for mode in ALL {
+        let mut pr = Proto::new();
+        pr.lever(0, 0, 0);
+        pr.wire(1, 0, 0);
+        pr.put(2, 0, 0, Block::Observer { facing: BlockFacing::West, powered: false });
+        pr.rep(3, 0, 0, D::West, 1);
+        let mut d = pr.build(mode);
+        d.set(0, true);
+        let obs = d.trace((2, 0, 0), 5);
+        let mut d = pr.build(mode);
+        d.set(0, true);
+        let rep = d.trace((3, 0, 0), 5);
+        println!("PRIM|observer|{:?}|on edge: observer {:?} repeater {:?}", mode, obs, rep);
+        assert_eq!(obs, [0, 15, 0, 0, 0, 0]);
+        assert_eq!(rep, [0, 0, 15, 0, 0, 0]);
+        // the falling edge pulses too
+        d.set(0, false);
+        assert_eq!(d.trace((3, 0, 0), 4), [0, 0, 15, 0, 0]);
+    }
+}
+
+/// Torch burnout (parity mode): a wall torch whose input lever toggles every rt burns out on
+/// its 8th turn-off within 30 rt, stays off, and re-checks 80 rt later. Without parity mode
+/// it follows forever (see `prim_engine_quirks`). All engines give the same trace.
+#[test]
+fn prim_torch_burnout_parity() {
+    let mut traces = vec![];
+    for mode in ALL {
+        let mut pr = Proto::new();
+        pr.lever(1, 1, 0);
+        pr.wtorch(2, 0, 0, D::East);
+        let mut d = pr.build_with(mode, Some(Parity::VANILLA));
+        let mut tr = vec![];
+        for k in 0..200u32 {
+            d.set(0, k % 2 == 0 && k < 120);
+            d.tick();
+            tr.push(d.on(2, 0, 0));
+        }
+        traces.push(tr);
+    }
+    assert!(traces.iter().all(|t| t == &traces[0]), "engines disagree: {:?}", traces);
+    let tr = &traces[0];
+    // follows the lever (off on even k, on on odd k) for its first 8 turn-offs ...
+    for (k, &on) in tr.iter().enumerate().take(15) {
+        assert_eq!(on, k % 2 == 1, "rt {k}: {tr:?}");
+    }
+    // ... the 8th turn-off (rt 14) burns it out. The burnout schedules the torch's 80 rt
+    // re-check, and while that tick is pending, block updates from the lever cannot schedule
+    // another one. So the torch stays off for 80 rt, then relights at the first chance with
+    // the lever off (rt 95).
+    let off_run = tr.iter().skip(14).take_while(|on| !**on).count();
+    println!("PRIM|burnout|torch toggled each rt: off run after the 8th turn-off = {} rt", off_run);
+    assert_eq!(off_run, 81, "{tr:?}");
+    // lever stops at rt 120: lit again by the end
+    assert!(tr[199], "{tr:?}");
+}
+
+/// Pistons (interpreted engine; redpiler refuses them): a piston pushes a redstone block
+/// next to a lamp. Block events and the 1 rt move need `tick_world` (`build_with`).
+#[test]
+fn prim_piston_push() {
+    use mchprs_blocks::blocks::Block as B;
+    let mut pr = Proto::new();
+    pr.lever(1, 0, 0);
+    pr.put(2, 0, 0, B::Piston { extended: false, facing: BlockFacing::East });
+    pr.rblock(3, 0, 0);
+    pr.lamp(4, 0, 1);
+    let mut d = pr.build_with(Mode::Interp, Some(Parity::LEGACY));
+    d.set(0, true);
+    // the lever flip queues the push for the next game tick; the block travels 2 game ticks
+    // and lands in the first game tick of redstone tick 2
+    let lamp = d.trace((4, 0, 1), 3);
+    println!("PRIM|piston|push redstone block beside a lamp: lamp {:?}", lamp);
+    assert_eq!(lamp, [0, 0, 15, 15]);
+    assert_eq!(d.w.get_block(p(4, 0, 0)), B::RedstoneBlock {});
+    // retracting leaves the block; the lamp stays on
+    d.set(0, false);
+    d.run(3);
+    assert_eq!(d.w.get_block(p(3, 0, 0)), B::Air {});
+    assert!(d.on(4, 0, 1));
+    // redpiler refuses the world instead of simulating it differently
+    let bounds = (BlockPos::new(0, 0, 0), BlockPos::new(8 * 16 - 1, 3 * 16 - 1, 8 * 16 - 1));
+    assert_eq!(mchprs_redpiler::check_supported(&d.w, bounds), Err((p(2, 0, 0), "a piston")));
 }

@@ -59,7 +59,7 @@ test:
 | `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `macro_place` (push / sa: gpl `--macro-place`), `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache`, `rom_mux` (2-D ROM words per row, log2; auto) |
 | `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `lattice` |
-| `signoff` | `engine`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
+| `signoff` | `engine`, `parity`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
 | `test` | `kind` (none / settle / vectors / cpu / wishbone), `vectors`, `settle_ticks`, `max_vectors`, `programs`, `wb_program`, `wb_expect`, `cycles`, `reset_cycles`, `extra_args` |
 | `diag` | sampling, dumps, checkpoints, probes (never part of a signed-off result) |
 | `tools` | `python`, `gpl` |
@@ -75,15 +75,20 @@ CLI flags for these. Their CLI defaults equal the config defaults (unit test
 
 | value | meaning | status |
 |---|---|---|
-| `mchprs-redpiler` | MCHPRS 8734f72, un-optimised redpiler, in process (default, today's sign-off) | built |
-| `mchprs-interp` | MCHPRS interpreted engine | built |
-| `mchprs-fork-vanilla` | the agni-parity MCHPRS fork in vanilla mode | not yet: error |
+| `mchprs-redpiler` | the agni-parity MCHPRS fork (c682eec) in legacy mode (= upstream MCHPRS), un-optimised redpiler, in process (default, today's sign-off) | built |
+| `mchprs-interp` | the same fork, interpreted engine | built |
+| `mchprs-fork-vanilla` | the fork in vanilla parity mode (redpiler); same as `signoff.parity: true` | built |
 | `vanilla` | a vanilla Minecraft server | not yet: error |
 
 `signoff.vanilla_rules` (default `true`, was `AGNI_VANILLA`, `0` = off) selects the vanilla rule
 set (`drc::vanilla_rules()`): VAN/ANA DRC classes, `McSim::load` pastes the settled vanilla
 schematic, torch burnout (VAN.BURN.2, interpreted engine) fails sign-off, and `build` also writes
 `<out>.vanilla.schem`. Vanilla is the main flow; `false` is the MCHPRS-only rule set.
+
+`signoff.parity` (default `false`, was `AGNI_VANILLA_PARITY=1`; also on with
+`engine: mchprs-fork-vanilla`) puts every MCHPRS world in the fork's vanilla parity mode: torch
+burnout in-world, no dust-to-dust vertical conduction, and a tick-order race check (`sim-mc` fails
+on a race, metric `races`). Off gives upstream MCHPRS behaviour bit for bit.
 
 An engine or rule set this build does not have is an error at startup, never a fallback.
 
@@ -193,6 +198,7 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 | `AGNI_DRC_STUB_DEPTH` | `signoff.drc_stub_depth` | integer |
 | `AGNI_DRC_EXAMPLES` | `signoff.drc_examples` | integer |
 | `AGNI_CHECK` | `signoff.router_check` | off0 |
+| `AGNI_VANILLA_PARITY` | `signoff.parity` | on1 |
 | `AGNI_LOCKSTEP_SETTLE` | `signoff.lockstep.settle_watch` | on1 |
 | `AGNI_TIMING` | `signoff.timing_report` | integer |
 | `AGNI_PROF` | `diag.prof` | on1 |

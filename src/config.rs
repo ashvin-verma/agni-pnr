@@ -299,6 +299,10 @@ section!(
     Signoff {
         /// the engine that is the truth for the in-world run
         engine: Engine = Engine::MchprsRedpiler,
+        /// vanilla parity mode of the MCHPRS fork (torch burnout in-world, no
+        /// dust-to-dust vertical conduction, tick-order race check; sim-mc fails
+        /// on a race). Also on with engine mchprs-fork-vanilla. AGNI_VANILLA_PARITY
+        parity: bool = false,
         /// route and check under the vanilla-Minecraft rule set (VAN/ANA DRC,
         /// settled vanilla schem, torch-burnout sign-off). AGNI_VANILLA=0 turns it off
         vanilla_rules: bool = true,
@@ -436,9 +440,10 @@ enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
 enum_kebab!(Contract { TwoSpeed = "two-speed", Lockstep = "lockstep" });
 enum_kebab!(TestKind { None = "none", Settle = "settle", Vectors = "vectors", Cpu = "cpu", Wishbone = "wishbone" });
 enum_kebab!(
-    /// `mchprs-redpiler` / `mchprs-interp`: MCHPRS 8734f72, in process (today).
-    /// `mchprs-fork-vanilla`: the agni-parity MCHPRS fork in vanilla mode.
-    /// `vanilla`: a vanilla Minecraft server. The last two are not built yet.
+    /// `mchprs-redpiler` / `mchprs-interp`: the agni-parity MCHPRS fork
+    /// (c682eec) in legacy mode = upstream MCHPRS behaviour, in process.
+    /// `mchprs-fork-vanilla`: the same fork in vanilla parity mode (redpiler).
+    /// `vanilla`: a vanilla Minecraft server (not built).
     Engine {
         MchprsRedpiler = "mchprs-redpiler",
         MchprsInterp = "mchprs-interp",
@@ -447,6 +452,13 @@ enum_kebab!(
     }
 );
 
+impl Signoff {
+    /// MCHPRS fork parity mode: `parity`, or the fork-vanilla engine.
+    pub fn vanilla_parity(&self) -> bool {
+        self.parity || self.engine == Engine::MchprsForkVanilla
+    }
+}
+
 impl Engine {
     /// `--backend` value of the in-process harness, or an error for an
     /// engine this build cannot run.
@@ -454,8 +466,9 @@ impl Engine {
         match self {
             Engine::MchprsRedpiler => Ok("redpiler"),
             Engine::MchprsInterp => Ok("interp"),
+            Engine::MchprsForkVanilla => Ok("redpiler"),
             e => bail!(
-                "signoff.engine '{}' is not available in this build (the in-process engines are mchprs-redpiler and mchprs-interp)",
+                "signoff.engine '{}' is not available in this build (the in-process engines are mchprs-redpiler, mchprs-interp and mchprs-fork-vanilla)",
                 e.as_str()
             ),
         }
@@ -573,6 +586,7 @@ static ENV: &[(&str, &str, Kind)] = &[
     ("AGNI_DRC_STUB_DEPTH", "signoff.drc_stub_depth", Int),
     ("AGNI_DRC_EXAMPLES", "signoff.drc_examples", Int),
     ("AGNI_CHECK", "signoff.router_check", Off0),
+    ("AGNI_VANILLA_PARITY", "signoff.parity", On1),
     ("AGNI_LOCKSTEP_SETTLE", "signoff.lockstep.settle_watch", On1),
     ("AGNI_TIMING", "signoff.timing_report", Int),
     // diagnostics
@@ -891,6 +905,19 @@ mod tests {
     }
 
     #[test]
+    fn env_table_is_documented() {
+        let doc = std::fs::read_to_string("docs/config.md").unwrap();
+        for (name, key, _) in ENV {
+            let row = format!("| `{}` | `{}` |", name, key);
+            assert!(doc.contains(&row), "docs/config.md lacks the row {}", row);
+        }
+    }
+
+    fn d0() -> Config {
+        resolve(&[], &[], &env_of(&[])).unwrap().cfg
+    }
+
+    #[test]
     fn precedence_and_semantics() {
         let dir = std::env::temp_dir().join("agni_cfg_test.yaml");
         std::fs::write(&dir, "place:\n  seed: 7\n  layers: 2\nroute.tube.enable: false\nsynthesis:\n  memories: {regfile: macro}\n").unwrap();
@@ -908,6 +935,11 @@ mod tests {
         assert_eq!(r.cfg.synthesis.memories.regfile, RegfileMap::Macro);
         assert!(resolve(&[], &["place.sede=1".into()], &env_of(&[])).is_err());
         assert!(resolve(&[], &["signoff.engine=vanilla".into()], &env_of(&[])).is_err());
+        // parity: off by default; the key, the env var or the fork-vanilla engine turn it on
+        assert!(!d0().signoff.vanilla_parity());
+        assert!(resolve(&[], &[], &env_of(&[("AGNI_VANILLA_PARITY", "1")])).unwrap().cfg.signoff.vanilla_parity());
+        let fv = resolve(&[], &["signoff.engine=mchprs-fork-vanilla".into()], &env_of(&[])).unwrap().cfg;
+        assert!(fv.signoff.vanilla_parity() && fv.signoff.engine.backend().unwrap() == "redpiler");
         // vanilla rules: on by default, AGNI_VANILLA=0 (or the key) turns them off
         let d = resolve(&[], &[], &env_of(&[])).unwrap();
         assert!(d.cfg.signoff.vanilla_rules);

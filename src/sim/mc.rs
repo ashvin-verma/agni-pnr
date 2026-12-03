@@ -12,6 +12,45 @@ use mchprs_world::World;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Vanilla parity mode of the MCHPRS fork (ashvin-verma/MCHPRS, branch agni-parity; see its
+/// PARITY.md). Off (the default) gives upstream MCHPRS behaviour bit for bit. On turns on
+/// torch burnout, stops dust from conducting to dust directly above or below, and checks
+/// every group of same-tick, same-priority scheduled ticks for a race (an outcome that
+/// depends on their order); `sim-mc` fails if it finds one.
+/// Observers, pistons and the cauldron fixes are always on.
+///
+/// The default comes from the config (`Signoff::vanilla_parity`: `signoff.parity: true`, was
+/// `AGNI_VANILLA_PARITY=1`, or `signoff.engine: mchprs-fork-vanilla`); [`set_vanilla_parity`]
+/// overrides it (tests). It applies to every MCHPRS
+/// world created afterwards, on the interpreted engine and redpiler alike (redpiler reads it
+/// from the world when it compiles).
+static VANILLA_PARITY: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn parity_flag() -> &'static std::sync::atomic::AtomicBool {
+    VANILLA_PARITY.get_or_init(|| std::sync::atomic::AtomicBool::new(crate::config::get().signoff.vanilla_parity()))
+}
+
+pub fn set_vanilla_parity(on: bool) {
+    parity_flag().store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn vanilla_parity() -> bool {
+    parity_flag().load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A new MCHPRS world in the current parity mode. Every agni world goes through this.
+pub fn new_world(cx: i32, cy: i32, cz: i32) -> TestWorld {
+    let mut w = TestWorld::new(cx, cy, cz);
+    w.redstone.parity = if vanilla_parity() { mchprs_world::Parity::VANILLA } else { mchprs_world::Parity::LEGACY };
+    w.redstone.check_races = vanilla_parity();
+    w
+}
+
+/// Anything left to run: scheduled ticks, piston block events or moving blocks.
+pub fn has_pending(w: &TestWorld) -> bool {
+    !w.to_be_ticked.is_empty() || !w.redstone.block_events.is_empty() || !w.redstone.moving_blocks.is_empty()
+}
+
 /// Where the schematic gets pasted inside the TestWorld. Leaves room in
 /// -x/-z (chunk-local) and below for support blocks.
 pub(crate) const PASTE_ORIGIN: (i32, i32, i32) = (8, 16, 8);
@@ -283,7 +322,7 @@ impl McSim {
         let cx = ((clipboard.size_x as i32 + PASTE_ORIGIN.0 + 16) / 16) + 1;
         let cy = ((clipboard.size_y as i32 + PASTE_ORIGIN.1 + 16) / 16) + 1;
         let cz = ((clipboard.size_z as i32 + PASTE_ORIGIN.2 + 16) / 16) + 1;
-        let mut world = TestWorld::new(cx, cy, cz);
+        let mut world = new_world(cx, cy, cz);
 
         // paste_clipboard positions the clipboard at pos - offset; we want
         // clipboard-relative (0,0,0) to land exactly at PASTE_ORIGIN
@@ -432,7 +471,7 @@ impl McSim {
             my = my.max(origin.y + b.pos.y);
             mz = mz.max(origin.z + b.pos.z);
         }
-        let mut world = TestWorld::new(mx / 16 + 2, my / 16 + 2, mz / 16 + 2);
+        let mut world = new_world(mx / 16 + 2, my / 16 + 2, mz / 16 + 2);
         anyhow::ensure!(place_cell_blocks(&mut world, blocks, origin), "unparseable block in macro");
         let at = |p: crate::celllib::Pos3| BlockPos::new(origin.x + p.x, origin.y + p.y, origin.z + p.z);
         let inputs: HashMap<String, BlockPos> = inputs.iter().map(|(n, p)| (n.clone(), at(*p))).collect();
@@ -456,41 +495,41 @@ impl McSim {
         Ok(sim)
     }
 
-    /// One game tick: the same dispatch loop MCHPRS's server and its own
-    /// integration tests use.
+    /// One redstone tick: `mchprs_redstone::tick_world`, the fork's server loop. Without pistons
+    /// and with parity off it is exactly the classic MCHPRS dispatch loop.
     pub fn tick(&mut self) {
-        self.world
-            .to_be_ticked
-            .sort_by_key(|e| (e.ticks_left, e.tick_priority));
-        for pending in &mut self.world.to_be_ticked {
-            pending.ticks_left = pending.ticks_left.saturating_sub(1);
-        }
-        while self
+        // VAN.BURN.2 needs every torch turn-off: the lit torches whose
+        // scheduled tick is due in this redstone tick are the only ones that
+        // can turn off in it (a torch tick is scheduled at least one tick ahead)
+        let mut due: Vec<BlockPos> = self
             .world
             .to_be_ticked
-            .first()
-            .map_or(1, |e| e.ticks_left)
-            == 0
-        {
-            let entry = self.world.to_be_ticked.remove(0);
-            let before = self.world.get_block(entry.pos);
-            mchprs_redstone::tick(before, &mut self.world, entry.pos);
-            if let Block::RedstoneTorch { lit: true } | Block::RedstoneWallTorch { lit: true, .. } = before {
-                if let Block::RedstoneTorch { lit: false } | Block::RedstoneWallTorch { lit: false, .. } =
-                    self.world.get_block(entry.pos)
-                {
-                    self.burn.off((entry.pos.x, entry.pos.y, entry.pos.z), self.now);
-                }
+            .iter()
+            .filter(|e| e.ticks_left <= 1)
+            .map(|e| e.pos)
+            .filter(|p| matches!(self.world.get_block(*p), Block::RedstoneTorch { lit: true } | Block::RedstoneWallTorch { lit: true, .. }))
+            .collect();
+        due.sort_by_key(|p| (p.x, p.y, p.z));
+        due.dedup();
+        mchprs_redstone::tick_world(&mut self.world);
+        for p in due {
+            if let Block::RedstoneTorch { lit: false } | Block::RedstoneWallTorch { lit: false, .. } = self.world.get_block(p) {
+                self.burn.off((p.x, p.y, p.z), self.now);
             }
         }
         self.now += 1;
+    }
+
+    /// Order-dependent tick groups found so far (only checked in parity mode).
+    pub fn races(&self) -> &[mchprs_world::Race] {
+        &self.world.redstone.races
     }
 
     /// Tick until no pending scheduled ticks remain, up to `max` ticks.
     /// Returns ticks executed.
     pub fn settle(&mut self, max: u32) -> u32 {
         for t in 0..max {
-            if self.world.to_be_ticked.is_empty() {
+            if !has_pending(&self.world) {
                 return t;
             }
             self.tick();
@@ -602,7 +641,7 @@ impl McSim {
                     rise[i] = Some(t);
                 }
             }
-            if self.world.to_be_ticked.is_empty() {
+            if !has_pending(&self.world) {
                 break;
             }
             self.tick();
@@ -616,7 +655,7 @@ impl McSim {
                     fall[i] = Some(t);
                 }
             }
-            if self.world.to_be_ticked.is_empty() {
+            if !has_pending(&self.world) {
                 break;
             }
             self.tick();
@@ -1643,7 +1682,7 @@ pub fn settle_to_vanilla(raw: &Path, out: &Path, settle_ticks: u32) -> Result<((
     drop(clip);
     let mut mc = McSim::load_primed(raw)?;
     mc.settle(settle_ticks);
-    anyhow::ensure!(mc.world.to_be_ticked.is_empty(), "{} did not settle in {} ticks", raw.display(), settle_ticks);
+    anyhow::ensure!(!has_pending(&mc.world), "{} did not settle in {} ticks", raw.display(), settle_ticks);
     let (map, cmps) = mc.dump_settled(size);
     drop(mc);
     crate::export::write_schem_full(out, &map, &cmps)?;

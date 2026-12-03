@@ -18,11 +18,11 @@ serde_yaml_ng = "0.10"
 
 # MCHPRS embedded as the redstone ground-truth simulator (sim-mc).
 # Pinned to the rev installed/tested on this machine.
-mchprs_world = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72", features = ["testing"] }
-mchprs_blocks = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72" }
-mchprs_redstone = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72" }
-mchprs_schematic = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72" }
-mchprs_redpiler = { git = "https://github.com/MCHPR/MCHPRS.git", rev = "8734f72" }
+mchprs_world = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496", features = ["testing"] }
+mchprs_blocks = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
+mchprs_redstone = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
+mchprs_schematic = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
+mchprs_redpiler = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
 
 [profile.release]
 opt-level = 3

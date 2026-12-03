@@ -1113,6 +1113,17 @@ fn run_sim_mc(
         println!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mc.burn.burnouts);
         run::exit(1);
     }
+    if sim::mc::vanilla_parity() {
+        let races = mc.races();
+        println!("{} tick-order races (parity mode)", races.len());
+        run::metric("races", races.len());
+        for r in races.iter().take(20) {
+            println!("  race at game tick {} ({:?}): {:?}", r.game_tick, r.priority, r.positions);
+        }
+        if !races.is_empty() {
+            run::exit(1);
+        }
+    }
     if passed < total {
         run::exit(1);
     }

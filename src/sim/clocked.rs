@@ -261,7 +261,7 @@ impl Engine {
     pub fn pending(&mut self) -> bool {
         match &mut self.rp {
             Some(c) => c.has_pending_ticks(),
-            None => !self.mc.world.to_be_ticked.is_empty(),
+            None => crate::sim::mc::has_pending(&self.mc.world),
         }
     }
 
