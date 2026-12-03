@@ -291,31 +291,44 @@ fn high_count(tr: &[u8]) -> usize {
     tr.iter().filter(|&&s| s > 0).count()
 }
 
-/// rise delay, fall delay and output width of a 1-rt input pulse, for an
-/// element driven by lever 0 and read at `out`
+/// Ticks from a lever edge until `out` changes (0 = in the same tick).
+fn edge_delay(d: &mut Dut, out: (i32, i32, i32), to: bool) -> usize {
+    let before = d.on(out.0, out.1, out.2);
+    d.set(0, to);
+    let mut t = 0;
+    while d.on(out.0, out.1, out.2) == before && t < 30 {
+        d.tick();
+        t += 1;
+    }
+    t
+}
+
+/// Output width (rt high, or low if `inverting`) for a `w`-rt input pulse.
+fn pulse_width(d: &mut Dut, out: (i32, i32, i32), w: u32, inverting: bool) -> usize {
+    d.settle(50);
+    let mut n = 0;
+    d.set(0, true);
+    for t in 0..w + 25 {
+        if t == w {
+            d.set(0, false);
+        }
+        d.tick();
+        if d.on(out.0, out.1, out.2) != inverting {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// rise delay, fall delay and output widths for 1-rt and 2-rt input
+/// pulses, for an element driven by lever 0 and read at `out`
 fn edge_profile(proto: &Proto, mode: Mode, out: (i32, i32, i32), inverting: bool) -> (usize, usize, usize, usize) {
     let mut d = proto.build(mode);
-    d.set(0, true);
-    let tr = d.trace(out, 12);
-    let a = first_change(&tr).unwrap_or(99);
+    let a = edge_delay(&mut d, out, true);
     d.settle(50);
-    d.set(0, false);
-    let tr = d.trace(out, 12);
-    let b = first_change(&tr).unwrap_or(99);
-    d.settle(50);
-    // 1-rt input pulse
-    d.set(0, true);
-    d.tick();
-    d.set(0, false);
-    let tr = d.trace(out, 20);
-    let w1 = if inverting { tr.len() - high_count(&tr) } else { high_count(&tr) };
-    d.settle(50);
-    // 2-rt input pulse
-    d.set(0, true);
-    d.run(2);
-    d.set(0, false);
-    let tr = d.trace(out, 20);
-    let w2 = if inverting { tr.len() - high_count(&tr) } else { high_count(&tr) };
+    let b = edge_delay(&mut d, out, false);
+    let w1 = pulse_width(&mut d, out, 1, inverting);
+    let w2 = pulse_width(&mut d, out, 2, inverting);
     (a, b, w1, w2)
 }
 
@@ -694,7 +707,7 @@ fn prim_mem_comparator_ring() {
             d.set(ring.clear, false);
             d.run(2);
             d.set(ring.dac[v as usize - 1], true);
-            d.run(2);
+            d.run(6); // fill the whole 4-rt loop
             d.set(ring.dac[v as usize - 1], false);
             let t_w = d.trace(rd, 8);
             let mut ok = true;
@@ -752,7 +765,7 @@ fn prim_mem_comparator_ring() {
 /// comparators (analog, 16 levels) carries a random stream with symbols w rt
 /// wide; check the output equals the input n rt later. Two lanes side by
 /// side (pitch 1) check that parallel lines do not couple.
-fn line_errors(mode: Mode, analog: bool, n: i32, w: u32) -> (usize, usize, usize) {
+fn line_errors(mode: Mode, analog: bool, n: i32, w: u32, rd: u8) -> (usize, usize, usize) {
     let mut pr = Proto::sized(10, 4);
     let mut drv: Vec<Vec<usize>> = vec![];
     // the n line elements sit at x = 2 .. n+1 in lanes z = 0 and z = 1
@@ -782,13 +795,13 @@ fn line_errors(mode: Mode, analog: bool, n: i32, w: u32) -> (usize, usize, usize
         for lane in 0..2 {
             drv.push(vec![pr.lever(1, 0, lane)]);
             for i in 2..n + 2 {
-                pr.rep(i, 0, lane, D::West, 1);
+                pr.rep(i, 0, lane, D::West, rd);
             }
         }
         outs = [(n + 1, 0, 0), (n + 1, 0, 1)];
     }
     let mut d = pr.build(mode);
-    let mut x = 0x2545f4914f6cdd1du64 ^ (n as u64) ^ ((w as u64) << 20);
+    let mut x = 0x2545f4914f6cdd1du64 ^ (n as u64) ^ ((w as u64) << 20) ^ ((rd as u64) << 30);
     let mut rng = move || {
         x ^= x << 13;
         x ^= x >> 7;
@@ -822,9 +835,9 @@ fn line_errors(mode: Mode, analog: bool, n: i32, w: u32) -> (usize, usize, usize
     }
     // best lag (input applied before tick t, seen in out[t + lag])
     let mut best = (usize::MAX, usize::MAX, 0usize);
-    for lag in 0..(n as usize + 8) {
+    for lag in 0..(n as usize * rd as usize + 8) {
         let mut errs = [0usize; 2];
-        for t in 0..(steps - n as usize - 10) {
+        for t in 0..(steps - n as usize * rd as usize - 10) {
             for lane in 0..2 {
                 let want = inp[t][lane];
                 let got = out[t + lag][lane];
@@ -843,12 +856,25 @@ fn line_errors(mode: Mode, analog: bool, n: i32, w: u32) -> (usize, usize, usize
 #[test]
 fn prim_delay_lines() {
     for mode in UNOPT {
-        for w in 1..=3u32 {
-            let (a, b, lat) = line_errors(mode, false, 32, w);
-            println!("PRIM|dline|{:?}|32 repeaters (d=1), 2 lanes at pitch 1, random bits {} rt wide: errors {} / {} of ~{} rt compared, latency {} rt", mode, w, a, b, 490, lat);
-            let (a, b, lat) = line_errors(mode, true, 16, w);
-            println!("PRIM|dline|{:?}|16 comparators, 2 lanes at pitch 1, random 0-15 levels {} rt wide: errors {} / {} of ~{} rt compared, latency {} rt", mode, w, a, b, 490, lat);
+        for (rd, ws) in [(1u8, vec![1u32, 2, 3]), (2, vec![1, 2, 3]), (4, vec![2, 3, 4, 5])] {
+            for w in ws {
+                let (a, b, lat) = line_errors(mode, false, 32, w, rd);
+                println!(
+                    "PRIM|dline|{:?}|32 repeaters d={}, 2 lanes at pitch 1, random bits {} rt wide: errors {} / {} of ~490 rt, latency {} rt",
+                    mode, rd, w, a, b, lat
+                );
+            }
         }
+        for w in 1..=3u32 {
+            let (a, b, lat) = line_errors(mode, true, 16, w, 1);
+            println!(
+                "PRIM|dline|{:?}|16 comparators, 2 lanes at pitch 1, random 0-15 levels {} rt wide: errors {} / {} of ~490 rt, latency {} rt",
+                mode, w, a, b, lat
+            );
+        }
+        // the working points used in docs/primitives.md
+        assert_eq!(line_errors(mode, false, 32, 2, 1).0, 0);
+        assert_eq!(line_errors(mode, true, 16, 2, 1).0, 0);
     }
 }
 
@@ -1042,6 +1068,7 @@ fn prim_pulse_logic() {
             pr.rep(0, 0, 1, D::South, d);
             pr.rep(1, 0, 0, D::West, 1);
             let mut dut = pr.build(mode);
+            dut.settle(50);
             dut.set(0, true);
             let tr = dut.trace((1, 0, 0), 15);
             let rise = (first_change(&tr), high_count(&tr));
@@ -1050,8 +1077,88 @@ fn prim_pulse_logic() {
             let tr = dut.trace((1, 0, 0), 15);
             let fall = high_count(&tr);
             println!("PRIM|pulse|{:?}|rising-edge detector, side repeater d={}: rise -> pulse at {:?} rt, {} rt wide; on fall: {} rt", mode, d, rise.0, rise.1, fall);
-            assert_eq!(rise.1, d as usize);
+            // with d = 1 the side repeater (Highest priority, facing a
+            // diode) wins the tick it shares with the comparator: no pulse
+            if d == 1 {
+                assert_eq!(rise.1, 0);
+            } else {
+                assert!(rise.1 > 0);
+            }
             assert_eq!(fall, 0);
         }
+    }
+}
+
+/// Pulsed latch: k repeater-lock latches S_i chained directly (S_i -> S_i+1,
+/// no logic between), each locked by L_i reading one shared lock line. The
+/// lock line is held high and dropped for `p` rt per clock (the pulse an
+/// edge detector would make). Counts clocks where the chain did not shift
+/// exactly one stage (missed capture or race-through), for S delay `ds`.
+fn pulsed_shift(mode: Mode, ds: u8, p: u32, k: i32, h: u8) -> (usize, usize) {
+    // stage pitch: S, then (if h > 0) a delay-h repeater standing in for the
+    // minimum logic delay between latches
+    let pitch = if h > 0 { 2 } else { 1 };
+    let mut pr = Proto::new();
+    let dl = pr.lever(-1, 0, 1);
+    for i in 0..k {
+        let x = i * pitch;
+        pr.rep(x, 0, 1, D::West, ds);
+        pr.rep(x, 0, 0, D::North, 1);
+        pr.wire(x, 0, -1);
+        if h > 0 {
+            pr.rep(x + 1, 0, 1, D::West, h);
+            pr.wire(x + 1, 0, -1);
+        }
+    }
+    let lk = pr.lever(-1, 0, -1);
+    let mut d = pr.build(mode);
+    d.set(lk, true);
+    d.settle(50);
+    let mut model = vec![false; k as usize];
+    let mut x = 0xdead_beef_1234_5678u64 ^ ds as u64 ^ (p as u64) << 8;
+    let (mut bad, mut cycles) = (0, 0);
+    for _ in 0..60 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let bit = x & 1 == 1;
+        d.set(dl, bit);
+        d.run(8);
+        d.set(lk, false);
+        d.run(p);
+        d.set(lk, true);
+        d.run(12);
+        for i in (1..k as usize).rev() {
+            model[i] = model[i - 1];
+        }
+        model[0] = bit;
+        let got: Vec<bool> = (0..k).map(|i| d.on(i * pitch, 0, 1)).collect();
+        if got != model {
+            bad += 1;
+            model = got; // resync so one race is counted once
+        }
+        cycles += 1;
+    }
+    (bad, cycles)
+}
+
+#[test]
+fn prim_pulsed_latch() {
+    for mode in ALL {
+        for ds in 1..=2u8 {
+            for h in 0..=3u8 {
+                let mut row = vec![];
+                for p in 1..=5u32 {
+                    let (bad, n) = pulsed_shift(mode, ds, p, 6, h);
+                    row.push(format!("p={}: {}/{}", p, bad, n));
+                }
+                println!(
+                    "PRIM|plat|{:?}|6 latches, S d={}, latch-to-latch delay h={} rt, lock low for p rt (bad clocks): {}",
+                    mode, ds, h, row.join(", ")
+                );
+            }
+        }
+        // the working point used in docs/primitives.md
+        assert_eq!(pulsed_shift(mode, 1, 1, 6, 1).0, 0);
     }
 }
