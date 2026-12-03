@@ -12,19 +12,28 @@ Lane g, every cycle:
 so every ROM output reaches an address of its own lane within two cycles
 and the next lane through the ring: placement should keep a lane's four
 ROMs next to its datapath. Outputs: out = acc[sel], chk = XOR of all acc.
-Usage: python gen_rombank.py [NL]   (default 8 lanes = 32 ROMs)
+Usage: python gen_rombank.py [NL] [big]   (default 8 lanes = 32 ROMs)
+"big" (design rombank<NR>b): a, b, d 64 words, c 128 words; the macro
+footprints then fill about half of the die (macro-bound die, packing test).
 """
 import os
 import random
 import sys
 
 NL = int(sys.argv[1]) if len(sys.argv) > 1 else 8
+BIG = len(sys.argv) > 2 and sys.argv[2] == "big"
 NR = 4 * NL
-name = "rombank%d" % NR
+name = "rombank%d%s" % (NR, "b" if BIG else "")
 here = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(os.path.join(here, "rombank"), exist_ok=True)
-rnd = random.Random(1000 + NR)
+rnd = random.Random(1000 + NR + (500 if BIG else 0))
 SHAPES = {"a": (16, 16), "b": (16, 16), "c": (32, 16), "d": (16, 8)}
+if BIG:
+    SHAPES = {"a": (64, 16), "b": (64, 16), "c": (128, 16), "d": (64, 8)}
+A = SHAPES["a"][0].bit_length() - 1
+AC = SHAPES["c"][0].bit_length() - 1
+AD = SHAPES["d"][0].bit_length() - 1
+pre = "%d%s" % (NR, "b" if BIG else "")
 SELB = max(1, (NL - 1).bit_length())
 
 v = []
@@ -33,12 +42,15 @@ v.append("module %s(input clk, input rst, input [1:0] step, input [%d:0] sel," %
 v.append("  output [15:0] out, output [15:0] chk);")
 for g in range(NL):
     for r, (words, bits) in SHAPES.items():
-        fn = "rombank/%d_%d%s.hex" % (NR, g, r)
+        fn = "rombank/%s_%d%s.hex" % (pre, g, r)
         with open(os.path.join(here, fn), "w") as f:
             f.write("\n".join("%0*x" % (bits // 4, rnd.getrandbits(bits)) for _ in range(words)) + "\n")
         v.append("  reg [%d:0] m%d%s [0:%d];" % (bits - 1, g, r, words - 1))
         v.append("  initial $readmemh(\"%s\", m%d%s);" % (fn, g, r))
-    v.append("  reg [15:0] acc%d; reg [3:0] ab%d, ad%d; reg [4:0] ac%d;" % (g, g, g, g))
+    if A == AD:
+        v.append("  reg [15:0] acc%d; reg [%d:0] ab%d, ad%d; reg [%d:0] ac%d;" % (g, A - 1, g, g, AC - 1, g))
+    else:
+        v.append("  reg [15:0] acc%d; reg [%d:0] ab%d; reg [%d:0] ad%d; reg [%d:0] ac%d;" % (g, A - 1, g, AD - 1, g, AC - 1, g))
     v.append("  reg [15:0] qa%d, qb%d, qc%d; reg [7:0] qd%d;" % (g, g, g, g))
     v.append("  always @(posedge clk) qa%d <= m%da[ab%d];" % (g, g, g))
     v.append("  always @(posedge clk) qb%d <= m%db[~ab%d];" % (g, g, g))
@@ -48,12 +60,15 @@ for g in range(NL):
     p = (g - 1) % NL
     v.append("  wire [15:0] s%d = ((qa%d + qb%d) ^ qc%d) + {qd%d, acc%d[15:8]};" % (g, g, g, g, g, p))
     v.append("  always @(posedge clk)")
-    v.append("    if (rst) begin acc%d <= 16'd0; ab%d <= 4'd%d; ac%d <= 5'd0; ad%d <= 4'd0; end" % (g, g, g % 16, g, g))
+    v.append("    if (rst) begin acc%d <= 16'd0; ab%d <= %d'd%d; ac%d <= %d'd0; ad%d <= %d'd0; end" % (g, g, A, g % 16, g, AC, g, AD))
     v.append("    else begin")
     v.append("      acc%d <= acc%d + s%d;" % (g, g, g))
-    v.append("      ab%d <= ab%d + {2'b0, step} + 4'd1;" % (g, g))
-    v.append("      ac%d <= {ab%d[0], ab%d} ^ acc%d[4:0];" % (g, g, g, g))
-    v.append("      ad%d <= acc%d[7:4] ^ ab%d;" % (g, g, g))
+    v.append("      ab%d <= ab%d + {%d'b0, step} + %d'd1;" % (g, g, A - 2, A))
+    if AC == A + 1:
+        v.append("      ac%d <= {ab%d[0], ab%d} ^ acc%d[%d:0];" % (g, g, g, g, AC - 1))
+    else:
+        v.append("      ac%d <= {ab%d[%d:0], ab%d} ^ acc%d[%d:0];" % (g, g, AC - A - 1, g, g, AC - 1))
+    v.append("      ad%d <= acc%d[%d:4] ^ ab%d;" % (g, g, AD + 3, g))
     v.append("    end")
 v.append("  reg [15:0] o;")
 v.append("  always @(*) case (sel)")
