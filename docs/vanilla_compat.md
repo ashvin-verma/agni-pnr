@@ -118,12 +118,12 @@ Results (pico_soc; the suite is in section 5):
 | check | pico_soc, base placement (811 rt) | pico_soc, flow.sh seed 11 (831 rt) |
 |---|---|---|
 | static bound, torches > 14 slots | 4,361 of 28,614 | 4,126 |
-| per-cycle workload bound, > 14 slots | (see section 5) | 902 |
-| measured, max turn-offs per torch in 30 rt | 2 (first 30 vectors, interp); full run: section 5 | not run (redpiler) |
+| per-cycle workload bound, > 14 slots | 1,066 | 902 |
+| measured (VAN.BURN.2), full testbench, interp | max 3 turn-offs per torch in 30 rt, 3.76M turn-offs, 0 burnouts (1.22M rt in 38 min) | not run (redpiler) |
 
 The bounds count every rt at which a torch's inputs can change, so a cell with many internal
 path delays (XOR: 31 slots) is flagged even when its value changes once. Both stay report-only:
-making either HARD would fail every CPU we have, while the measurement shows a 4x margin (2 of 8).
+making either HARD would fail every CPU we have, while the measurement leaves a margin of 5 (3 of 8).
 Tightening the bound needs a value-and-time simulation, which is what the interpreted MCHPRS run
 already is.
 
@@ -167,6 +167,9 @@ Logs under `.claude/worktrees/vanilla-compat/tmp/vc/` (not committed).
   violations 0, 0 hold, lockstep 0/1507, CHECK PASS, period 831 rt (the base flow run gave 811;
   GPU gpl is not reproducible run to run, so the placement differs: on a fixed placement the
   period is identical).
+- pico_soc, base placement, `--backend interp`, full 1506 vectors on the vanilla deliverable:
+  lockstep 0/1507, CHECK PASS, VAN.BURN.2 max 3 turn-offs per 30 rt, 0 burnouts
+  (`tmp/vc/van3i/pico_soc.log`).
 
 ## 6. How to put a design into vanilla
 
