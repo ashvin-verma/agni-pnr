@@ -196,8 +196,9 @@ fn hold_plan(
     let an = |gate, launch| sim::hold::analyze(nl, lib, pl, rt, gate, launch);
     let zero = an(Some(1), 0);
     // register-file macros have a proven minimum clock high time
-    let high = lib
-        .dff_fall
+    // pulsed latches launch on the rise; only macro outputs launch on the
+    // fall, so the high time is planned for them (worst_fall = macro pairs)
+    let high = (lib.dff_fall || (lib.dff_pulse && !lib.macros.is_empty()))
         .then(|| high_override.unwrap_or((zero.high_for(margin).max(lib.macro_min_high())) as u32));
     if let Some(h) = high.filter(|&h| (h as i32) < lib.macro_min_high()) {
         println!("WARNING: clock high {} rt is below the register-file macro minimum {} rt", h, lib.macro_min_high());
@@ -210,7 +211,7 @@ fn hold_plan(
     println!(
         "HOLD plan: margin {} -> high >= {} (worst slack at high 0: {:?} falling-launch, {:?} rising-launch), input delay >= {} (bound {})",
         margin,
-        if lib.dff_fall { zero.high_for(margin) } else { 0 },
+        if lib.dff_fall || lib.dff_pulse { zero.high_for(margin) } else { 0 },
         zero.worst_fall,
         zero.worst_rise,
         zero.apply_for(margin),
@@ -223,7 +224,8 @@ fn hold_plan(
     }
     // the planned high is only as good as the bound it came from: sign off
     // on that bound; rising-launch designs keep the library delays
-    let report = if lib.dff_fall { lower } else { nominal };
+    // pulsed latches have a positive hold, so they sign off on the bound too
+    let report = if lib.dff_fall || lib.dff_pulse { lower } else { nominal };
     HoldPlan { high, apply: zero.apply_for(margin) as u32, report }
 }
 
@@ -434,6 +436,9 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     );
     let plan = prep_hold(&prep, &a.clk);
     st.launch = plan.high.unwrap_or(0);
+    if let Some(l) = st.pulse_line() {
+        println!("{}", l);
+    }
     let hold = plan.report;
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
@@ -535,6 +540,9 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     );
     let plan = prep_hold(&prep, &a.clk);
     st.launch = plan.high.unwrap_or(0);
+    if let Some(l) = st.pulse_line() {
+        println!("{}", l);
+    }
     let hold = plan.report;
     let apply = a.apply_delay_rt.unwrap_or(plan.apply);
     println!(
@@ -556,7 +564,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                 "STA: period with margin {}; every pin settled before the next edge from {} (register paths {}, input paths {})",
                 p,
                 st.observe_period(apply),
-                st.settle + st.launch as i32 + 2,
+                st.settle_l() + 2,
                 apply as i32 + st.in_settle + 2
             );
             // Lockstep compares all pins at one instant per cycle, so it needs every pin

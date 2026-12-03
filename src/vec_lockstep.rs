@@ -48,6 +48,9 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     let mut st = clocked::sta(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, Some(&clk));
     let plan = prep_hold(&prep, &a.clk);
     st.launch = plan.high.unwrap_or(0);
+    if let Some(l) = st.pulse_line() {
+        println!("{}", l);
+    }
     let hold = plan.report;
     // inputs move once every flop has captured, and no earlier than the hold plan allows
     let apply = ((st.clk_arr_max + 2).max(2) as u32).max(plan.apply);
@@ -69,7 +72,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     println!(
         "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw period {} rt; run period={} high={} apply={} (settled from {}: register paths {}, input paths {})",
         st.reg2reg, st.in2reg, st.clk2out, st.clk_arr_min, st.clk_arr_max, st.flops, raw,
-        period, high, apply, st.observe_period(apply), st.settle + st.launch as i32 + 2,
+        period, high, apply, st.observe_period(apply), st.settle_l() + 2,
         apply as i32 + st.in_settle + 2
     );
 

@@ -53,6 +53,10 @@ pub struct RoutingResult {
     pub violations: Vec<String>,
     /// predicted sink strengths of analog nets (`analog_arrivals`)
     pub analog: Vec<AnalogArrival>,
+    /// Pulsed-latch hold padding (`AGNI_DFF=pulse`): cell id -> extra rt on
+    /// its [D, E] padding repeaters (`celllib::seq::PULSE_PADS`), set after
+    /// routing by `sim::hold::pad_pulse` and written by the exporter.
+    pub cell_pad: HashMap<u32, [u32; 2]>,
 }
 
 #[derive(Debug, Clone)]
@@ -2310,7 +2314,7 @@ fn route_guarded(
     );
     wires.extend(pad_only.iter().map(|ne| Wire { net_id: ne.net_id, path: vec![ne.source] }));
 
-    let mut rt = RoutingResult { wires, repeaters, stats, violations, analog: Vec::new() };
+    let mut rt = RoutingResult { wires, repeaters, stats, violations, analog: Vec::new(), cell_pad: Default::default() };
     if !netlist.analog_nets.is_empty() {
         let (arr, bad) = analog_arrivals(netlist, celllib, placement, &rt);
         rt.analog = arr;
@@ -3260,7 +3264,7 @@ fn route_with_negotiation(
         queue.retain(|&i| !fully_routed[i]);
         if timing_route() && fully_routed.iter().all(|&f| f) {
             let (wires, repeaters, stats) = finalize(net_endpoints, &routes, &fully_routed);
-            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new(), analog: Vec::new() };
+            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new(), analog: Vec::new(), cell_pad: Default::default() };
             let g = timing(&rt);
             repair::timing_pass(
                 grid,

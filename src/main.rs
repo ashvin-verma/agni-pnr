@@ -512,7 +512,12 @@ pub(crate) fn do_pnr(
     if let Some(v) = std::env::var("AGNI_BEND_PENALTY").ok().and_then(|s| s.parse().ok()) {
         router_config.bend_penalty = v;
     }
-    pnr_best_spacing(netlist, &celllib, cli, cli.anneal, &router_config)
+    let (pl, mut rt) = pnr_best_spacing(netlist, &celllib, cli, cli.anneal, &router_config)?;
+    // pulsed-latch flops: min-delay padding before sign-off and export
+    if celllib.dff_pulse && rt.stats.failed_nets == 0 {
+        sim::hold::pad_pulse(netlist, &celllib, &pl, &mut rt);
+    }
+    Ok((pl, rt))
 }
 
 /// Lattice fabric PnR (`--fabric lattice`): annealer row order, lattice
