@@ -530,6 +530,21 @@ register file is 1,024 of them plus ~5.7k mux cells), 11,904 nets.
   both strips inside the die; the clock still enters through one C pin riser (no spine from below).
   Several macros per design since branch multi-macro (docs/multi_macro.md).
 
+## Ternary systolic array next to picorv32 (2026-12-03, branch ternary-sa)
+
+`examples/rom/tsa.v` (`ts_pe`, `ts_array`, `tsa`), `pico_tsa.v` + `pico_tsa4.v` / `pico_tsa8.v`, `tsa_prog.py N`.
+Design note and numbers: `docs/ternary_sa.md`.
+- PE = conditional inverter + one adder: weight 2 bits (bit 0 nonzero, bit 1 negative, as weights/tnr), -x = ~x + carry-in;
+  partial sum DW + clog2(N) + 1 bits. `ts_array` has sa-dma's `sd_array` ports/timing except `wd` = 2 bits per weight.
+- MMIO = pico_sa's (WSEL/ACT/CLR/ACCj) + ACTb stores at 0x1000_0080 + 4b for N > 4. `run.sh pico_tsaN` (RF=1 for `_rf`)
+  uses the generic `pico_tsa_tb.v` (TOP/NAME defines, as sa-dma's run.sh); `.exp` from Python ternary matrix maths.
+- Results (all 0 failed / 0 HARD / 0 router / 0 hold, lockstep clean, CHECK PASS): **pico_tsa4_rf** 8,636 cells, 6 macros,
+  1840x1824, 2.93M blocks, s1/s2 **673 / 682 rt**, 550 s / 1.07 GB; **pico_tsa8_rf** 16,274 cells, 10 macros, 2528²,
+  4.7-5.0M blocks, s1/s2 **971 / 865 rt**, 930 s / 1.9 GB. int8 pico_sa_rf: 15,763 cells, 5.05M blocks, 827-864 rt.
+  Array-only: 116-128 cells per ternary PE vs ~580 int8; 41-52k blocks per MAC/cycle vs 183k.
+- Period bound: resetn input paths and clock spread over the die, not the PE. CPU-fed rate is 1 vector / 29 (4-wide)
+  or 43 (8x8) cycles; next step is the DMA (sa-dma).
+
 ## Die size and timing weight defaults (2026-12-02, branch defaults-tw5-die)
 
 Two defaults changed, both for large designs only (`celllib::is_large`, > 500 nets; the 7-design
