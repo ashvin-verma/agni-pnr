@@ -81,7 +81,7 @@ hold violations, lockstep 0 cycles differ, MCHPRS ports equal the expected value
 | design | cells | ROM (blocks) | die | schem (x*y*z) | non-air blocks | period rt (s1 / s2) | MAC/rt | rt per vector | latency rt | hard-pass nets to negotiate | wall / peak |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | hw1 | 968 | - | 480² | 485x12x492 | 251,282 | 184 / 199 | 1.39 | 184 | 368 | 8 / 985 | 29 s / 81 MB |
-| hw3 | 6,234 | - | 1600x1584 | 1605x12x1592 | 2,635,026 | 483 / HW3S2 | 0.53 | 483 | 966 | 41 / 6363 | 364 s / 753 MB |
+| hw3 | 6,234 | - | 1600x1584 | 1605x12x1592 | 2,635,026 | 483 / 566 | 0.53 | 483 | 966 | 41 / 6363 | 364 s / 753 MB |
 | hw8c_r2 (2x16) | 4,460 | - | 1360x1344 | 1362x12x1358 | 1,525,030 | 425 | 0.075 | 425 | 850 | 23 / 4589 | 164 s / 374 MB |
 | HW8CROW |
 | mv8 | 2,390 | 64x32 (49,947) | 976² | 979x17x964 | 679,742 | 435 / 468 | 0.0092 | 27,840 | 28,275 | 8 / 2431 | 88 s / 289 MB |

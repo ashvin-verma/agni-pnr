@@ -15,7 +15,9 @@ Designs (y = W x):
         pass): the ROM holds W, C steps per pass, R/4 passes per vector.
   bnr   ROM + 4 XNOR/popcount lanes: a ROM word holds 4 binary rows, one word per cycle,
         R/4 cycles per vector.
-  tnr   ROM + 4 ternary lanes (2 bits per weight: nonzero, negative), int8 activations.
+  bna   as bnr, popcount(xnor) computed as 2 popcount(w AND x) - popcount(x) + (C - popcount(w))
+        (the AND is what an x-gated ROM bit line would give; measured bigger than bnr).
+  tnr   ROM + 2 ternary lanes (2 bits per weight: nonzero, negative), int8 activations.
 
 Usage: gen.py [--seed S] [--rows R] [--cols C] [--nvec N] [--suffix TAG] [--only a,b]
 """
