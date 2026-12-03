@@ -221,6 +221,10 @@ impl GridView for SoftGrid<'_> {
             }
         }
         let bidx = self.index(Pos3::new(pos.x, pos.y - 1, pos.z))?;
+        // a cell block below is no support (see `GridView::passability`)
+        if self.g.cell_top_guard && self.cell_wire_hazard(bidx) && !self.cell_ports(idx) {
+            return None;
+        }
         if let Some(o) = self.net_at_index(bidx) {
             if o == net_id {
                 if self.is_wire(bidx) || self.claimed(bidx) {
@@ -936,6 +940,13 @@ pub(super) fn run(
                             t.ripped,
                             start.elapsed().as_secs_f64()
                         );
+                        if stack_audit_on() {
+                            let mut touched: Vec<NetId> = t.saved.keys().copied().collect();
+                            touched.sort_unstable();
+                            for l in stack_audit_nets(t.j.g, t.routes, &touched) {
+                                log::warn!("STACK-AUDIT repair net {} sink {:?} tier {}: {}", nets[ni].net_id, sink.0, tier_i, l);
+                            }
+                        }
                         slog.last = None;
                         break;
                     };

@@ -15,7 +15,11 @@ $PY gen_hex.py
 SRC=$D.v
 case $D in
   pico_soc) $PY pico_prog.py; SRC="$D.v ${PICORV32_V:?set PICORV32_V to picorv32.v}" ;;
-  pico_sa) $PY pico_prog.py sa; SRC="$D.v sa4.v ${PICORV32_V:?set PICORV32_V to picorv32.v}" ;;
+  pico_sa) $PY pico_prog.py sa; SRC="$D.v sa4.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"
+    # the array alone, cycle by cycle (row skew; the job sums cannot see it)
+    iverilog -g2012 -o ${TMPDIR:-/tmp}/sa4_unit.vvp sa4_tb.v sa4.v
+    vvp -n ${TMPDIR:-/tmp}/sa4_unit.vvp | grep -v finish | tee ${TMPDIR:-/tmp}/sa4_unit.log
+    grep -q "SA4 UNIT PASS" ${TMPDIR:-/tmp}/sa4_unit.log ;;
   pico_tsa[0-9]*) N=${D#pico_tsa}; $PY tsa_prog.py $N
     SRC="$D.v pico_tsa.v tsa.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"
     TBF="-DTOP=$D -DNAME=\"$D\""; TB=pico_tsa_tb.v

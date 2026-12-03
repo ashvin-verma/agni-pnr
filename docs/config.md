@@ -101,7 +101,7 @@ Errors (the run stops):
 
 Warnings (logged at start and stored in `manifest.json` as `config_warnings`): net sampling
 (`diag.route_first_n/route_sample/route_strata`), a wall-clock negotiation bound, router check or
-DRC switched off, `die_scale` overriding `target_util`, a checkpoint resume, `place.init` with a seed.
+DRC switched off, `route.cell_top_guard` off, `die_scale` overriding `target_util`, a checkpoint resume, `place.init` with a seed.
 
 The hard-pass checkpoint fingerprint (`src/router/ckpt.rs`) includes `Config::layout_hash` (every
 synthesis, flow, place, macros and route key), so a checkpoint never resumes under another config.
@@ -141,6 +141,7 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 | `AGNI_VANILLA` | `signoff.vanilla_rules` | off0 |
 | `AGNI_HARD_BAND` | `route.hard_band` | off0 |
 | `AGNI_SINK_BOOST` | `route.sink_boost` | off0 |
+| `AGNI_CELL_TOP_GUARD` | `route.cell_top_guard` | off0 |
 | `AGNI_MAX_ITER` | `route.max_iter` | integer |
 | `AGNI_FULL_STATE_RETRY` | `route.full_state.retry` | on1 |
 | `AGNI_FULL_STATE_POPS` | `route.full_state.pops` | integer |
@@ -203,6 +204,7 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 | `AGNI_CKPT_LOAD` | `diag.ckpt_load` | string |
 | `AGNI_DRC_PROBE` | `diag.drc_probe` | string |
 | `AGNI_DRC_LOOP_DUMP` | `diag.drc_loop_dump` | present |
+| `AGNI_STACK_AUDIT` | `diag.stack_audit` | on1 |
 | `AGNI_MC_PULSE` | `diag.mc_pulse` | present |
 | `AGNI_LATTICE_DIAG` | `diag.lattice_diag` | present |
 | `AGNI_LATTICE_VERBOSE` | `diag.lattice_verbose` | present |

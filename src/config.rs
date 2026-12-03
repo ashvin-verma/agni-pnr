@@ -161,6 +161,9 @@ section!(
         hard_band: bool = true,
         /// AGNI_SINK_BOOST
         sink_boost: bool = true,
+        /// no wire resting directly on a cell block (DRC.SUP.1 hazard); false
+        /// is a diagnostic only. AGNI_CELL_TOP_GUARD
+        cell_top_guard: bool = true,
         /// overrides the router's max_iterations. AGNI_MAX_ITER
         max_iter: Option<usize> = None,
         full_state: FullState = FullState::default(),
@@ -383,6 +386,9 @@ section!(
         drc_probe: Option<String> = None,
         /// AGNI_DRC_LOOP_DUMP
         drc_loop_dump: bool = false,
+        /// route-only stacking audit at the hard-pass end and every accepted
+        /// sink repair. AGNI_STACK_AUDIT
+        stack_audit: bool = false,
         /// AGNI_MC_PULSE
         mc_pulse: bool = false,
         /// AGNI_LATTICE_DIAG / AGNI_LATTICE_VERBOSE / AGNI_LATTICE_FUZZ_TRIALS
@@ -506,6 +512,7 @@ static ENV: &[(&str, &str, Kind)] = &[
     ("AGNI_VANILLA", "signoff.vanilla_rules", Off0),
     ("AGNI_HARD_BAND", "route.hard_band", Off0),
     ("AGNI_SINK_BOOST", "route.sink_boost", Off0),
+    ("AGNI_CELL_TOP_GUARD", "route.cell_top_guard", Off0),
     ("AGNI_MAX_ITER", "route.max_iter", Int),
     ("AGNI_FULL_STATE_RETRY", "route.full_state.retry", On1),
     ("AGNI_FULL_STATE_POPS", "route.full_state.pops", Int),
@@ -570,6 +577,7 @@ static ENV: &[(&str, &str, Kind)] = &[
     ("AGNI_CKPT_LOAD", "diag.ckpt_load", Str),
     ("AGNI_DRC_PROBE", "diag.drc_probe", Str),
     ("AGNI_DRC_LOOP_DUMP", "diag.drc_loop_dump", Present),
+    ("AGNI_STACK_AUDIT", "diag.stack_audit", On1),
     ("AGNI_MC_PULSE", "diag.mc_pulse", Present),
     ("AGNI_LATTICE_DIAG", "diag.lattice_diag", Present),
     ("AGNI_LATTICE_VERBOSE", "diag.lattice_verbose", Present),
@@ -738,6 +746,9 @@ impl Config {
         }
         if !self.signoff.router_check {
             w.push("signoff.router_check = false: router invariants are not checked".into());
+        }
+        if !self.route.cell_top_guard {
+            w.push("route.cell_top_guard = false: wires may rest on cell blocks (diagnostic)".into());
         }
         if self.signoff.drc == Auto3::Off {
             w.push("signoff.drc = off: the DRC/ERC deck does not run".into());
