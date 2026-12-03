@@ -636,7 +636,8 @@ ROMs pick a 2-D organisation per shape; no env needed. Design note and numbers: 
   0 router / 0 hold, lockstep clean, CHECK PASS: pico_soc1k 1-D **2014 rt** (ROM 185x4139 forces the die
   to 4272x4256, 2071 s, 4.5 GB) -> 2-D **841 rt** (2192 die, 935 s, 1.67 GB); pico_soc 823 -> 793 (its
   period is input-path/skew bound, not ROM bound; within placement spread); romseq 164, mac 306 unchanged
-  (1-D picked). Logs in the rom-2d worktree's `tmp/r2/` (n_p1k, n_p1k1d, n_ps, ps1d, n_rs, n_mac).
+  (1-D picked); pico_dma4_rf s1 986 (master 900-1049); pico_sa_rf s1 1-D 854 -> 2-D 901 (s2 882; register
+  paths 808 -> 677, input paths worse; mixed at 256 words, see mem_rom.md; `AGNI_ROM_MUX=0` restores 1-D). Logs in the rom-2d worktree's `tmp/r2/` (n_p1k, n_p1k1d, n_ps, ps1d, n_rs, n_mac, n_sa*, n_dma4).
 - Container/composter cell: assessed, not built (column ADC, 7-block analog segments, composter level 7
   is not stable in vanilla, containers outside the vanilla palette). Next density step: R1x2 (two planes).
 

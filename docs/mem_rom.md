@@ -463,7 +463,7 @@ cheap enough for this branch:
   same tests) is the cheaper next density step for the stage 3/4 weight ROMs; the analog cell only
   pays together with an analog consumer (primitives.md item 3).
 
-**End to end** (rebased on master f5195c1, vanilla rules on; seed 11; logs in the worktree's
+**End to end** (rebased on master f5195c1 / a5cfbe8 for the _rf rows, vanilla rules on; seed 11; logs in the worktree's
 `tmp/r2/`, gitignored). Every run: 0 failed after sink repair, 0 HARD (non-HARD hits are
 VAN.BURN.1 PRACTICE and VAN.CHUNK.1 INFO from the vanilla deck), 0 router violations, 0 hold
 violations, gate level all vectors, lockstep 0 differing cycles, CHECK PASS.
@@ -474,6 +474,9 @@ violations, gate level all vectors, lockstep 0 differing cycles, CHECK PASS.
 | pico_soc (256x32) | 2-D, M=4 | 90 | **793** | 756 / 793 | 824 s, 1.59 GB | `n_ps/` |
 | pico_soc1k (1024x32) | 1-D (`AGNI_ROM_MUX=0`) | 386 | 2014 | 1886 / 1827 | 2071 s, 4.50 GB | `n_p1k1d/` |
 | pico_soc1k (1024x32) | 2-D, M=8 | 150 | **841** | 793 / 841 | 935 s, 1.67 GB | `n_p1k/` |
+| pico_sa_rf (256x32 + 4x 16x32 + RF) | 1-D (`AGNI_ROM_MUX=0`) | 126 | 854 (s1) | 808 / 854 | 664 s, 1.90 GB | `n_sa1d/` |
+| pico_sa_rf | 2-D, M=4 | 90 | 901 (s1), 882 (s2; master s2 827) | 677 / 901, 714 / 882 | 602 s, 1.87 GB | `n_sa/`, `n_sa2/` |
+| pico_dma4_rf (256x32 + 11 macros) | 2-D, M=4 | 90 | 986 (s1; master s1-s3 900-1049) | 738 / 986 | 1016 s, 2.25 GB | `n_dma4/` |
 | romseq (32x16) | 1-D (pick) | 41 | 164 | 141 / 55 | 35 s | `n_rs/` |
 | mac (64x32) | 1-D (pick) | 58 | 306 | 306 / 231 | 136 s | `n_mac/` |
 
@@ -483,6 +486,15 @@ way, so the 36 rt access gain is not what moves the period; 823 -> 793 is within
 placement-to-placement spread of these runs (one seed each; not a claimed 30 rt gain). romseq and mac keep the 1-D geometry block for
 block (same cache key family, `-m0`), periods 164 and 306 (309 on the old base). `cargo test
 --release` 136 passed; 7-design suite 7/7 at gate level and in MCHPRS.
+
+**256 words is the one mixed case.** The 2-D macro is better on every macro metric (access
+126 -> 90, 180k -> 144k blocks², register paths of every design that uses it shorter: pico_soc
+764 -> 756, pico_sa_rf 808 -> 677), but these designs' periods are set by input paths (resetn
+to every flop) and clock skew, which move with the floorplan: pico_soc 823 -> 793, pico_sa_rf
+854 -> 901 on the same seed and base (s2 882 vs master's 827), pico_dma4_rf 986 inside master's
+900-1049. One seed per point; the effect on period is within placement spread in both
+directions. The pick stays access-optimal (M=4); `AGNI_ROM_MUX=0` restores the 1-D macro. The
+alternative (keep 1-D up to 256 words, 2-D from 512) is a one-line change in `pick_mux`.
 
 At 1024 words the ROM decides the design: the 1-D macro (185 x 4139) does not fit the 2192 die,
 legalization grows it 7 times to 4272 x 4256 (util 0.21), the logic spreads, and every path
