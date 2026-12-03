@@ -35,8 +35,11 @@ made for this report from the measured ones (the formula is given next to each).
   143k vs 108k blocks **[M]**. The popcount dominates, and it has to be logic.
 - **Recommendation.**
   - Stage 2/3: build a weight-stationary array of ternary adder lanes, each fed by its own
-    ROM slice (needs multi-macro), and keep one int8 MAC lane type for layers that need
+    ROM slice, and keep one int8 MAC lane type for layers that need
     fidelity.
+    Several macros per design have since landed on master (branch multi-macro, `pico_sa`:
+    a 4x4 int8 weight-stationary array with one 16x32 ROM per row), so this design is the
+    natural next step after `pico_sa`, with ternary lanes in place of its int8 MACs.
   - Hardwire only small fixed layers (≤ ~1k binary/ternary weights), and only where
     throughput matters.
   - Do not build a custom in-ROM compute macro.
