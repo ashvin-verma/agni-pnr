@@ -1,0 +1,24 @@
+
+10. Printing statistics.
+
+=== mv8 ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     2309 wires
+     2511 wire bits
+       15 public wires
+      217 public wire bits
+        7 ports
+       90 port bits
+     2390 cells
+      590   $_AND_
+       95   $_DFF_P_
+       22   $_MUX_
+      917   $_NAND_
+       13   $_NOR_
+       57   $_NOT_
+      104   $_OR_
+      591   $_XOR_
+        1   $mem_v2
+

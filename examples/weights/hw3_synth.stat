@@ -1,0 +1,23 @@
+
+10. Printing statistics.
+
+=== hw3 ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     5780 wires
+     7273 wire bits
+       36 public wires
+      881 public wire bits
+        3 ports
+      337 port bits
+     6234 cells
+      414   $_AND_
+      336   $_DFF_P_
+       45   $_MUX_
+     2543   $_NAND_
+       47   $_NOR_
+      194   $_NOT_
+      569   $_OR_
+     2086   $_XOR_
+

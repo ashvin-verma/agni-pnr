@@ -1,0 +1,32 @@
+{
+ "int8": {
+  "cos_mean": 0.9999,
+  "rel_l2_mean": 0.0122,
+  "argmax_agree": 0.99,
+  "sign_agree": 0.9964
+ },
+ "ternary": {
+  "cos_mean": 0.9043,
+  "rel_l2_mean": 0.4264,
+  "argmax_agree": 0.6255,
+  "sign_agree": 0.8618
+ },
+ "binary_w": {
+  "cos_mean": 0.8035,
+  "rel_l2_mean": 0.5995,
+  "argmax_agree": 0.476,
+  "sign_agree": 0.8012
+ },
+ "binary_wx": {
+  "cos_mean": 0.6542,
+  "rel_l2_mean": 0.7558,
+  "argmax_agree": 0.351,
+  "sign_agree": 0.7242
+ },
+ "weights": {
+  "int8_zero_frac": 0.0078125,
+  "ternary_zero_frac": 0.421875,
+  "csd_digits_per_int8_weight": 2.41796875,
+  "int8_bits_set_per_weight": 3.91796875
+ }
+}

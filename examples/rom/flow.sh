@@ -2,14 +2,15 @@
 # ROM example flow: place-export -> gpl (seed S) -> sim-mc-lockstep (route,
 # sign-off, MCHPRS run on a real clock, every pin vs gate level, vectors).
 # Usage: flow.sh DESIGN SEED OUTDIR [extra sim-mc-lockstep args]
-#   BIN (agni-pnr binary), PY (python with torch) from the environment;
+#   BIN (agni-pnr binary), PY (python with torch), DIR (default examples/rom) from the environment;
 #   CHUNKS=n sets the minimum die to n x n chunks (optional: a die too small
 #   for the ROM body is grown by the legalizer, with_die_growth).
 # Run from the repo root through tmp/heavy.sh. Prints exit code, wall time
 # and the peak working set of the agni-pnr process.
 D=$1; S=$2; O=$3; shift 3
 BIN=${BIN:-./target/release/agni-pnr}; PY=${PY:-python}
-N=examples/rom/${D}_synth.json; TV=examples/rom/$D.tv
+DIR=${DIR:-examples/rom}
+N=$DIR/${D}_synth.json; TV=$DIR/$D.tv
 mkdir -p $O
 G=""; [ -n "$CHUNKS" ] && G="--max-chunks-x $CHUNKS --max-chunks-z $CHUNKS"
 export RUST_LOG=info TEMP=$(cygpath -w $PWD/$O) TMP=$(cygpath -w $PWD/$O)

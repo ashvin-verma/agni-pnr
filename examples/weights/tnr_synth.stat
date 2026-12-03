@@ -1,0 +1,24 @@
+
+10. Printing statistics.
+
+=== tnr ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     2781 wires
+     3316 wire bits
+       24 public wires
+      559 public wire bits
+        5 ports
+      156 port bits
+     2915 cells
+      666   $_AND_
+      157   $_DFF_P_
+       73   $_MUX_
+      956   $_NAND_
+       36   $_NOR_
+       89   $_NOT_
+      297   $_OR_
+      640   $_XOR_
+        1   $mem_v2
+
