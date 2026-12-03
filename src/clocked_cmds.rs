@@ -23,8 +23,10 @@ pub struct ClockArgs {
     /// Derive the period from repeater-aware STA of the routed design
     #[arg(long)]
     pub sta: bool,
-    /// Multiplier applied to the STA period
-    #[arg(long, default_value = "1.25")]
+    /// Multiplier applied to the raw STA period (docs/signoff.md section 2:
+    /// MCHPRS failed at most at 0.975 x raw over 6 designs; 1.10 leaves a
+    /// guard for vanilla timing and paths the vectors do not exercise)
+    #[arg(long, default_value = "1.10")]
     pub sta_margin: f64,
     /// Hold slack (rt) the chosen clock high time and input delay must leave
     #[arg(long, default_value_t = sim::hold::MARGIN)]
