@@ -201,7 +201,16 @@ fn target_util() -> Option<f64> {
 
 /// Packing efficiency assumed for several macro footprints in the die
 /// (`effective_area`): the footprints with spacing fill at most this share.
+/// `AGNI_MACRO_PACK=f` overrides it (docs/macro_placement.md).
 const MACRO_PACK: f64 = 0.5;
+
+fn macro_pack() -> f64 {
+    std::env::var("AGNI_MACRO_PACK")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|f| *f > 0.0 && *f <= 1.0)
+        .unwrap_or(MACRO_PACK)
+}
 
 /// Row pitch of the standard cells (macros span many rows).
 fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
@@ -307,7 +316,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
             .sum();
         let pitch = std_row_pitch(netlist, celllib, spacing_z);
         (
-            target.max((area as f64 / MACRO_PACK).ceil() as i64),
+            target.max((area as f64 / macro_pack()).ceil() as i64),
             macro_defs.iter().map(|d| d.width + 2 * spacing_x).max().unwrap_or(0),
             macro_defs.iter().map(|d| d.depth + pitch + spacing_z).max().unwrap_or(0),
         )
