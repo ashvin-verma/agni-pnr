@@ -23,14 +23,11 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub(super) fn enabled() -> bool {
-    std::env::var("AGNI_CLOCK_SPINE").map(|v| v == "1").unwrap_or(false)
+    crate::config::get().route.spine.enable
 }
 
 pub(super) fn min_sinks() -> usize {
-    std::env::var("AGNI_SPINE_MIN_SINKS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
+    crate::config::get().route.spine.min_sinks
 }
 
 /// Balancing mode. DEFAULT (AGNI_SPINE_BALANCE=1): count-only, i.e. equalize arrival
@@ -39,15 +36,11 @@ pub(super) fn min_sinks() -> usize {
 /// 2..4). UNSAFE: measured to break shift8e in MCHPRS at 0 skew (6/8) while the
 /// count-only mode passes 8/8; mechanism not understood. Experiments only.
 pub(super) fn count_only() -> bool {
-    std::env::var("AGNI_SPINE_PAD_DELAYS").map(|v| v != "1").unwrap_or(true)
+    !crate::config::get().route.spine.pad_delays
 }
 
 pub(super) fn balance_on() -> bool {
-    std::env::var("AGNI_SPINE_BALANCE").map(|v| v == "1").unwrap_or(false)
-}
-
-fn env_i32(k: &str, d: i32) -> i32 {
-    std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d)
+    crate::config::get().route.spine.balance
 }
 
 struct Tree {
@@ -190,7 +183,7 @@ pub(super) fn prewire(
     routes: &mut HashMap<NetId, Vec<RoutedPath>>,
     bounded_fallback: bool,
 ) -> Option<SpineReport> {
-    let bal = std::env::var("AGNI_SPINE_BALANCE").map(|v| v == "1").unwrap_or(false);
+    let bal = balance_on();
     let mut m = 0;
     if bal {
         // dry run: skeleton only, to learn the tap-latency spread S
@@ -209,7 +202,7 @@ pub(super) fn prewire(
                     }
                 }
             }
-            let cap = env_i32("AGNI_SPINE_STUB_MAX", 16);
+            let cap = crate::config::get().route.spine.stub_max;
             m = if count_only() { (sk as i32 + 2).min(cap) } else { (((sk as i32 + 3) + 2) / 3 + 1).min(cap) };
             log::info!("spine: net {} balance: tap spread {} ticks -> stub length {}", ne.net_id, sk, m);
         }
@@ -230,8 +223,8 @@ fn prewire_inner(
     let t0 = std::time::Instant::now();
     let net = ne.net_id;
     let b = grid.bounds;
-    let ys = env_i32("AGNI_SPINE_Y", 6).min(b.max_y() - 1);
-    let spacing = env_i32("AGNI_SPINE_REP", 8).clamp(2, 12);
+    let ys = crate::config::get().route.spine.y.min(b.max_y() - 1);
+    let spacing = crate::config::get().route.spine.rep.clamp(2, 12);
     let slack = 2;
     if ys < 3 || ne.sinks.is_empty() {
         return None;
@@ -595,7 +588,7 @@ fn prewire_inner(
     rep.sinks = order.len();
 
     // ---- optional skew balancing (AGNI_SPINE_BALANCE=1) ----
-    if std::env::var("AGNI_SPINE_BALANCE").map(|v| v == "1").unwrap_or(false) {
+    if balance_on() {
         let sink_set: HashSet<Pos3> = ne.sinks.iter().map(|(p, _)| *p).collect();
         let before = balance(routes.get_mut(&net).unwrap(), src, &sink_set);
         log::info!(
@@ -769,7 +762,7 @@ fn balance(
             let m = sub[c];
             if m != u32::MAX {
                 let eff = m.saturating_sub(cp);
-                let pd = if std::env::var("AGNI_SPINE_NOPAD").is_ok() || count_only() { 0 } else { eff.min(3) };
+                let pd = if crate::config::get().route.spine.nopad || count_only() { 0 } else { eff.min(3) };
                 if pd > 0 {
                     pad.insert(*c, pd);
                     cc += pd;

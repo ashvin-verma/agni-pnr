@@ -29,7 +29,7 @@ const SOFT: Option<u32> = Some(1);
 
 /// On by default for large designs; AGNI_SINK_REPAIR=0/1 forces it.
 pub(super) fn enabled(large: bool) -> bool {
-    std::env::var("AGNI_SINK_REPAIR").map(|v| v == "1").unwrap_or(large)
+    crate::config::get().route.repair.enable.unwrap_or(large)
 }
 
 /// Work budgets are counted in search pops (A* + guide), never in seconds:
@@ -57,19 +57,17 @@ struct Cfg {
 
 impl Cfg {
     fn from_env() -> Self {
-        fn g<T: std::str::FromStr>(k: &str, d: T) -> T {
-            std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
-        }
+        let r = &crate::config::get().route.repair;
         Self {
-            stage_pops: g("AGNI_REPAIR_POPS", 4_000_000_000),
-            sink_pops: g("AGNI_REPAIR_SINK_POPS", 80_000_000),
-            tries: g("AGNI_REPAIR_TRIES", 6),
-            penalty: g("AGNI_REPAIR_PENALTY", 60),
-            freeze: g("AGNI_REPAIR_FREEZE", 2000),
-            rips: g("AGNI_REPAIR_RIPS", 24),
-            passes: g("AGNI_REPAIR_PASSES", 16),
-            max_tier: g("AGNI_REPAIR_TIER", TIERS.len() - 1),
-            verify: g("AGNI_REPAIR_VERIFY", 0u8) == 1,
+            stage_pops: r.pops,
+            sink_pops: r.sink_pops,
+            tries: r.tries,
+            penalty: r.penalty,
+            freeze: r.freeze,
+            rips: r.rips,
+            passes: r.passes,
+            max_tier: r.tier.unwrap_or(TIERS.len() - 1),
+            verify: r.verify,
         }
     }
 }
@@ -1006,7 +1004,10 @@ pub(super) fn run(
         before.0, after.0, before.1, after.1, accepted, ripped_ok, rejects, verified,
         start.elapsed().as_secs_f64()
     );
-    log::info!("route state hash {:016x}", state_hash(grid, routes));
+    let sh = state_hash(grid, routes);
+    log::info!("route state hash {:016x}", sh);
+    crate::run::metric("route_state_hash", format!("{:016x}", sh));
+    crate::run::metric("repair_failed_before", before.0);
     report_left(&cx, grid, astar, routes, fully_routed, &logs);
 }
 
@@ -1109,9 +1110,9 @@ pub(super) fn timing_pass(
     bounded: bool,
     mut g: crate::sim::timing::Graph,
 ) {
-    let envn = |k: &str, d: usize| -> usize { std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d) };
-    let (tries, rounds) = (envn("AGNI_TR_NETS", 40), envn("AGNI_TR_ROUNDS", 4));
-    let window = envn("AGNI_TR_WINDOW", 15) as i32; // % of the worst path
+    let tr = &crate::config::get().route.timing_route;
+    let (tries, rounds) = (tr.nets, tr.rounds);
+    let window = tr.window_pct as i32; // % of the worst path
     let cfg = Cfg::from_env();
     let hard_frozen = grid.frozen.clone();
     let core = pin_core(grid, nets, ports);
