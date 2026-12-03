@@ -113,13 +113,26 @@ fn fall_min_pulse_widths() {
 /// `delay_ticks` that STA uses. STA is optimistic wherever measured > model.
 #[test]
 fn comb_cell_delays_vs_model() {
-    let lib = CellLibrary::with_alternates(false, false);
+    comb_delays(&CellLibrary::with_alternates(false, false), false);
+}
+
+/// The same for the comparator alternates (AGNI_CELL_XOR/MUX=cmp), only
+/// the cells that differ from the classic library.
+#[test]
+fn cmp_cell_delays_vs_model() {
+    comb_delays(&CellLibrary::with_alternates(true, true), true);
+}
+
+fn comb_delays(lib: &CellLibrary, only_cmp: bool) {
     let mut names: Vec<&String> = lib.cells.keys().collect();
     names.sort();
     let mut bad = Vec::new();
     for name in names {
         let def = &lib.cells[name];
         if name.contains("DFF") || name.contains("LATCH") || name.contains("SR") {
+            continue;
+        }
+        if only_cmp && !def.blocks.iter().any(|b| b.block.contains("comparator")) {
             continue;
         }
         let ins: Vec<String> =

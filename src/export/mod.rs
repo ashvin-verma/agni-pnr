@@ -100,8 +100,8 @@ pub enum Placed<'a> {
 
 /// Assemble the final block map exactly as `export_schem` writes it:
 /// cell blocks, then routed wires (never overwriting a cell block), then
-/// repeaters (overwriting), then a stone support under every wire/repeater
-/// whose support cell is empty and is not a staircase headroom cell.
+/// repeaters (overwriting), then a stone support under every wire/repeater/
+/// cell comparator whose support cell is empty and is not a staircase headroom cell.
 pub fn assemble_layout<'a>(
     netlist: &Netlist,
     celllib: &'a CellLibrary,
@@ -157,7 +157,12 @@ pub fn assemble_layout<'a>(
         .iter()
         .filter(|(_, b)| match b {
             Placed::Wire { .. } | Placed::Repeater { .. } => true,
-            Placed::Cell { block, .. } => block.contains("redstone_wire") || block.contains("repeater"),
+            // comparators too (AGNI_CELL_XOR/MUX=cmp): DRC.SUP.1, and vanilla
+            // pops an unsupported comparator. Macros already carry their own
+            // supports, so this only adds blocks under the comparator cells.
+            Placed::Cell { block, .. } => {
+                block.contains("redstone_wire") || block.contains("repeater") || block.contains("comparator")
+            }
             Placed::Support => false,
         })
         .map(|(p, _)| *p)
