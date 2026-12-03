@@ -714,7 +714,19 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     let hold = plan.report;
     let period = match (a.clk.period_rt, a.clk.sta) {
         (Some(p), _) => p,
-        (None, true) => (st.suggested_period() as f64 * a.clk.sta_margin).ceil() as u32,
+        (None, true) => {
+            let p = (st.suggested_period() as f64 * a.clk.sta_margin).ceil() as u32;
+            // --compare-gate-level reads every probed net at the output sample
+            // (just before the next inputs change), so every net must have
+            // settled by then, as for the every-pin run of the two-speed
+            // sign-off (docs/signoff.md)
+            let lead = a.clk.in_lead_rt.unwrap_or(st.suggested_in_lead()) as i32;
+            let settled = (st.settle + st.launch as i32 + lead + 2).max(st.in_settle + 2).max(0) as u32;
+            if a.compare_gate_level && settled > p {
+                println!("STA: period {} raised to {} so that every net has settled at the sample", p, settled);
+            }
+            if a.compare_gate_level { p.max(settled) } else { p }
+        }
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
     let in_lead = a.clk.in_lead_rt.unwrap_or(st.suggested_in_lead());
