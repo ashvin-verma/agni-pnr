@@ -77,7 +77,7 @@ def csd(w):
     return out
 
 def ref(kind, i, x):
-    if kind in ("hw1", "bnr"):
+    if kind in ("hw1", "bnr", "bna"):
         return sum(1 for j in range(C) if W1[i][j] == x[j])
     if kind in ("hw3", "tnr"):
         return sum(W3[i][j] * x[j] for j in range(C))
@@ -200,7 +200,7 @@ def rom_design(kind):
     if kind == "mv8":
         words, wbits = P * C, 8 * L
         data = [sum(u(W8[L * p + l][j], 8) << (8 * l) for l in range(L)) for p in range(P) for j in range(C)]
-    elif kind == "bnr":
+    elif kind in ("bnr", "bna"):
         words, wbits = P, C * L
         data = [sum(W1[L * p + l][j] << (C * l + j) for l in range(L) for j in range(C)) for p in range(P)]
     else:
@@ -260,12 +260,26 @@ endmodule
         inputs = [("rst", 1), ("x", 8)]
         extra = {"macs_per_cycle": L, "cycles_per_vector": R * C // L, "rom": [nw, wbits]}
     else:
-        xw = 1 if kind == "bnr" else 8
-        yw = math.ceil(math.log2(C + 1)) if kind == "bnr" else acc_width(C * 128)
+        xw = 1 if kind in ("bnr", "bna") else 8
+        yw = math.ceil(math.log2(C + 1)) if kind in ("bnr", "bna") else acc_width(C * 128)
         lanes = []
+        pre = ""
+        if kind == "bna":
+            pre += "  reg [%d:0] kq;\n  always @(posedge clk) kq <= k;\n" % (abits - 1)
+            pre += "  wire [%d:0] px = %s;\n" % (yw + 1, " + ".join("{%d'd0, xr[%d]}" % (yw + 1, j) for j in range(C)))
         for l in range(L):
             if kind == "bnr":
                 e = " + ".join("{%d'd0, ~(q[%d] ^ xr[%d])}" % (yw - 1, C * l + j, j) for j in range(C))
+            elif kind == "bna":
+                # popcount(xnor(w, x)) = 2 popcount(w & x) - popcount(x) + (C - popcount(w)):
+                # ANDs (a bit line gated by x_j) instead of XNORs; popcount(x) is shared by the
+                # lanes, C - popcount(w) is a per-row constant selected by kq (the row in q)
+                kc = " : ".join("kq == %d ? %d'd%d" % (p, yw + 2, C - sum(W1[L * p + l])) for p in range(P - 1))
+                kc += " : %d'd%d" % (yw + 2, C - sum(W1[L * (P - 1) + l]))
+                pre += "  wire [%d:0] pa%d = %s;\n" % (yw + 1, l, " + ".join(
+                    "{%d'd0, q[%d] & xr[%d]}" % (yw + 1, C * l + j, j) for j in range(C)))
+                pre += "  wire [%d:0] kc%d = %s;\n" % (yw + 1, l, kc)
+                e = "(pa%d << 1) - px + kc%d" % (l, l)
             else:
                 e = "%d'sd0 %s" % (yw, " ".join("+ (q[%d] ? (q[%d] ? -x%d : x%d) : %d'sd0)" % (
                     2 * (C * l + j), 2 * (C * l + j) + 1, j, j, yw) for j in range(C)))
@@ -282,7 +296,7 @@ endmodule
   reg [{wbits-1}:0] q;
   reg [{C*xw-1}:0] xr;
 {xs}  always @(posedge clk) q <= w[k];
-  always @(posedge clk)
+{pre}  always @(posedge clk)
     if (rst) begin
       k <= 0; xr <= 0;
       {rst_y}
@@ -293,7 +307,7 @@ endmodule
     end
 endmodule
 """
-        X = X1 if kind == "bnr" else X8
+        X = X1 if kind in ("bnr", "bna") else X8
         for v, x in enumerate(X):
             for p in range(P):
                 stim.append({"rst": 0, "x": sum(u(x[j], xw) << (xw * j) for j in range(C))})
@@ -348,7 +362,7 @@ only = set(a.only.split(",")) if a.only else None
 for k in ("hw8", "hw8c", "hw3", "hw1"):
     if not only or k in only:
         hw_design(k)
-for k in ("mv8", "bnr", "tnr"):
+for k in ("mv8", "bnr", "bna", "tnr"):
     if (not only or k in only) and R % NL == 0:
         rom_design(k)
 acc = accuracy()
