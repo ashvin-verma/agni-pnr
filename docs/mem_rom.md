@@ -385,5 +385,4 @@ Logs in `tmp/rom/runs2/` (gitignored).
   before a timing push.
 - gpl still sees the small die before the legalizer grows it on small designs with a big ROM;
   harmless here, but the macro can start outside gpl's die.
-- Only one macro per design (Abacus refuses overlaps), so ROM + register-file macro waits for
-  multi-macro.
+- Done on branch multi-macro (docs/multi_macro.md): ROM + register-file macro, several ROMs.

@@ -5,7 +5,7 @@ Target progression, set 2026-12-02. Each stage builds on the memory macros, 3D s
 | stage | target | needs | status |
 |---|---|---|---|
 | 1 | **CPU** running from on-die ROM, self-contained in MCHPRS (only clk/reset levers) | ROM macro, regfile macro, tiered placement | **done 2026-12-02**: picorv32 runs a program from an on-die 256x32 ROM in MCHPRS with only clk/resetn (815 rt, CHECK PASS, lockstep clean); see docs/mem_rom.md |
-| 2 | **CPU + systolic array** (MAC array coprocessor) | MAC cells, weight ROM, multiple macros per design | first block done: 4-lane int8 MAC with a 64x32 weight ROM passes in MCHPRS (316 rt); next: multi-macro, column-mux ROM, a MAC array |
+| 2 | **CPU + systolic array** (MAC array coprocessor) | MAC cells, weight ROM, multiple macros per design | **done 2026-12-03** (branch multi-macro): picorv32 + 4x4 int8 weight-stationary systolic array, per-row weight ROMs, register-file macro + instruction ROM (6 macros, 15.8k cells), program checked against Python, CHECK PASS and lockstep clean in MCHPRS at 864 / 827 rt; see docs/multi_macro.md. Next: column-mux ROM, feeding the array faster than one vector per CPU store |
 | 3 | **TPU-like architecture**: weight-stationary array, weight ROM/SRAM, activation buffer, sequencer | parameterised 1RW/1R1W RAMs with banking, multi-macro tiers, faster clock | not started |
 | 4 | **LLM chip**: a small transformer in redstone, compiled from Verilog | large ROM/SRAM, tiled place and route, about 400–700 rt clock | not started |
 

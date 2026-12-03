@@ -528,7 +528,7 @@ register file is 1,024 of them plus ~5.7k mux cells), 11,904 nets.
   the old placement is bit-identical (route hash 96c2337261ab5e09, 959 rt).
 - Open: the riser strips are fixed north/south of the body, so a macro can only be placed with
   both strips inside the die; the clock still enters through one C pin riser (no spine from below).
-  Only one macro per design (Abacus refuses overlaps).
+  Several macros per design since branch multi-macro (docs/multi_macro.md).
 
 ## Die size and timing weight defaults (2026-12-02, branch defaults-tw5-die)
 
@@ -595,4 +595,28 @@ GPU gpl is not reproducible at a fixed seed, so the earlier s11 538 (scale 0.6, 
   romseq s1 164 rt (31 s), mac s1 316 rt (976², 59 s / 242 MB), **pico_soc s11 815 rt** (2192x2176,
   1506 cycles, the program's 32 stores ending in 123456789; only clk and resetn levers; 462 s / 1.56 GB).
 - Without a ROM nothing changes: picorv32 t11 route-bench hash 3fb4e9c5a5aa49d7 on this branch and on 31042a9.
-- Open: 1-D ROM access grows with depth (column mux next); one macro per design (no ROM + regfile macro yet).
+- Open: 1-D ROM access grows with depth (column mux next); several macros per design: see "Several macros per design" below.
+
+## Several macros per design; systolic array next to picorv32 (2026-12-03, branch multi-macro)
+
+Any number of tier macros per design (register files and ROMs). Design note and numbers: `docs/multi_macro.md`.
+- **Rule**: macro footprints (body + riser strips) are disjoint with one spacing between them; standard
+  cells may cover any tier body. A body under another macro would be crossed by that macro's risers,
+  and the RF/ROM bodies share depths (stacking = M2, not built).
+- **Abacus** (`import.rs abacus_legalize`): largest macro first at its gpl target; a macro meeting an
+  earlier one moves to the nearest free slot ("macro N moved from"); none -> `AreaTooSmall` -> die grows.
+  One macro: identical to before. **gpl**: with >= 2 macros, overlapping footprints are pushed apart after
+  every step. **Die**: with >= 2 macros, at least padded footprints / `MACRO_PACK` 0.5. STA/hold/lockstep/
+  gate model were already per macro cell.
+- `examples/rom/run.sh` counts ROMs; `RF=1` keeps the CPU register file for `AGNI_MEM_MACRO=1`
+  (`*_rf_synth.json`); `flow.sh pico_soc_rf|pico_sa_rf SEED OUT` with `AGNI_MEM_MACRO=1`.
+  Yosys from oss-cad-suite needs `oss-cad-suite/lib` on PATH and Windows paths (`C:/...`) for `PICORV32_V`.
+- Examples: `rom2` (2 ROMs, 118 cells), `pico_soc_rf` (picorv32 + ROM + RF macro), `pico_sa` (`sa4.v`: 4x4 int8
+  weight-stationary array, one 16x32 weight ROM per row, MMIO coprocessor; `pico_prog.py sa` writes the
+  program, weights and the expected stores from the matrix arithmetic).
+- Results (all 0 failed / 0 HARD / 0 router / 0 hold, lockstep clean, CHECK PASS): rom2 s1-3 144-152 rt;
+  **pico_soc_rf s11 600 rt** (s1 584; was 815 with flops), 1488x1472, 191 s / 767 MB; **pico_sa_rf s1 864 rt**
+  (s2 827), 15,763 cells + 6 macros, 2496x2496, 537 s / 1.87 GB. 0-1 macro unchanged: route hashes
+  pico_soc s11 0792423f99ace96e, picorv32+macro p11 38523fd3fb83e1eb.
+- Open: small designs export gpl at spacing 8 but route at 4 (positions rescaled, legalizer moves macros);
+  greedy macro slots, not a packer; pico_sa period bound by resetn input paths and clock skew.
