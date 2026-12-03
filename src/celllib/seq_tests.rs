@@ -559,7 +559,7 @@ fn def_sim_strength(def: &CellDef, strength: &HashMap<&str, i32>) -> McSim {
             }
         }
     }
-    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new() };
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new(), now: 0, burn: Default::default() };
     sim.settle(64);
     sim
 }

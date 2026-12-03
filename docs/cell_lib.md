@@ -53,7 +53,7 @@ clean, CHECK PASS (both variants). Blocks = non-air blocks of the exported schem
 | tnr s3 | 1091x1072 -> 995x996 | 1,005,186 -> 926,794 (-8%) | 400 -> **359** | 40 -> 28 |
 | SHA-256 s1 | 2304² -> 2128x2112 (-15% area) | wire 2.716M -> 2.633M, reps 178k -> 172k | 839 -> **798** | 35 -> 53 (all repaired) |
 | picorv32 + macro s1 | 1648x1312 -> 1648x1120 (-15%) | wire 879k -> 841k, reps 56k -> 54k | 665 -> **548** | 43 -> 50 |
-| picorv32 + macro s2 | 1648x1312 -> P2X_DIE | P2X_WIRE | 635 -> P2X_PER | 42 -> P2X_HARD |
+| picorv32 + macro s2 | 1648x1312 -> 1648x1120 (-15%) | wire 903k -> 843k, reps 58k -> 54k | 635 -> **531** | 42 -> 57 |
 
 7-design suite (sim-mc, `--anneal`, DRC on): all 7 pass gate level and MCHPRS with both, 0 HARD.
 With cmp: mult4 4,624 -> 3,752 wire blocks and 265 -> 201 repeaters, alu4 2,977 -> 2,924 wire,
