@@ -53,7 +53,7 @@ module sd_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter Q
 
   // ---------------- descriptor queue (shift FIFO)
   reg [31:0] d0s;
-  reg [48:0] q [0:QD-1];
+  (* mem2reg *) reg [48:0] q [0:QD-1];   // flops, not a RAM
   reg [7:0] qcnt;
   wire head_v = qcnt != 0;
   reg run;
@@ -89,10 +89,10 @@ module sd_dma #(parameter N = 4, parameter DW = 8, parameter AW = 5, parameter Q
   reg dl [0:DL-1];
   reg [AW-1:0] dd [0:DL-1];
   reg busy_dl;
-  integer k;
+  integer k, kb;
   always @(*) begin
     busy_dl = 1'b0;
-    for (k = 0; k < DL; k = k + 1) busy_dl = busy_dl | dv[k];
+    for (kb = 0; kb < DL; kb = kb + 1) busy_dl = busy_dl | dv[kb];
   end
   wire busy = state != S_IDLE || head_v || busy_dl;
 
@@ -273,7 +273,7 @@ module sd_rf #(parameter AW = 5, parameter W = 32)
 endmodule
 
 // Weight ROM: 16 sets, synchronous read.
-module sd_wrom #(parameter W = 32, parameter FILE = "w.hex")
+module sd_wrom #(parameter W = 32, parameter FILE = "dma4_w00.hex")  // default: an existing file (yosys reads the unparameterised module too)
   (input clk, input [3:0] a, output reg [W-1:0] q);
   reg [W-1:0] m [0:15];
   initial $readmemh(FILE, m);
