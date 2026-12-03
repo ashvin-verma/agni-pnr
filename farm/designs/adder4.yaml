@@ -1,0 +1,10 @@
+# 7-design suite: anneal placer, small-design path, combinational vectors in MCHPRS (sim-mc)
+design:
+  top: adder4
+  netlist: examples/adder4_synth.json
+place:
+  engine: anneal
+test:
+  kind: settle
+  vectors: examples/adder4.tv
+  settle_ticks: 128

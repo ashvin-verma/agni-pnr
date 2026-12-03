@@ -1,0 +1,10 @@
+# Small demo matrix (minutes): two suite designs plus romseq on gpl seeds 1-2 x two configs.
+baseline: farm/baselines/smoke.json
+seeds: [1, 2]
+configs:
+  - {name: default}
+  - {name: tw8, sets: [place.timing_weight=8]}
+designs:
+  - {name: counter4, config: farm/designs/counter4.yaml, peak_gb: 0.3}
+  - {name: shift8, config: farm/designs/shift8.yaml, peak_gb: 0.3}
+  - {name: romseq, config: farm/designs/romseq.yaml, peak_gb: 0.4}

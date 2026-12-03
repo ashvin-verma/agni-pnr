@@ -1,0 +1,7 @@
+# 32x16 ROM sequencer (93 cells, one ROM tier macro), clocked vectors, full-pin lockstep
+design:
+  top: romseq
+  netlist: examples/rom/romseq_synth.json
+test:
+  kind: vectors
+  vectors: examples/rom/romseq.tv

@@ -1,0 +1,7 @@
+# picorv32 + 256x32 instruction ROM, register file in flops (examples/rom, flow.sh pico_soc)
+design:
+  top: pico_soc
+  netlist: examples/rom/pico_soc_synth.json
+test:
+  kind: vectors
+  vectors: examples/rom/pico_soc.tv

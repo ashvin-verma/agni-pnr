@@ -1,0 +1,10 @@
+# picorv32 + ROM + register-file macro (examples/rom, flow.sh pico_soc_rf)
+design:
+  top: pico_soc
+  netlist: examples/rom/pico_soc_rf_synth.json
+synthesis:
+  memories:
+    regfile: macro
+test:
+  kind: vectors
+  vectors: examples/rom/pico_soc.tv

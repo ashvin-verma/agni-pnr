@@ -1,0 +1,18 @@
+# Nightly corpus: the suite + the large designs on gpl seeds 1-3 (GPU gpl is not
+# reproducible at a fixed seed, so these are judged by QoR envelopes).
+baseline: farm/baselines/full.json
+seeds: [1, 2, 3]
+envelope: {period_pct: 5, wire_blocks_pct: 5, repeaters_pct: 5, wall_pct: 50, rss_pct: 25}
+designs:
+  - {name: xor_gate, config: farm/designs/xor_gate.yaml, peak_gb: 0.3}
+  - {name: counter4, config: farm/designs/counter4.yaml, peak_gb: 0.3}
+  - {name: adder4, config: farm/designs/adder4.yaml, peak_gb: 0.3}
+  - {name: sevenseg, config: farm/designs/sevenseg.yaml, peak_gb: 0.3}
+  - {name: alu4, config: farm/designs/alu4.yaml, peak_gb: 0.3}
+  - {name: shift8, config: farm/designs/shift8.yaml, peak_gb: 0.3}
+  - {name: mult4, config: farm/designs/mult4.yaml, peak_gb: 0.3}
+  - {name: picorv32_macro, config: farm/designs/picorv32_macro.yaml, peak_gb: 1.5}
+  - {name: pico_soc, config: farm/designs/pico_soc.yaml, peak_gb: 2}
+  - {name: pico_soc_rf, config: farm/designs/pico_soc_rf.yaml, peak_gb: 1.5}
+  - {name: serv, config: farm/designs/serv.yaml, peak_gb: 1.2}
+  - {name: sha256, config: farm/designs/sha256.yaml, peak_gb: 2}

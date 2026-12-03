@@ -1,0 +1,7 @@
+# SHA-256 (secworks, seq synthesis). Netlist from the design2 branch (corpus dir).
+design:
+  top: sha256
+  netlist: C:/Users/ashvi/agni-pnr/tmp/corpus/sha256_seq_synth.json
+test:
+  kind: vectors
+  vectors: examples/sha256/sha256.tv
