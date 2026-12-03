@@ -649,7 +649,7 @@ The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules
     bound equals the static one on pico_soc.
   - The measurement decides: VAN.BURN.2, the vanilla rule applied to MCHPRS torch turn-offs. It
     is interpreted engine only.
-  - pico_soc measured max 2 turn-offs per 30 rt; the suite max 4.
+  - pico_soc measured max 3 turn-offs per 30 rt over the full testbench, 0 burnouts; the suite max 4.
   - Redpiler runs print `VAN.BURN.2 not measured ... UNVERIFIED`.
 - **Analog nets:** `(* agni_analog = L *)` on a wire. The router uses no repeater and keeps
   the strength budget to the sink. `RoutingResult.analog` predicts each sink strength. Test:
