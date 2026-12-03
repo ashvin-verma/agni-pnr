@@ -669,3 +669,23 @@ The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules
 - **Analog nets:** `(* agni_analog = L *)` on a wire. The router uses no repeater and keeps
   the strength budget to the sink. `RoutingResult.analog` predicts each sink strength. Test:
   predicted 3, MCHPRS 3.
+
+## DMA-fed systolic array (2026-12-03, branch sa-dma)
+
+Design note, prior-art survey and numbers: `docs/sa_dma.md`. One parameterised file, `examples/rom/sa_dma.v`
+(`sd_dma`: N, DW, AW, QD, TERNARY, PE_RST), top `pico_dma.v`, wrappers `pico_dma4/8` (int8), `pico_tdma4/8`
+(ternary `ts_array` from tsa.v), `pico_tdma8n` (ternary PEs without x/sum reset).
+- **Buffers** = the proven 32x32 2R1W register-file macro (`AGNI_MEM_MACRO=1`): N/4 activation banks (DMA reads
+  a whole vector per cycle on port 1, CPU reads back on port 2) + one result RAM per column (each column
+  writes its own RAM on its own skewed cycle; port 2 reads the old word for accumulate). No reuse of an
+  existing DMA: all surveyed ones are bus-mastering mem-to-mem engines (bus logic we don't need).
+- **MMIO**: DESC0 0x40 {dst, sstride, len, src}, DESC1 0x44 {acc, wsel, dstride} = push, STATUS 0x48
+  {busy, queued, done}, CAPS 0x4C, CTRL 0x50 run; buffer 0x1000, results 0x2000. Strides/addresses mod 2^AW.
+  One vector per cycle across descriptors with the same weights; a weight switch costs 2N bubbles.
+- `pico_prog.py dma|tdma N` writes program, weights and the expected stores from the matrix arithmetic;
+  `run.sh pico_dma4|pico_dma8|pico_tdma8|pico_tdma8n` (RF=1) runs RTL tb, synthesis, netlist-vs-RTL vectors.
+- Results (flow.sh, AGNI_MEM_MACRO=1, full bar): **pico_dma4_rf 900-1049 rt on s1-s3** (17.3k cells, 11 macros,
+  2624², 2.2 GB); pico_dma8_rf s2 1574 rt (47.2k cells, 20 macros, 4352², 80 min / 6.1 GB; s1 had 2 HARD DRC:
+  one wire on a foreign wire, router side); **pico_tdma8n_rf 860 / 928 rt** (16.5k cells, 0.069-0.074 MAC/rt
+  streaming vs 0.0015 CPU-fed). Streaming MAC/rt vs CPU-fed: 24-28x (int8 4x4), 45-49x (ternary 8x8).
+- sa4.v (pico_sa) skews rows 0 and 1 by the same amount; harmless for its sum-everything test, fixed in sa_dma.v.
