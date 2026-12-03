@@ -56,7 +56,7 @@ test:
 | `design` | `top`, `netlist`, `verilog` and `synth_script` (provenance), `clock` |
 | `synthesis` | `dff` (auto / fall / classic / pulse), `cells.xor`, `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
 | `flow` | `large_nets` (the size gate, 500) |
-| `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
+| `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `macro_place` (push / sa: gpl `--macro-place`), `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache`, `rom_mux` (2-D ROM words per row, log2; auto) |
 | `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `lattice` |
 | `signoff` | `engine`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |

@@ -185,7 +185,8 @@ fn target_util() -> Option<f64> {
 }
 
 // Packing efficiency assumed for several macro footprints in the die
-// (`effective_area`): config key `place.macro_pack` (0.5).
+// (`effective_area`): the footprints with spacing fill at most this share.
+// Config key `place.macro_pack` (0.5, was AGNI_MACRO_PACK; docs/macro_placement.md).
 
 /// Row pitch of the standard cells (macros span many rows).
 fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {

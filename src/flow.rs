@@ -190,6 +190,9 @@ fn gpl(c: &config::Config, netlist: &str, dir: &Path, cli: &Cli) -> Result<PathB
     if let Some(w) = c.place.timing_weight {
         cmd.arg("--timing-w").arg(w.to_string());
     }
+    if c.place.macro_place != config::GplMacroPlace::Push {
+        cmd.arg("--macro-place").arg(c.place.macro_place.as_str());
+    }
     cmd.args(&c.place.gpl_args).arg(&prob).arg(&pos);
     let log = std::fs::File::create(dir.join("gpl.log"))?;
     cmd.stdout(log.try_clone()?).stderr(log);

@@ -28,6 +28,7 @@ import numpy as np
 import torch
 
 import fm
+from macro import MacroPlacer
 
 
 def load(path, dev):
@@ -272,6 +273,20 @@ def main():
                     help="stacked layers: placement-STA delay of a layer change")
     ap.add_argument("--fm-tol", type=float, default=0.02,
                     help="stacked layers: allowed padded-mass imbalance between layers")
+    ap.add_argument("--macro-place", choices=["sa", "push"], default="push",
+                    help="two or more tier macros: 'push' (default) = push overlapping footprints apart "
+                         "(the Rust legalizer moves macros that still meet); 'sa' (opt-in) = once placement "
+                         "converges, legalize the macros (abacus_legalize's rules), refine them by annealing "
+                         "over HPWL + timing, pin them and keep placing the standard cells "
+                         "(tools/gpl/macro.py). Opt-in until the cost has a skew term from routed clock "
+                         "arrival (docs/macro_placement.md)")
+    ap.add_argument("--macro-refine-it", type=int, default=300,
+                    help="--macro-place sa: standard-cell iterations after the macros are pinned")
+    ap.add_argument("--macro-sa-moves", type=int, default=0, help="macro SA moves (0 = 800 per macro, >= 4000)")
+    ap.add_argument("--macro-sa-secs", type=float, default=90.0, help="macro SA time budget")
+    ap.add_argument("--macro-hold-w", type=float, default=0.0,
+                    help="macro SA: weight of the clock-skew (hold) proxy, worst macro-to-flop skew beyond "
+                         "16 rt within 6 comb levels (0 = off)")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
     a = ap.parse_args()
@@ -485,7 +500,53 @@ def main():
             if moved_any:
                 p[all_mac] = torch.tensor(q, dtype=p.dtype, device=p.device)
             return moved_any
-    for it in range(a.iters):
+    # macro legalization + refinement (tools/gpl/macro.py): only with two or
+    # more macros, all on the tier (edge macros keep their edge snap)
+    mp_on = a.macro_place == "sa" and len(all_mac) >= 2 and all(i in tier_keep for i in all_mac)
+    mp_fix = None  # pinned macro centres once placed
+    mp_end = None  # last iteration once the macros are pinned
+
+    def place_macros(it):
+        with torch.no_grad():
+            px, pz = pins_xy(pos)
+            org = (pos[all_mac] - half[all_mac]).cpu().double().numpy()
+        mp = MacroPlacer(P, all_mac, W, Z, sx, sz, pitch, log=lambda m: print(m, flush=True))
+        leg = mp.legalize(org[:, 0], org[:, 1])
+        if leg is None:
+            print(f"[gpl] it {it}: macro legalization found no slot; macros left to the Rust legalizer", flush=True)
+            return None
+        X, R = leg
+        disp = np.abs(X - org[:, 0]) + np.abs(R * pitch - org[:, 1])
+        arcs = None
+        if timing is not None:
+            run_sta(True)
+            arcs = (timing.src, timing.dst, timing.w.copy())
+        mp.build_cost(pin_cell.cpu().numpy(), pin_off.cpu().double().numpy(), pin_net.cpu().numpy(), n_nets,
+                      px.cpu().double().numpy(), pz.cpu().double().numpy(), arcs, a.timing_w)
+        if timing is not None and timing.clk_port is not None and a.macro_hold_w > 0:
+            cxy = pos.detach().cpu().double().numpy()
+            mp.build_hold(timing.sc, timing.dc, timing.flop, cxy[:, 0], cxy[:, 1],
+                          (float(px[timing.clk_port]), float(pz[timing.clk_port])), a.macro_hold_w)
+        c0 = mp.total(X, R)
+        h0 = mp._hold_cost(range(len(all_mac)), X.astype(float), (R * pitch).astype(float))
+        X, R = mp.anneal(X, R, seed=a.seed, moves=a.macro_sa_moves or None, budget_s=a.macro_sa_secs)
+        disp2 = np.abs(X - org[:, 0]) + np.abs(R * pitch - org[:, 1])
+        print(f"[gpl] it {it}: {len(all_mac)} macros legalized (mean displacement {disp.mean():.0f}, max "
+              f"{disp.max():.0f}) and annealed (cost {c0:.0f} -> {mp.total(X, R):.0f}, displacement from gpl "
+              f"mean {disp2.mean():.0f}, max {disp2.max():.0f}; skew proxy {h0:.0f} -> "
+              f"{mp._hold_cost(range(len(all_mac)), X.astype(float), (R * pitch).astype(float)):.0f}); pinned", flush=True)
+        cen = np.stack([X + mp.w / 2.0, R * pitch + mp.d / 2.0], 1)
+        return torch.tensor(cen, dtype=pos.dtype, device=pos.device)
+
+    for it in range(a.iters + (a.macro_refine_it if mp_on else 0)):
+        if mp_end is not None and it > mp_end:
+            print(f"[gpl] {a.macro_refine_it} iterations with the macros pinned; stop", flush=True)
+            break
+        if mp_on and mp_fix is None and mp_end is None and it == a.iters:
+            mp_fix = place_macros(it)
+            mp_end = it + a.macro_refine_it
+            if mp_fix is None:
+                break
         if a.timing_w > 0 and it >= 100 and it % 10 == 0:
             T_now, n_crit = run_sta(True)
             if it % a.log_every == 0:
@@ -506,7 +567,9 @@ def main():
                     macro_fix[:, 0] = torch.where(macro_fix[:, 0] - lo < hi - macro_fix[:, 0], lo, hi)
                     print(f"[gpl] it {it}: macros fixed at the die edge, centers {macro_fix.cpu().tolist()}", flush=True)
                 pos[macro_idx] = macro_fix
-            if sep is not None:
+            if mp_fix is not None:
+                pos[all_mac] = mp_fix
+            elif sep is not None:
                 sep(pos, macro_fix is not None)
         o = float(ovf)
         if it % 5 == 0 or True:
@@ -519,12 +582,19 @@ def main():
                 h = float(hpwl(px, pz, pin_net, n_nets))
             print(f"[gpl] it {it:5d}  hpwl {h:12.0f}  ovf {o:.3f}  pin_ovf {pin_ovf:.3f}  "
                   f"lam {lam:.2e}  gamma {gamma:.1f}  t {time.time()-t_start:.1f}s", flush=True)
+        if mp_end is not None:
+            continue
         if it > 100 and o < a.stop_overflow and it % 10 == 0 and (macro_fix is None or it > a.macro_snap_it + 100):
             # require a few more iterations of wl refinement at stable overflow
             stable = getattr(main, "_stable", 0) + 1
             main._stable = stable
             if stable >= 5:
                 print(f"[gpl] overflow {o:.3f} < {a.stop_overflow} at it {it}; stop", flush=True)
+                if mp_on:
+                    mp_fix = place_macros(it)
+                    mp_end = it + a.macro_refine_it
+                    if mp_fix is not None:
+                        continue
                 break
 
     with torch.no_grad():

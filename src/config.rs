@@ -104,6 +104,9 @@ section!(
         seed: u32 = 1,
         /// gpl --timing-w (`flow`); the gpl default is 8 (docs/signoff.md)
         timing_weight: Option<f64> = None,
+        /// gpl macro placement with >= 2 tier macros: push (default) or sa
+        /// (legalize + anneal, docs/macro_placement.md); `flow`
+        macro_place: GplMacroPlace = GplMacroPlace::Push,
         /// extra gpl.py arguments (`flow`)
         gpl_args: Vec<String> = Vec::new(),
         /// reuse a saved positions.json instead of running the placer (`flow`)
@@ -426,6 +429,7 @@ enum_kebab!(CellVariant { Std = "std", Cmp = "cmp" });
 enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
+enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
 enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
