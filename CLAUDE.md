@@ -610,7 +610,31 @@ GPU gpl is not reproducible at a fixed seed, so the earlier s11 538 (scale 0.6, 
   romseq s1 164 rt (31 s), mac s1 316 rt (976², 59 s / 242 MB), **pico_soc s11 815 rt** (2192x2176,
   1506 cycles, the program's 32 stores ending in 123456789; only clk and resetn levers; 462 s / 1.56 GB).
 - Without a ROM nothing changes: picorv32 t11 route-bench hash 3fb4e9c5a5aa49d7 on this branch and on 31042a9.
-- Open: 1-D ROM access grows with depth (column mux next); several macros per design: see "Several macros per design" below.
+- Open: several macros per design: see "Several macros per design" below. The 1-D depth limit is solved by the
+  column-muxed 2-D ROM ("Column-muxed 2-D ROM" below).
+
+## Column-muxed 2-D ROM (2026-12-03, branch rom-2d)
+
+ROMs pick a 2-D organisation per shape; no env needed. Design note and numbers: `docs/mem_rom.md` section 8.
+- **Layout** (`rom::rom`, `RomSpec.mux` = log2 words per row): rows hold M words, columns bit-major (the M
+  columns of a bit adjacent); M mux bands (pitch 4) south of the array, each a select row SELN_j decoded from
+  the low address bits like a word row, and one gate per bit (subtract comparator on the bit line, side fed
+  15 by a repeater reading a hub-powered solid when unselected). M = 1 is the old geometry block for block.
+- The line beside each gate's select solid carries a repeater there: dust next to it made `macro_sta`'s
+  conservative weak-power rule chain every bit's output through the next bit's gate (STA 2x measured).
+  `macro_sta::Graph::critical_path` (and `RUST_LOG=trace` in `rom::sta`, test `rom_sta_path`) prints the path.
+- **Pick** (`pick_mux`): the lowest `est_access` (repeater count on the geometry); STA = estimate + 17-18 and
+  the pick is the STA argmin at 256/1024/4096 words. `AGNI_ROM_MUX=m` forces m (0 = 1-D) for comparisons.
+  Small ROMs stay 1-D (romseq 32x16, mac 64x32, 16x32 weight ROMs).
+- **Proof**: same flow (STA + redpiler spot check per shape at library build, cache key now
+  `rom-v2-{w}x{b}-m{m}-t{tier}`); the spot check adds every column of the last row and of row 0.
+- **Access x32 (STA, redpiler)**: 256 words 126 -> **90** (86, M=4); 1024: 386 -> **150** (146, M=8); 4096:
+  1414 -> **265** (261, M=16). Also 1024x64 190 (M=4), 4096x64 346 (M=8). Blocks/bit 26-31 -> 18-20,
+  footprint 22-25 -> 14-18 blocks²/bit; 4096x32 is 1642 x 1131.
+- `pico_soc1k` (`pico_prog.py 1k`): picorv32 + 1024x32 ROM, code blocks at words 0/300/800/1010, tables at
+  960 and 512+16k; 33 stores, 2026 cycles. Results: E2E_RESULTS
+- Container/composter cell: assessed, not built (column ADC, 7-block analog segments, composter level 7
+  is not stable in vanilla, containers outside the vanilla palette). Next density step: R1x2 (two planes).
 
 ## Several macros per design; systolic array next to picorv32 (2026-12-03, branch multi-macro)
 
