@@ -853,9 +853,8 @@ pub const TIER_D: i32 = 12;
 /// on its own tier under the logic; `edge` keeps the flat body, which gpl
 /// snaps to the nearer west/east die edge.
 pub fn macro_tier() -> i32 {
-    match std::env::var("AGNI_MACRO_PLACE").as_deref() {
-        Ok("edge") => 0,
-        Ok("tier") | Err(_) => TIER_D,
-        Ok(v) => panic!("AGNI_MACRO_PLACE={}: expected tier or edge", v),
+    match crate::config::get().macros.placement {
+        crate::config::MacroPlace::Edge => 0,
+        crate::config::MacroPlace::Tier => TIER_D,
     }
 }

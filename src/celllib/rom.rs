@@ -420,9 +420,12 @@ pub fn spot_check(abits: i32, bits: i32, tier: i32, t: &mem::RfTiming) -> anyhow
 /// cached on disk by shape (`AGNI_MACRO_CACHE` dir, default the temp dir).
 pub fn timing(abits: i32, bits: i32, tier: i32) -> anyhow::Result<mem::RfTiming> {
     let key = format!("rom-v{}-{}x{}-t{}", GEOMETRY_VERSION, 1 << abits, bits, tier);
-    let dir = std::env::var("AGNI_MACRO_CACHE")
+    let dir = crate::config::get()
+        .macros
+        .cache
+        .as_ref()
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("agni_macro_cache"));
+        .unwrap_or_else(|| std::env::temp_dir().join("agni_macro_cache"));
     let file = dir.join(format!("{}.txt", key));
     if let Ok(s) = std::fs::read_to_string(&file) {
         let v: Vec<i32> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
