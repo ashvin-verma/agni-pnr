@@ -106,3 +106,5 @@ violations, lockstep clean, CHECK PASS. Logs in `tmp/mm/` of the branch worktree
   2496-block die); the array's own reg2reg is not the limit. The high time (110-134) comes from hold.
 - The array is fed by the CPU (one vector per store, about 10 CPU cycles each), so it is far from
   its 1 vector/cycle throughput; a DMA or a vector buffer is stage 3 work.
+  Done on branch sa-dma (docs/sa_dma.md): a DMA streams an activation buffer at 1 vector/cycle.
+  sa4.v's input skew also gives rows 0 and 1 the same delay (see sa_dma.md section 2).
