@@ -319,6 +319,7 @@ fn command_name(cli: &Cli) -> String {
         Some(Commands::Flow(_)) => "flow",
         Some(Commands::Farm(_)) => "farm",
         Some(Commands::Config { .. }) => "config",
+        Some(Commands::ExportVanilla { .. }) => "export-vanilla",
         Some(Commands::Test { .. }) => "test",
     };
     s.to_string()
