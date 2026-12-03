@@ -29,10 +29,15 @@ run mult4     mult4_synth.json          mult4.tv     --anneal
 
 # CPU-style bus model inside MCHPRS (tiny picorv32-interface design)
 for be in redpiler interp; do
-  out=$(RUST_LOG=error $BIN sim-cpu-mc -n examples/tinycpu_seq_synth.json --sta --cycles 80 --reset-cycles 4 --compare-gate-level --backend $be 2>&1)
-  echo "tinycpu [$be] sim-cpu-mc STA period exit=$?: $(echo "$out" | grep -E 'clock:|ran |compare|CHECK' | tr '
+  out=$(RUST_LOG=error $BIN sim-cpu-mc -n examples/tinycpu_seq_synth.json --sta --cycles 80 --reset-cycles 4 --compare-gate-level --lockstep 0 --backend $be 2>&1)
+  echo "tinycpu [$be] sim-cpu-mc STA period exit=$?: $(echo "$out" | grep -E 'clock:|ran |compare|at-speed state|lockstep:|CHECK' | tr '
 ' ' ')"
 done
 out=$(RUST_LOG=error $BIN sim-cpu-mc -n examples/tinycpu_seq_synth.json --period-rt 60 --apply-delay-rt 36 --cycles 80 --reset-cycles 4 --compare-gate-level 2>&1)
 echo "tinycpu too-short period=60 exit=$? (must be 1): $(echo "$out" | grep -E 'ran |FIRST|CHECK' | tr '
+' ' ')"
+# two-speed sign-off (docs/signoff.md): the at-speed state check alone must catch a too-short period
+# (the every-pin run is at the settled period, so it cannot be what fails here)
+out=$(RUST_LOG=error $BIN sim-cpu-mc -n examples/tinycpu_seq_synth.json --period-rt 87 --cycles 80 --reset-cycles 4 --lockstep 0 2>&1)
+echo "tinycpu at-speed too-short period=87 exit=$? (must be 1): $(echo "$out" | grep -E 'at-speed state|^RUN|CHECK' | tr '
 ' ' ')"
