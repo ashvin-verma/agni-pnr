@@ -686,6 +686,8 @@ Design note, prior-art survey and numbers: `docs/sa_dma.md`. One parameterised f
   `run.sh pico_dma4|pico_dma8|pico_tdma8|pico_tdma8n` (RF=1) runs RTL tb, synthesis, netlist-vs-RTL vectors.
 - Results (flow.sh, AGNI_MEM_MACRO=1, full bar): **pico_dma4_rf 900-1049 rt on s1-s3** (17.3k cells, 11 macros,
   2624², 2.2 GB); pico_dma8_rf s2 1574 rt (47.2k cells, 20 macros, 4352², 80 min / 6.1 GB; s1 had 2 HARD DRC:
-  one wire on a foreign wire, router side); pico_tdma8_rf 924 / 1043 rt (18.2k cells); **pico_tdma8n_rf 860 / 928 rt** (16.5k cells, no PE x/sum
+  a routed wire on dff_fall's top-layer clock dust (4,1,3), fixed on branch router-short: no routed wire directly on a
+  cell block; s1 now 1516 rt / 59 min / 6.2 GB, and 1508 rt on the old s1 placement, full bar); pico_tdma8_rf 924 / 1043 rt (18.2k cells); **pico_tdma8n_rf 860 / 928 rt** (16.5k cells, no PE x/sum
   reset; 0.069-0.074 MAC/rt streaming vs 0.0015 CPU-fed). Streaming MAC/rt vs CPU-fed: 24-28x (int8 4x4), 45-49x (ternary 8x8).
-- sa4.v (pico_sa) skews rows 0 and 1 by the same amount; harmless for its sum-everything test, fixed in sa_dma.v.
+- sa4.v (pico_sa) skewed rows 0 and 1 by the same amount (fixed on router-short: i + 1 registers per row, as sa_dma.v;
+  `sa4_tb.v` checks the accumulators cycle by cycle, run by `run.sh pico_sa`). pico_sa_rf s1 816 rt after the fix (15,919 cells).
