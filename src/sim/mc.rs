@@ -1215,6 +1215,9 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
         placement_init: None,
         refine_temp: 0.5,
         drc: false,
+        config: Vec::new(),
+        sets: Vec::new(),
+        run_dir: None,
     };
     let rc = crate::router::RouterConfig {
         routing_layers: 8,
