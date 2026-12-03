@@ -52,8 +52,9 @@ impl Micro {
         self.put(q, STONE, origin, KEY_NONE);
     }
     /// celllib cell `ty` at `at` as cell index `ci`; `nets` binds ports
+    /// (the classic cells: these ground-truth cases were drawn for them)
     fn cell(&mut self, ty: &str, at: Pos3, ci: usize, nets: &[(&str, u32)]) {
-        let lib = CellLibrary::new();
+        let lib = CellLibrary::with_alternates(false, false);
         let def = lib.get(ty).unwrap();
         for b in &def.blocks {
             self.put(at + b.pos, &b.block, o_cell(ci), KEY_NONE);
@@ -669,7 +670,9 @@ fn gt_pin_bend() {
 /// At 2 the pin wire is "on" but the gate internals starve.
 #[test]
 fn gt_strength_xor() {
-    let lib = CellLibrary::new();
+    // the classic XOR (synthesis.cells.xor: std); the comparator XOR's
+    // pin minimums are swept in sim/mc_cmp_tests.rs
+    let lib = CellLibrary::with_alternates(false, false);
     let def = lib.get("$_XOR_").unwrap();
     let a = def.ports.iter().find(|q| q.name == "A").unwrap();
     let yp = def.ports.iter().find(|q| q.name == "Y").unwrap();

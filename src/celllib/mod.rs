@@ -134,8 +134,9 @@ pub struct CellLibrary {
 }
 
 impl CellLibrary {
-    /// Default library; comparator-based alternates are selected by env
-    /// (AGNI_CELL_XOR=cmp, AGNI_CELL_MUX=cmp), otherwise the classic cells.
+    /// Default library from `synthesis.cells` / `synthesis.dff`: the
+    /// comparator XOR by default (`synthesis.cells.xor: std` selects the
+    /// classic XOR), the classic MUX unless `synthesis.cells.mux: cmp`.
     pub fn new() -> Self {
         use crate::config::{CellVariant, DffMode};
         let s = &crate::config::get().synthesis;
@@ -920,7 +921,12 @@ mod strength_tests {
     /// values from the block layouts.
     #[test]
     fn port_strength_model() {
-        let lib = CellLibrary::new();
+        // the classic cells (the default XOR is the comparator cell since
+        // 2026-12-03: its model is checked in sim/mc_cmp_tests.rs)
+        let lib = CellLibrary::with_alternates(false, false);
+        let (dx, cx) = (&CellLibrary::new().cells["$_XOR_"], &CellLibrary::with_alternates(true, false).cells["$_XOR_"]);
+        assert_eq!((dx.width, dx.depth), (cx.width, cx.depth), "default XOR = comparator XOR");
+        assert_ne!((dx.width, dx.depth), (lib.cells["$_XOR_"].width, lib.cells["$_XOR_"].depth));
         let port = |cell: &str, name: &str| -> CellPort {
             lib.get(cell)
                 .unwrap()

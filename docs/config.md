@@ -54,7 +54,7 @@ test:
 | section | contents |
 |---|---|
 | `design` | `top`, `netlist`, `verilog` and `synth_script` (provenance), `clock` |
-| `synthesis` | `dff` (auto / fall / classic / pulse), `cells.xor`, `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
+| `synthesis` | `dff` (auto / fall / classic / pulse), `cells.xor` (cmp = comparator XOR, default since 2026-12-03 / std = classic), `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
 | `flow` | `large_nets` (the size gate, 500) |
 | `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `macro_place` (push / sa: gpl `--macro-place`), `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache`, `rom_mux` (2-D ROM words per row, log2; auto) |

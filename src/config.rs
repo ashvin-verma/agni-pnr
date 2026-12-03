@@ -76,7 +76,9 @@ section!(
 );
 
 section!(CellAlts {
-    xor: CellVariant = CellVariant::Std,
+    /// cmp (comparator XOR, 7x7; default since 2026-12-03, docs/cell_lib.md)
+    /// or std (the classic 7x18 XOR). AGNI_CELL_XOR=std
+    xor: CellVariant = CellVariant::Cmp,
     mux: CellVariant = CellVariant::Std,
 });
 

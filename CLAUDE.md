@@ -779,7 +779,9 @@ Design note, prior-art survey and numbers: `docs/sa_dma.md`. One parameterised f
 
 Details, tables and the MCHPRS proofs: `docs/cell_lib.md`.
 
-- **Comparator XOR (`AGNI_CELL_XOR=cmp`, 7x7 instead of 7x18).**
+- **Comparator XOR (7x7 instead of 7x18): the DEFAULT since the integration of 2026-12-03**
+  (`synthesis.cells.xor: cmp`; `synthesis.cells.xor: std` / `AGNI_CELL_XOR=std` selects the classic
+  cell; results before/after in `docs/integration_2026-12-03.md`).
   - Bug fixed: the exporter left the cell's comparators on air, giving 586 HARD SUP.1 on hw1.
     `assemble_layout` now puts a support under cell comparators. DRC PIN.2 exempts supports
     under a cell's own blocks.
