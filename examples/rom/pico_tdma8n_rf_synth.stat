@@ -1,0 +1,24 @@
+
+13. Printing statistics.
+
+=== pico_tdma8n ===
+
+        +----------Local Count, excluding submodules.
+        | 
+    14476 wires
+    22878 wire bits
+     1189 public wires
+     9591 public wire bits
+        5 ports
+       43 port bits
+    16531 cells
+     3874   $_AND_
+     2510   $_DFF_P_
+      810   $_MUX_
+     5351   $_NAND_
+      412   $_NOR_
+      130   $_NOT_
+     1178   $_OR_
+     2246   $_XOR_
+       20   $mem_v2
+
