@@ -189,6 +189,119 @@ def expected(table):
     return out
 
 
+# ---- pico_soc1k (1024-word ROM: code and data spread over the whole ROM)
+
+ROM1K_WORDS = 1024
+
+
+def program_1k():
+    """pico_soc's program, with its blocks spread over a 1024-word ROM (code
+    at words 0, 300, 800 and 1010, jumping between them; the table at word
+    960) plus a strided table walk (16 words at 512 + 16k) summed into one
+    extra store before the pass marker."""
+    a = Asm()
+    T = 960
+    table = [0x01234567, 0x89ABCDEF, 0x0F1E2D3C, 0x4B5A6978, 7, 1000, 0xFFFFFFFF, 0x80000000]
+    t2 = [(0x9E3779B9 * (k + 1)) & 0xFFFFFFFF for k in range(16)]
+
+    def org(word):
+        assert len(a.code) <= word, (len(a.code), word)
+        a.code += [0] * (word - len(a.code))
+
+    a.li(1, MMIO)
+    a.li(2, 4 * T)
+    a.addi(3, 2, 4 * len(table))
+    a.addi(4, 0, 0)
+    a.addi(5, 0, 0)
+    a.label("sum")
+    a.lw(6, 2, 0)
+    a.add(4, 4, 6)
+    a.slli(7, 5, 3)
+    a.srli(8, 5, 29)
+    a.xor(5, 7, 8)
+    a.xor(5, 5, 6)
+    a.sw(4, 1, 0)
+    a.addi(2, 2, 4)
+    a.bne(2, 3, "sum")
+    a.sw(5, 1, 0)
+    a.jal(0, "b")
+    org(300)
+    a.label("b")
+    a.li(2, 4 * T)
+    a.addi(9, 0, 0)
+    a.addi(10, 0, 0)
+    a.label("bytes")
+    a.lbu(6, 2, 0)
+    a.add(9, 9, 6)
+    a.addi(2, 2, 1)
+    a.addi(10, 10, 1)
+    a.addi(11, 0, 12)
+    a.bne(10, 11, "bytes")
+    a.sw(9, 1, 0)
+    a.jal(0, "c")
+    org(800)
+    a.label("c")
+    a.addi(12, 0, 0)
+    a.addi(13, 0, 1)
+    a.addi(14, 0, 20)
+    a.label("fib")
+    a.add(15, 12, 13)
+    a.addi(12, 13, 0)
+    a.addi(13, 15, 0)
+    a.sw(12, 1, 0)
+    a.addi(14, 14, -1)
+    a.bne(14, 0, "fib")
+    a.sub(16, 12, 4)
+    a.sltu(17, 4, 12)
+    a.add(16, 16, 17)
+    a.sw(16, 1, 0)
+    # strided walk: 16 words at 512 + 16k
+    a.li(2, 4 * 512)
+    a.addi(3, 0, 16)
+    a.addi(19, 0, 0)
+    a.label("walk")
+    a.lw(6, 2, 0)
+    a.xor(19, 19, 6)
+    a.add(19, 19, 3)
+    a.addi(2, 2, 64)
+    a.addi(3, 3, -1)
+    a.bne(3, 0, "walk")
+    a.sw(19, 1, 0)
+    a.jal(0, "d")
+    org(1010)
+    a.label("d")
+    a.li(18, 123456789)
+    a.sw(18, 1, 0)
+    a.label("spin")
+    a.jal(0, "spin")
+    a.link()
+    img = list(a.code)
+    assert len(img) <= ROM1K_WORDS
+    img += [0] * (ROM1K_WORDS - len(img))
+    for k, v in enumerate(table):
+        assert img[T + k] == 0
+        img[T + k] = v
+    for k, v in enumerate(t2):
+        assert img[512 + 16 * k] == 0
+        img[512 + 16 * k] = v
+    m = 0xFFFFFFFF
+    exp = expected(table)
+    acc = 0
+    for k, v in enumerate(t2):
+        acc = ((acc ^ v) + (16 - k)) & m
+    exp.insert(len(exp) - 1, acc)
+    return img, exp
+
+
+def write_1k():
+    img, exp = program_1k()
+    with open("pico_soc1k.hex", "w") as f:
+        f.write("\n".join("%08x" % w for w in img) + "\n")
+    with open("pico_soc1k.exp", "w") as f:
+        f.write("\n".join("%08x" % v for v in exp) + "\n")
+    print("pico_soc1k.hex: %d words, %d expected stores" % (len(img), len(exp)))
+
+
 # ---- pico_sa (picorv32 + 4x4 systolic MAC array, pico_sa.v / sa4.v)
 
 SA_SETS = 16  # weight sets per row ROM (16 x 32)
@@ -492,6 +605,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1:] == ["sa"]:
         write_sa()
+        sys.exit(0)
+    if sys.argv[1:] == ["1k"]:
+        write_1k()
         sys.exit(0)
     img, table = program()
     with open("pico_soc.hex", "w") as f:
