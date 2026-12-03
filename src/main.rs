@@ -889,6 +889,16 @@ fn run_sim_mc(
     }
 
     println!("{}/{} passed (in MCHPRS)", passed, total);
+    if sim::mc::vanilla_parity() {
+        let races = mc.races();
+        println!("{} tick-order races (parity mode)", races.len());
+        for r in races.iter().take(20) {
+            println!("  race at game tick {} ({:?}): {:?}", r.game_tick, r.priority, r.positions);
+        }
+        if !races.is_empty() {
+            std::process::exit(1);
+        }
+    }
     if passed < total {
         std::process::exit(1);
     }

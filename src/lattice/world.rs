@@ -49,7 +49,7 @@ impl LatWorld {
         let cx = (max.0 + off.0 + 8) / 16 + 1;
         let cy = (max.1 + off.1 + 8) / 16 + 1;
         let cz = (max.2 + off.2 + 8) / 16 + 1;
-        LatWorld { w: TestWorld::new(cx, cy, cz), off, placed: vec![] }
+        LatWorld { w: crate::sim::mc::new_world(cx, cy, cz), off, placed: vec![] }
     }
     pub fn bp(&self, p: P3) -> BlockPos {
         BlockPos::new(p.0 + self.off.0, p.1 + self.off.1, p.2 + self.off.2)
@@ -78,18 +78,11 @@ impl LatWorld {
         self.settle(800);
     }
     pub fn tick(&mut self) {
-        self.w.to_be_ticked.sort_by_key(|e| (e.ticks_left, e.tick_priority));
-        for e in &mut self.w.to_be_ticked {
-            e.ticks_left = e.ticks_left.saturating_sub(1);
-        }
-        while self.w.to_be_ticked.first().map_or(1, |e| e.ticks_left) == 0 {
-            let e = self.w.to_be_ticked.remove(0);
-            mchprs_redstone::tick(self.w.get_block(e.pos), &mut self.w, e.pos);
-        }
+        mchprs_redstone::tick_world(&mut self.w);
     }
     pub fn settle(&mut self, max: u32) -> u32 {
         for t in 0..max {
-            if self.w.to_be_ticked.is_empty() {
+            if !crate::sim::mc::has_pending(&self.w) {
                 return t;
             }
             self.tick();
