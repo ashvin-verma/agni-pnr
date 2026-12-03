@@ -11,6 +11,8 @@ pub mod macro_sta;
 mod mem_tests;
 #[cfg(test)]
 mod rom_tests;
+#[cfg(test)]
+mod primitives_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
