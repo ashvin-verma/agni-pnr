@@ -37,6 +37,24 @@ struct YosysCell {
 #[derive(Deserialize)]
 struct YosysNetname {
     bits: Vec<serde_json::Value>,
+    #[serde(default)]
+    attributes: HashMap<String, serde_json::Value>,
+}
+
+/// `agni_analog` attribute value -> dust budget. Yosys writes integer
+/// attributes as 32-char binary strings; also accept decimal or a bare flag.
+fn analog_budget(v: &serde_json::Value) -> i32 {
+    let d = super::ANALOG_DEFAULT_MAX_LEN;
+    let n = match v {
+        serde_json::Value::Number(n) => n.as_i64().unwrap_or(d as i64),
+        serde_json::Value::String(s) if s.len() == 32 && s.chars().all(|c| c == '0' || c == '1') => {
+            i64::from_str_radix(s, 2).unwrap_or(d as i64)
+        }
+        serde_json::Value::String(s) => s.trim().parse().unwrap_or(d as i64),
+        _ => d as i64,
+    };
+    // 1 = bare flag (`(* agni_analog *)`): the default budget
+    if n <= 1 { d } else { (n as i32).min(d) }
 }
 
 fn bit_to_net_id(bit: &serde_json::Value) -> Option<NetId> {
@@ -141,10 +159,15 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
 
     // build net name lookup from netnames section
     let mut net_names: HashMap<NetId, String> = HashMap::new();
+    let mut analog_nets: HashMap<NetId, super::AnalogSpec> = HashMap::new();
     for (name, nn) in &module.netnames {
+        let analog = nn.attributes.get("agni_analog").map(analog_budget);
         for bit in &nn.bits {
             if let Some(nid) = bit_to_net_id(bit) {
                 net_names.insert(nid, name.clone());
+                if let (Some(max_len), true) = (analog, matches!(bit, serde_json::Value::Number(_))) {
+                    analog_nets.insert(nid, super::AnalogSpec { max_len });
+                }
             }
         }
     }
@@ -205,6 +228,7 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
         cells,
         nets,
         ports,
+        analog_nets,
     })
 }
 

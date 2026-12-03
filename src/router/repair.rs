@@ -1089,6 +1089,7 @@ fn net_arrivals(net: NetId, paths: &[RoutedPath]) -> HashMap<Pos3, i32> {
         repeaters: paths.iter().flat_map(|p| p.repeaters.iter().cloned()).collect(),
         stats: RoutingStats::default(),
         violations: Vec::new(),
+        analog: Vec::new(),
     };
     crate::sim::clocked::net_cell_arrivals(&rt).remove(&net).unwrap_or_default()
 }

@@ -132,6 +132,8 @@ impl Micro {
             inputs,
             outputs: HashMap::from([("y".to_string(), w(probe))]),
             clock_pins: Vec::new(),
+            now: 0,
+            burn: Default::default(),
         };
         sim.settle(300);
         let off = sim.read_output("y").unwrap();
@@ -308,6 +310,8 @@ fn gt_support_mchprs_insensitive() {
         inputs: HashMap::from([("a".to_string(), w(p(0, 1, 0)))]),
         outputs: HashMap::from([("y".to_string(), w(p(4, 1, 0)))]),
         clock_pins: Vec::new(),
+        now: 0,
+        burn: Default::default(),
     };
     sim.set_input("a", true).unwrap();
     sim.settle(100);

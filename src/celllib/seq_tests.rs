@@ -45,7 +45,7 @@ fn def_sim(def: &CellDef) -> McSim {
         let p = BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y, origin.z + bp.pos.z);
         mchprs_redstone::update(world.get_block(p), &mut world, p);
     }
-    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new() };
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new(), now: 0, burn: Default::default() };
     sim.settle(64);
     sim
 }

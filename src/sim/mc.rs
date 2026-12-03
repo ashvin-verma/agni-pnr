@@ -234,10 +234,42 @@ pub struct McSim {
     pub(crate) inputs: HashMap<String, BlockPos>,
     pub(crate) outputs: HashMap<String, BlockPos>,
     pub(crate) clock_pins: Vec<BlockPos>,
+    /// redstone ticks run so far (`tick`)
+    pub now: u64,
+    /// vanilla torch-burnout rule applied to every torch turn-off
+    pub burn: crate::sim::burnout::TorchMonitor,
 }
 
 impl McSim {
+    /// Load a schem for simulation. Default (vanilla rules on, see
+    /// `crate::drc::vanilla_rules`): settle the export in MCHPRS, write the
+    /// settled vanilla deliverable next to it (`<stem>.vanilla.schem`), and
+    /// simulate THAT, loaded the way vanilla pastes it (no priming). So
+    /// sign-off covers exactly what goes into vanilla. `AGNI_VANILLA=0`
+    /// (experiments only): the old harness-primed load of the raw export.
     pub fn load(schem_path: &Path) -> Result<Self> {
+        if !crate::drc::vanilla_rules() {
+            return Self::load_primed(schem_path);
+        }
+        let v = schem_path.with_extension("vanilla.schem");
+        settle_to_vanilla(schem_path, &v, 100_000)?;
+        Self::load_unprimed(&v)
+    }
+
+    /// Harness-primed load of a raw export (MCHPRS-only: every block gets
+    /// an update after the paste, which vanilla never does).
+    pub fn load_primed(schem_path: &Path) -> Result<Self> {
+        Self::load_opts(schem_path, true)
+    }
+
+    /// Load without the priming pass: what a vanilla WorldEdit paste gives
+    /// (no block re-evaluates until a neighbour changes). Only a settled
+    /// export (`export-vanilla`) behaves correctly this way.
+    pub fn load_unprimed(schem_path: &Path) -> Result<Self> {
+        Self::load_opts(schem_path, false)
+    }
+
+    fn load_opts(schem_path: &Path, prime: bool) -> Result<Self> {
         let sidecar_path = schem_path.with_extension("ports.json");
         let sidecar: PortsSidecar = serde_json::from_str(
             &std::fs::read_to_string(&sidecar_path)
@@ -281,13 +313,15 @@ impl McSim {
             inputs,
             outputs,
             clock_pins,
+            now: 0,
+            burn: Default::default(),
         };
 
         // sanity: every port position must hold a wire after paste — if
         // not, the sidecar and the block data disagree about origins
         for (name, &pos) in sim.inputs.iter().chain(sim.outputs.iter()) {
             let b = sim.world.get_block(pos);
-            if !matches!(b, Block::RedstoneWire(_)) {
+            if !matches!(b, Block::RedstoneWire(_) | Block::Lever { .. }) {
                 log::warn!("port '{}' at {:?} is {:?}, expected wire", name, pos, b);
             }
         }
@@ -309,6 +343,9 @@ impl McSim {
         // prime the whole pasted region: pasted block states are
         // internally inconsistent (torches lit, wires at 0) and MCHPRS
         // only recomputes on neighbor updates
+        if !prime {
+            return Ok(sim);
+        }
         let x1 = PASTE_ORIGIN.0 + clipboard.size_x as i32;
         let y1 = PASTE_ORIGIN.1 + clipboard.size_y as i32;
         let z1 = PASTE_ORIGIN.2 + clipboard.size_z as i32;
@@ -324,8 +361,54 @@ impl McSim {
             }
         }
         sim.settle(256);
+        // the priming above is MCHPRS-only (vanilla does not re-evaluate a
+        // pasted region); count its turn-offs apart from the run's
+        if sim.burn.offs > 0 {
+            log::info!("{}", sim.burn.line("load priming, harness only"));
+        }
+        sim.burn = Default::default();
 
         Ok(sim)
+    }
+
+    /// Every non-air block of the world box `size` (schem-relative, from
+    /// PASTE_ORIGIN) as a full block-state string, plus comparator outputs.
+    /// After `load` (prime + settle) this is a settled, self-consistent
+    /// state: what a vanilla paste needs, since vanilla never re-evaluates a
+    /// pasted region by itself.
+    pub fn dump_settled(&self, size: (i32, i32, i32)) -> (HashMap<crate::celllib::Pos3, String>, Vec<(crate::celllib::Pos3, u8)>) {
+        use mchprs_blocks::block_entities::BlockEntity;
+        let mut map = HashMap::new();
+        let mut cmps = Vec::new();
+        for y in 0..size.1 {
+            for z in 0..size.2 {
+                for x in 0..size.0 {
+                    let pos = BlockPos::new(x + PASTE_ORIGIN.0, y + PASTE_ORIGIN.1, z + PASTE_ORIGIN.2);
+                    let b = self.world.get_block(pos);
+                    if matches!(b, Block::Air {}) {
+                        continue;
+                    }
+                    let mut props: Vec<(&str, String)> = b.properties().into_iter().collect();
+                    props.sort();
+                    let name = if props.is_empty() {
+                        b.get_name().to_string()
+                    } else {
+                        let kv: Vec<String> = props.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+                        format!("{}[{}]", b.get_name(), kv.join(","))
+                    };
+                    let p = crate::celllib::Pos3::new(x, y, z);
+                    if let Block::Comparator(_) = b {
+                        let out = match self.world.get_block_entity(pos) {
+                            Some(BlockEntity::Comparator { output_strength }) => *output_strength,
+                            _ => 0,
+                        };
+                        cmps.push((p, out));
+                    }
+                    map.insert(p, name);
+                }
+            }
+        }
+        (map, cmps)
     }
 
     /// A world holding one block list (e.g. a generated macro on its own)
@@ -368,7 +451,7 @@ impl McSim {
             let p = at(b.pos);
             mchprs_redstone::update(world.get_block(p), &mut world, p);
         }
-        let mut sim = Self { world, inputs, outputs, clock_pins: Vec::new() };
+        let mut sim = Self { world, inputs, outputs, clock_pins: Vec::new(), now: 0, burn: Default::default() };
         sim.settle(4000);
         Ok(sim)
     }
@@ -390,8 +473,17 @@ impl McSim {
             == 0
         {
             let entry = self.world.to_be_ticked.remove(0);
-            mchprs_redstone::tick(self.world.get_block(entry.pos), &mut self.world, entry.pos);
+            let before = self.world.get_block(entry.pos);
+            mchprs_redstone::tick(before, &mut self.world, entry.pos);
+            if let Block::RedstoneTorch { lit: true } | Block::RedstoneWallTorch { lit: true, .. } = before {
+                if let Block::RedstoneTorch { lit: false } | Block::RedstoneWallTorch { lit: false, .. } =
+                    self.world.get_block(entry.pos)
+                {
+                    self.burn.off((entry.pos.x, entry.pos.y, entry.pos.z), self.now);
+                }
+            }
         }
+        self.now += 1;
     }
 
     /// Tick until no pending scheduled ticks remain, up to `max` ticks.
@@ -650,6 +742,8 @@ mod tests {
                 inputs: in_map,
                 outputs: out_map,
                 clock_pins: Vec::new(),
+                now: 0,
+                burn: Default::default(),
             };
             sim.settle(64);
 
@@ -696,6 +790,8 @@ mod tests {
             inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
             outputs: HashMap::from([("y".to_string(), BlockPos::new(0, 1, 3))]),
             clock_pins: Vec::new(),
+            now: 0,
+            burn: Default::default(),
         };
         sim.settle(32);
         sim.set_input("a", true).unwrap();
@@ -891,6 +987,8 @@ mod tests {
             inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
             outputs: HashMap::from([("y".to_string(), BlockPos::new(4, 1, 0))]),
             clock_pins: Vec::new(),
+            now: 0,
+            burn: Default::default(),
         };
         sim.settle(16);
         assert_eq!(sim.read_output("y").unwrap(), 0);
@@ -934,6 +1032,8 @@ fn probe_double_inverter() {
         inputs: HashMap::from([("a".to_string(), BlockPos::new(0, 1, 0))]),
         outputs: HashMap::from([("y".to_string(), BlockPos::new(0, 1, 7))]),
         clock_pins: Vec::new(),
+        now: 0,
+        burn: Default::default(),
     };
     sim.settle(64);
     for z in 0..8 { println!("OFF z={}: {:?}", z, sim.world.get_block(BlockPos::new(0,1,z))); }
@@ -973,7 +1073,7 @@ fn gate_dff() {
         let p = BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y, origin.z + bp.pos.z);
         mchprs_redstone::update(world.get_block(p), &mut world, p);
     }
-    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new() };
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new(), now: 0, burn: Default::default() };
     sim.settle(64);
 
     let q = |s: &McSim| s.read_output("Q").unwrap() > 0;
@@ -1529,4 +1629,21 @@ fn diff_electrical(synth_json_path: &str, tv_path: &str) {
 #[cfg(test)]
 mod cmp_tests {
     include!("mc_cmp_tests.rs");
+}
+
+/// Settle a raw export in MCHPRS (primed) and write every block state, the
+/// comparator outputs and the ports sidecar as a schem that is correct when
+/// pasted with no updates (vanilla). Returns (size, blocks, comparators).
+pub fn settle_to_vanilla(raw: &Path, out: &Path, settle_ticks: u32) -> Result<((i32, i32, i32), usize, usize)> {
+    let clip = mchprs_schematic::load_schematic(raw).context(format!("failed to load {}", raw.display()))?;
+    let size = (clip.size_x as i32, clip.size_y as i32, clip.size_z as i32);
+    drop(clip);
+    let mut mc = McSim::load_primed(raw)?;
+    mc.settle(settle_ticks);
+    anyhow::ensure!(mc.world.to_be_ticked.is_empty(), "{} did not settle in {} ticks", raw.display(), settle_ticks);
+    let (map, cmps) = mc.dump_settled(size);
+    drop(mc);
+    crate::export::write_schem_full(out, &map, &cmps)?;
+    std::fs::copy(raw.with_extension("ports.json"), out.with_extension("ports.json"))?;
+    Ok((size, map.len(), cmps.len()))
 }

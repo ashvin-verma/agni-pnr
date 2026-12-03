@@ -153,6 +153,23 @@ enum Commands {
         fault_out: Option<PathBuf>,
     },
     /// Run test vectors against the design inside MCHPRS (ground truth)
+    /// Place, route and write a VANILLA-ready .schem: input pads as levers,
+    /// every block in its settled state (MCHPRS-primed, comparator outputs
+    /// as block entities), plus a forceload .mcfunction for the chunks
+    ExportVanilla {
+        /// Yosys JSON netlist
+        #[arg(short, long)]
+        netlist: PathBuf,
+        /// Output .schem (also writes <out>.forceload.mcfunction)
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Use simulated annealing placer
+        #[arg(long)]
+        anneal: bool,
+        /// Max ticks to settle the primed world
+        #[arg(long, default_value = "100000")]
+        settle_ticks: u32,
+    },
     SimMc {
         /// Yosys JSON netlist
         #[arg(short, long)]
@@ -282,6 +299,10 @@ fn main() -> Result<()> {
                 ..cli
             };
             run_sim_mc(&netlist, &testbench, settle_ticks, &cli)
+        }
+        Some(Commands::ExportVanilla { netlist, out, anneal, settle_ticks }) => {
+            let cli = Cli { anneal, command: None, netlist: None, ..cli };
+            run_export_vanilla(&netlist, &out, settle_ticks, &cli)
         }
         Some(Commands::SimMcClocked(a)) => {
             let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
@@ -589,6 +610,11 @@ fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli
 
     export::export_schem(output, &nl, &celllib, &placement, &routing)?;
     println!("wrote {}", output.display());
+    if drc::vanilla_rules() {
+        let v = output.with_extension("vanilla.schem");
+        let (size, n, c) = write_settled(&nl, &celllib, &placement, &routing, &v, 100_000)?;
+        println!("AGNI_VANILLA=1: wrote settled {} ({}x{}x{}, {} blocks, {} comparators)", v.display(), size.0, size.1, size.2, n, c);
+    }
 
     if !placement.probe_positions.is_empty() {
         println!("probes:");
@@ -795,6 +821,62 @@ fn run_sim_cpu(
     }
 }
 
+/// Settled vanilla schem (+ ports sidecar): export, load primed in MCHPRS,
+/// settle, dump every block state. Returns (size, blocks, comparators).
+pub(crate) fn write_settled(
+    nl: &netlist::Netlist,
+    celllib: &celllib::CellLibrary,
+    placement: &placer::Placement,
+    routing: &router::RoutingResult,
+    out: &std::path::Path,
+    settle_ticks: u32,
+) -> Result<((i32, i32, i32), usize, usize)> {
+    let raw = out.with_extension("raw.schem");
+    export::export_schem(&raw, nl, celllib, placement, routing)?;
+    sim::mc::settle_to_vanilla(&raw, out, settle_ticks)
+}
+
+/// `export-vanilla`: see the subcommand doc. All inputs are levers at 0.
+fn run_export_vanilla(netlist_path: &std::path::Path, out: &std::path::Path, settle_ticks: u32, cli: &Cli) -> Result<()> {
+    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let celllib = celllib::CellLibrary::for_netlist(&nl);
+    let (placement, routing) = do_pnr(&nl, cli)?;
+    let rep = drc::run_flow(&nl, &celllib, &placement, &routing);
+    print!("{}", rep.summary());
+    let hard = rep.hard();
+    anyhow::ensure!(routing.stats.failed_nets == 0, "{} nets failed to route", routing.stats.failed_nets);
+    if hard > 0 {
+        println!("WARNING: {} HARD DRC violations (see above)", hard);
+    }
+    let (size, nblocks, ncmp) = write_settled(&nl, &celllib, &placement, &routing, out, settle_ticks)?;
+    // forceload: tiles of at most 16x16 chunks (vanilla's per-command limit
+    // is 256), relative to the paste point (schem min corner = ~ ~)
+    let mut f = String::from("# agni-pnr: force-load every chunk of the build. Run positioned at the paste
+# point (the schematic's minimum corner): execute positioned X Y Z run function <ns>:<this>
+");
+    // index of the last chunk column on each axis (paste corner = chunk-aligned or not, +1 margin)
+    let (cx, cz) = (size.0 / 16 + 1, size.2 / 16 + 1);
+    let mut n = 0;
+    for tz in (0..=cz).step_by(16) {
+        for tx in (0..=cx).step_by(16) {
+            let (x1, z1) = (tx * 16, tz * 16);
+            let (x2, z2) = (((tx + 15).min(cx)) * 16 + 15, ((tz + 15).min(cz)) * 16 + 15);
+            f += &format!("forceload add ~{} ~{} ~{} ~{}
+", x1, z1, x2, z2);
+            n += 1;
+        }
+    }
+    let mcf = out.with_extension("forceload.mcfunction");
+    std::fs::write(&mcf, f)?;
+    println!(
+        "wrote {} ({}x{}x{}, {} blocks, {} comparator entities, settled), {} ({} forceload commands, {} chunks), {}",
+        out.display(), size.0, size.1, size.2, nblocks, ncmp, mcf.display(), n, (cx + 1) * (cz + 1),
+        out.with_extension("ports.json").display()
+    );
+    println!("vanilla: paste with WorldEdit (//schem load, //paste), force-load the chunks, then flip the input levers; nothing needs a block update first");
+    Ok(())
+}
+
 fn run_sim_mc(
     netlist_path: &std::path::Path,
     testbench_path: &std::path::Path,
@@ -888,7 +970,12 @@ fn run_sim_mc(
         );
     }
 
+    println!("{}", mc.burn.line("sim-mc run, interpreted engine"));
     println!("{}/{} passed (in MCHPRS)", passed, total);
+    if mc.burn.burnouts > 0 {
+        println!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mc.burn.burnouts);
+        std::process::exit(1);
+    }
     if passed < total {
         std::process::exit(1);
     }

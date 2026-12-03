@@ -73,6 +73,9 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         apply as i32 + st.in_settle + 2
     );
 
+    crate::clocked_cmds::burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply)?;
+    let interp = a.clk.backend == "interp";
+    let mut dynb = crate::sim::burnout::BurnDyn::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply);
     let mut gate = PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?;
     let pins =
         PinMap::build(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, prep.origin);
@@ -100,6 +103,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         eng.advance_to((k as u64 + 1) * p - 1)?;
 
         let gv: HashMap<u32, bool> = gate.net_values().into_iter().collect();
+        dynb.cycle(&gv);
         let g = |n: u32| gv.get(&n).copied().unwrap_or(false);
         // (cell, pin, is an output whose cell inputs are all right)
         let mut bad = Vec::new();
@@ -198,6 +202,9 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         std::process::exit(1);
     }
     hold_verdict(&prep.nl, &hold)?;
+    let measured = crate::clocked_cmds::burn_measured(&eng.mc.burn, interp);
+    crate::clocked_cmds::burn_dynamic(&dynb)?;
+    measured?;
     println!("CHECK PASS");
     Ok(())
 }

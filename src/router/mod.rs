@@ -51,6 +51,8 @@ pub struct RoutingResult {
     /// physical rules. Non-empty means the router's A* machinery diverged
     /// from the rules it claims to enforce (see `check_path_invariants`).
     pub violations: Vec<String>,
+    /// predicted sink strengths of analog nets (`analog_arrivals`)
+    pub analog: Vec<AnalogArrival>,
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +338,9 @@ struct OccupancyGrid {
     /// Lever strong-power guard (see `passability`): when set, no wire may
     /// sit directly under a FOREIGN input lever's support (lever.y - 2).
     lever_guard: bool,
+    /// analog nets (`Netlist::analog_nets`): A* never places a repeater on
+    /// them and prunes any state whose strength reaches 0
+    analog_nets: HashSet<NetId>,
 }
 
 impl OccupancyGrid {
@@ -358,6 +363,7 @@ impl OccupancyGrid {
                 .unwrap_or(false),
             lever_cells: HashSet::new(),
             lever_guard: true,
+            analog_nets: HashSet::new(),
         }
     }
 
@@ -2179,6 +2185,14 @@ fn route_guarded(
                 sinks.push(s);
             }
         }
+        // analog net: every sink must arrive with at most max_len dust
+        // blocks of loss and no repeater (the A* strength prune enforces it)
+        if let Some(a) = netlist.analog_nets.get(&net.id) {
+            grid.analog_nets.insert(net.id);
+            for s in sinks.iter_mut() {
+                s.1 = s.1.max(source_strength - a.max_len).max(1);
+            }
+        }
 
         if sinks.is_empty() {
             if matches!(&net.driver, Some((cid, _)) if *cid == u32::MAX) {
@@ -2296,12 +2310,93 @@ fn route_guarded(
     );
     wires.extend(pad_only.iter().map(|ne| Wire { net_id: ne.net_id, path: vec![ne.source] }));
 
-    Ok(RoutingResult {
-        wires,
-        repeaters,
-        stats,
-        violations,
-    })
+    let mut rt = RoutingResult { wires, repeaters, stats, violations, analog: Vec::new() };
+    if !netlist.analog_nets.is_empty() {
+        let (arr, bad) = analog_arrivals(netlist, celllib, placement, &rt);
+        rt.analog = arr;
+        rt.violations.extend(bad);
+    }
+    Ok(rt)
+}
+
+/// Predicted strength at one sink of an analog net.
+#[derive(Debug, Clone)]
+pub struct AnalogArrival {
+    pub net: NetId,
+    pub sink: Pos3,
+    /// driver strength minus the dust blocks on the tree path to the sink
+    pub strength: i32,
+}
+
+/// Exact strength bookkeeping for analog nets (`Netlist::analog_nets`):
+/// the routed tree's hop distance from the driver pin to each sink, and the
+/// contract violations (any repeater on the net, a sink not on the tree, a
+/// loss above `max_len`). Wired-OR with other nets and own-branch shortcuts
+/// are found by the DRC (ANA.STR.1 compares this prediction with the
+/// independent max-strength propagation over the final blocks).
+pub fn analog_arrivals(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    placement: &Placement,
+    rt: &RoutingResult,
+) -> (Vec<AnalogArrival>, Vec<String>) {
+    let (mut out, mut bad) = (Vec::new(), Vec::new());
+    let mut ids: Vec<NetId> = netlist.analog_nets.keys().copied().collect();
+    ids.sort_unstable();
+    let reps: HashSet<Pos3> = rt.repeaters.iter().map(|r| r.pos).collect();
+    for nid in ids {
+        let spec = netlist.analog_nets[&nid];
+        let Some(net) = netlist.nets.iter().find(|n| n.id == nid) else { continue };
+        let src = match &net.driver {
+            Some((c, p)) if *c == u32::MAX => placement.port_positions.get(p).map(|q| (*q, PIN_STRENGTH)),
+            Some((c, p)) => resolve_port(netlist, celllib, placement, *c, p).map(|(q, port)| (q, port.drive_strength)),
+            None => None,
+        };
+        let Some((src, drive)) = src else { continue };
+        // tree adjacency from consecutive path cells
+        let mut adj: HashMap<Pos3, Vec<Pos3>> = HashMap::new();
+        for w in rt.wires.iter().filter(|w| w.net_id == nid) {
+            for c in &w.path {
+                if reps.contains(c) {
+                    bad.push(format!("net {} [analog-repeater] at {:?}", nid, c));
+                }
+            }
+            for e in w.path.windows(2) {
+                adj.entry(e[0]).or_default().push(e[1]);
+                adj.entry(e[1]).or_default().push(e[0]);
+            }
+        }
+        let mut dist: HashMap<Pos3, i32> = HashMap::new();
+        dist.insert(src, 0);
+        let mut q = std::collections::VecDeque::from([src]);
+        while let Some(u) = q.pop_front() {
+            let d = dist[&u];
+            for v in adj.get(&u).into_iter().flatten() {
+                if !dist.contains_key(v) {
+                    dist.insert(*v, d + 1);
+                    q.push_back(*v);
+                }
+            }
+        }
+        for (c, p) in &net.sinks {
+            let sink = if *c == u32::MAX {
+                placement.port_positions.get(p).copied()
+            } else {
+                resolve_port(netlist, celllib, placement, *c, p).map(|(q, _)| q)
+            };
+            let Some(sink) = sink else { continue };
+            match dist.get(&sink) {
+                None => bad.push(format!("net {} [analog-open] sink {:?} not on the routed tree", nid, sink)),
+                Some(&d) => {
+                    if d > spec.max_len || drive - d < 1 {
+                        bad.push(format!("net {} [analog-length] sink {:?}: {} dust blocks, budget {}", nid, sink, d, spec.max_len));
+                    }
+                    out.push(AnalogArrival { net: nid, sink, strength: drive - d });
+                }
+            }
+        }
+    }
+    (out, bad)
 }
 
 /// Reserve routability for a net's pins: the pin cell, an escape cell
@@ -3165,7 +3260,7 @@ fn route_with_negotiation(
         queue.retain(|&i| !fully_routed[i]);
         if timing_route() && fully_routed.iter().all(|&f| f) {
             let (wires, repeaters, stats) = finalize(net_endpoints, &routes, &fully_routed);
-            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new() };
+            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new(), analog: Vec::new() };
             let g = timing(&rt);
             repair::timing_pass(
                 grid,
@@ -5226,6 +5321,8 @@ fn route_net_astar_attempt_inner<G: GridView>(
     });
     let iter_cap = if FULL_STATE.with(|c| c.get()) { iter_cap.min(full_state_pops()) } else { iter_cap };
     let sink_boost = bounded_fallback && sink_boost_enabled();
+    // analog nets: no repeater anywhere, so no sink boost either
+    let analog = grid.base().analog_nets.contains(&net_id);
     let mut open = BinaryHeap::new();
     // every grid read of this search stays within the window plus a
     // 1-cell neighbor margin (passability / headroom / support reads); a tube
@@ -5402,6 +5499,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                 // bypass checks run on EVERY arrival (audit C2): the search
                 // guarded only its own repeater sites, not the real plan
                 if starved
+                    || (analog && !reps.is_empty())
                     || path_bypasses_repeater(&path, &reps)
                     || path_bypasses_tree(grid, net_id, tree_rep_dirs, &path, &reps)
                 {
@@ -5797,7 +5895,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
             // repeater placed here can carry it onward — and that needs a
             // straight-flat cell. Any other continuation is un-buildable
             // (plan_repeaters would starve), so prune it.
-            if s <= 0 && !at_straight_flat {
+            if s <= 0 && (analog || !at_straight_flat) {
                 continue;
             }
 
@@ -5831,7 +5929,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                 && next == sink
                 && s - 1 < sink_min
                 && grid.base().corridor_sinks.contains(&sink);
-            let place_repeater = at_straight_flat && (s <= 4 || boost_before_sink);
+            let place_repeater = !analog && at_straight_flat && (s <= 4 || boost_before_sink);
             let new_strength = if place_repeater {
                 MAX_SIGNAL_STRENGTH - 1
             } else {
@@ -5858,7 +5956,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
             // The pop-time plan check verifies the result.
             if next == sink
                 && new_strength < sink_min
-                && !(sink_boost && MAX_SIGNAL_STRENGTH - next_sf_back as i32 >= sink_min)
+                && !(sink_boost && !analog && MAX_SIGNAL_STRENGTH - next_sf_back as i32 >= sink_min)
             {
                 DIAG_SINK_REACHED.with(|c| c.set(c.get().max(new_strength.max(0) + 1)));
                 continue;
@@ -6117,6 +6215,9 @@ fn plan_repeaters_checked(
 
     (repeaters, starved)
 }
+
+#[cfg(test)]
+mod analog_tests;
 
 #[cfg(test)]
 mod lever_strong_power_tests {
