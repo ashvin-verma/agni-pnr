@@ -185,15 +185,16 @@ What it rests on, and how vanilla compares:
   measurements. The planned high times (54-134 rt on the designs here) are far above them, so a
   vanilla difference of a few ticks would not bind; the vanilla values are not measured.
 - **Torch burnout.** A vanilla torch that turns off more than 8 times within 60 game ticks (30 rt)
-  burns out; MCHPRS does not model this. The clock tree toggles each torch once per period, so the
+  burns out; MCHPRS does not model it. The clock tree turns each torch off once per period, so the
   clock alone needs P > 30/8 ~ 4 rt; every period here is 300+ rt, and shortening it from ~650 to
-  ~450 rt changes nothing: a 30 rt window still holds at most one clock edge's worth of activity.
-  The real burnout risk is **glitches within one cycle**: a torch gate whose inputs arrive at many
-  different times (ripple-carry adders in SHA-256, the systolic array's accumulators) can toggle
-  several times per edge. That count does not depend on the period (above 30 rt) and no check
-  measures it yet. It needs its own rule: count transitions per torch per 30 rt window over the
-  vectors (an MCHPRS run can count them, since timing is shared) and fail above 8. Open item for
-  the vanilla work.
+  ~450 rt does not change what a 30 rt window can hold: at most one edge's worth of activity. The
+  risk is glitches within one cycle (a torch gate whose inputs arrive at many different times), a
+  property of the paths, not of the period. Master's VAN.BURN rules (branch vanilla-compat,
+  `sim::burnout`, docs/vanilla_compat.md) cover it: VAN.BURN.1 (static and per-cycle bounds,
+  printed) and VAN.BURN.2 (the vanilla rule applied to measured MCHPRS torch turn-offs; interpreted
+  engine only, a sign-off failure). Both run here on the at-speed run, i.e. at the published period
+  (`burn_check` with the plan's period, `BurnDyn` and `burn_measured` on the first sign-off run).
+  Not rerun on the interpreted engine at the new periods in this branch (hours per CPU design).
 - **Nothing adopted here is MCHPRS-only.** Two runs instead of one, a per-cell sample time from the
   STA and a margin are all engine-independent; the old single-instant rule was not more
   vanilla-safe, only slower.

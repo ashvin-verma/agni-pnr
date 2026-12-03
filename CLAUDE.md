@@ -495,8 +495,8 @@ checker (`observe_period` set it in 21 of 22 runs).
 - `--break-net` on reg_pc[2]: at-speed state check fails while the bus trace still matches; on count_instr[0] the
   state stays right (masked) and only the every-pin run fails. `sim-mc-clocked --compare-gate-level` (small
   designs) also waits for every net to settle (counter4 failed at 1.10 x raw otherwise).
-- Vanilla: nothing here is MCHPRS-only; torch burnout (> 8 toggles / 30 rt) is a per-cycle glitch property, not a
-  period one (P >= 300 rt), and nothing measures it yet (open).
+- Vanilla: nothing here is MCHPRS-only; torch burnout (> 8 turn-offs / 30 rt) is a per-cycle glitch property, not a
+  period one (P >= 300 rt); the VAN.BURN checks run on the at-speed run (published period).
 
 ## VexRiscv bring-up (2026-11-29, branch vexriscv)
 
