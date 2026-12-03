@@ -13,6 +13,8 @@ flate2 = "1.0"
 log = "0.4"
 env_logger = "0.10"
 anyhow = "1"
+# design.yaml (src/config.rs); the maintained fork of the deprecated serde_yaml
+serde_yaml_ng = "0.10"
 
 # MCHPRS embedded as the redstone ground-truth simulator (sim-mc).
 # Pinned to the rev installed/tested on this machine.
