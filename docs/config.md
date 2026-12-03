@@ -57,7 +57,7 @@ test:
 | `synthesis` | `dff` (auto / fall / classic), `cells.xor`, `cells.mux` (std / cmp), `memories.regfile` (none / macro) |
 | `flow` | `large_nets` (the size gate, 500) |
 | `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
-| `macros` | `placement` (tier / edge), `cache` |
+| `macros` | `placement` (tier / edge), `cache`, `rom_mux` (2-D ROM words per row, log2; auto) |
 | `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `lattice` |
 | `signoff` | `engine`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
 | `test` | `kind` (none / settle / vectors / cpu / wishbone), `vectors`, `settle_ticks`, `max_vectors`, `programs`, `wb_program`, `wb_expect`, `cycles`, `reset_cycles`, `extra_args` |
@@ -129,6 +129,7 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 | `AGNI_PORT_PITCH` | `place.port_pitch` | integer |
 | `AGNI_MACRO_PLACE` | `macros.placement` | tier, edge |
 | `AGNI_MACRO_CACHE` | `macros.cache` | string |
+| `AGNI_ROM_MUX` | `macros.rom_mux` | integer |
 | `AGNI_VIA_PENALTY` | `route.via_penalty` | integer |
 | `AGNI_BEND_PENALTY` | `route.bend_penalty` | integer |
 | `AGNI_STRICT_HAZARD` | `route.strict_hazard` | on1 |
@@ -211,7 +212,8 @@ Booleans: `on1` = the old code tested `== "1"`, `off0` = `!= "0"`, `present` = s
 | `AGNI_LATTICE_FUZZ_TRIALS` | `diag.lattice_fuzz_trials` | integer |
 
 Not mapped (test-only, never read by a flow): `OFF`, `RF_TIER`, `RF_POINTS` and similar knobs of
-ignored tests in `src/celllib/mem_tests.rs`. `TEMP`/`TMP` (the temp dir) are the OS's.
+ignored tests in `src/celllib/mem_tests.rs`, and `AGNI_ROM_SWEEP`, `AGNI_ROM_SWEEP_MUX`, `AGNI_ROM_PATH` of the
+ignored sweeps in `src/celllib/rom_tests.rs`. `TEMP`/`TMP` (the temp dir) are the OS's.
 
 ## 2. Run directory
 

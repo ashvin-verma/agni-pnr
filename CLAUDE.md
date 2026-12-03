@@ -653,7 +653,7 @@ GPU gpl is not reproducible at a fixed seed, so the earlier s11 538 (scale 0.6, 
   contents. Forces `dff_fall` (panics with `AGNI_DFF=classic`) and needs the tier mode.
 - **Timing per shape, at build time**: `celllib/macro_sta.rs` (STA over the macro's own blocks) + a redpiler
   corner spot check (`rom::spot_check`); cached in `AGNI_MACRO_CACHE` (default `%TEMP%/agni_macro_cache`,
-  bump `rom::GEOMETRY_VERSION` when the layout changes). Access 41 / 58 / 126 rt for 32x16 / 64x32 / 256x32.
+  bump `rom::GEOMETRY_VERSION` when the layout changes). Access 41 / 58 rt for 32x16 / 64x32 (1-D); 256x32 126 rt 1-D, 90 rt as the 2-D ROM now picks (below).
 - **Gate model**: `sim::redstone::Mem` with `write: None`; lockstep/clocked treat the ROM as a flop.
 - **Small designs**: the 10/3 die counts only the riser strips, so a big ROM does not fit at first; master's
   auto-grow (`with_die_growth`) grows it (romseq: one step).
@@ -664,7 +664,36 @@ GPU gpl is not reproducible at a fixed seed, so the earlier s11 538 (scale 0.6, 
   romseq s1 164 rt (31 s), mac s1 316 rt (976², 59 s / 242 MB), **pico_soc s11 815 rt** (2192x2176,
   1506 cycles, the program's 32 stores ending in 123456789; only clk and resetn levers; 462 s / 1.56 GB).
 - Without a ROM nothing changes: picorv32 t11 route-bench hash 3fb4e9c5a5aa49d7 on this branch and on 31042a9.
-- Open: 1-D ROM access grows with depth (column mux next); several macros per design: see "Several macros per design" below.
+- Open: several macros per design: see "Several macros per design" below. The 1-D depth limit is solved by the
+  column-muxed 2-D ROM ("Column-muxed 2-D ROM" below).
+
+## Column-muxed 2-D ROM (2026-12-03, branch rom-2d)
+
+ROMs pick a 2-D organisation per shape; no env needed. Design note and numbers: `docs/mem_rom.md` section 8.
+- **Layout** (`rom::rom`, `RomSpec.mux` = log2 words per row): rows hold M words, columns bit-major (the M
+  columns of a bit adjacent); M mux bands (pitch 4) south of the array, each a select row SELN_j decoded from
+  the low address bits like a word row, and one gate per bit (subtract comparator on the bit line, side fed
+  15 by a repeater reading a hub-powered solid when unselected). M = 1 is the old geometry block for block.
+- The line beside each gate's select solid carries a repeater there: dust next to it made `macro_sta`'s
+  conservative weak-power rule chain every bit's output through the next bit's gate (STA 2x measured).
+  `macro_sta::Graph::critical_path` (and `RUST_LOG=trace` in `rom::sta`, test `rom_sta_path`) prints the path.
+- **Pick** (`pick_mux`): the lowest `est_access` (repeater count on the geometry); STA = estimate + 17-18 and
+  the pick is the STA argmin at 256/1024/4096 words. `macros.rom_mux: m` (`AGNI_ROM_MUX=m`) forces m (0 = 1-D) for comparisons.
+  Small ROMs stay 1-D (romseq 32x16, mac 64x32, 16x32 weight ROMs).
+- **Proof**: same flow (STA + redpiler spot check per shape at library build, cache key now
+  `rom-v2-{w}x{b}-m{m}-t{tier}`); the spot check adds every column of the last row and of row 0.
+- **Access x32 (STA, redpiler)**: 256 words 126 -> **90** (86, M=4); 1024: 386 -> **150** (146, M=8); 4096:
+  1414 -> **265** (261, M=16). Also 1024x64 190 (M=4), 4096x64 346 (M=8). Blocks/bit 26-31 -> 18-20,
+  footprint 22-25 -> 14-18 blocks²/bit; 4096x32 is 1642 x 1131.
+- `pico_soc1k` (`pico_prog.py 1k`): picorv32 + 1024x32 ROM, code blocks at words 0/300/800/1010, tables at
+  960 and 512+16k; 33 stores, 2026 cycles. Seed 11, all 0 failed / 0 HARD /
+  0 router / 0 hold, lockstep clean, CHECK PASS: pico_soc1k 1-D **2014 rt** (ROM 185x4139 forces the die
+  to 4272x4256, 2071 s, 4.5 GB) -> 2-D **841 rt** (2192 die, 935 s, 1.67 GB); pico_soc 823 -> 793 (its
+  period is input-path/skew bound, not ROM bound; within placement spread); romseq 164, mac 306 unchanged
+  (1-D picked); pico_dma4_rf s1 986 (master 900-1049); pico_sa_rf s1 1-D 854 -> 2-D 901 (s2 882; register
+  paths 808 -> 677, input paths worse; mixed at 256 words, see mem_rom.md; `AGNI_ROM_MUX=0` restores 1-D). Logs in the rom-2d worktree's `tmp/r2/` (n_p1k, n_p1k1d, n_ps, ps1d, n_rs, n_mac, n_sa*, n_dma4).
+- Container/composter cell: assessed, not built (column ADC, 7-block analog segments, composter level 7
+  is not stable in vanilla, containers outside the vanilla palette). Next density step: R1x2 (two planes).
 
 ## Several macros per design; systolic array next to picorv32 (2026-12-03, branch multi-macro)
 

@@ -386,3 +386,118 @@ Logs in `tmp/rom/runs2/` (gitignored).
 - gpl still sees the small die before the legalizer grows it on small designs with a big ROM;
   harmless here, but the macro can start outside gpl's die.
 - Done on branch multi-macro (docs/multi_macro.md): ROM + register-file macro, several ROMs.
+
+## 8. Column-muxed 2-D ROM (2026-12-03, branch rom-2d)
+
+The 1-D ROM's access grew with depth (one row per word, 4 blocks per word of bit line).
+Built: the column-muxed organisation of section 1.3, the same R1 bit cell, any mux ratio,
+picked per shape. Code: `celllib/rom.rs` (`RomSpec.mux`, `pick_mux`, `est_access`),
+tests `celllib/rom_tests.rs`.
+
+**Organisation.** With M = 2^m words per row, row r holds words r·M .. r·M+M-1; the low m
+address bits pick the column. Columns are bit-major (column b·M + j = bit b of word j), so
+the M columns of one output bit are adjacent. Word rows decode the high abits-m bits
+(the same taps, RSN, row torch and WL as before). South of the last row sit M mux bands, one
+per column index j, at the word-row pitch 4:
+- a select row SELN_j at layer c, decoded from the low address bits exactly like a word
+  row's RSN (low = selected), running across the whole array;
+- one gate per output bit, at layer c-2 on column j's bit line: a subtract comparator (rear
+  = a repeater ending the bit line, so 15), side = a repeater P2 reading a solid that is
+  powered by the stub wire under a hub, which a repeater P reading SELN_j strong-powers.
+  SELN high: side 15, out 0. Low: out = the bit line;
+- the gate's output joins bit b's output line: band 0's runs south as the output line,
+  band j's runs west along the band (over columns 1..j-1, which ended in earlier bands).
+- The line just east of each gate (the next column's bit line, or the next bit's output
+  line) carries a repeater beside the gate's select solid and a cap solid over it, so no dust
+  touches the solid. Without that repeater, `macro_sta`'s conservative weak-power rule saw a
+  false path chaining every bit's output into the next bit's gate (64x16 M=4: STA 99 rt vs 50
+  measured); with it STA is again measured + 4 (the guard) on every shape.
+- M = 1 is the original geometry, block for block.
+
+**Choosing M.** `est_access` counts repeaters on the geometry (array depth Z = 4·rows + 4·M,
+width X = 8·abits + 6 + 3·bits·M + 3·M, one per 12 blocks, plus abits, plus 3 for the mux) and
+`pick_mux` takes the lowest (ties to the narrower array). STA = estimate + 17-18 on every shape
+swept, and the estimate's pick is the STA argmin at 256, 1024 and 4096 words.
+`AGNI_ROM_MUX=m` forces a ratio for comparisons. Small ROMs stay 1-D (romseq 32x16, mac 64x32,
+the 16x32 systolic weight ROMs): there 2-D does not pay.
+
+**Timing and proof.** Unchanged flow: STA from the blocks plus the redpiler spot check per
+shape, cached (`GEOMETRY_VERSION` 2, key `rom-v2-{w}x{b}-m{m}-t{tier}`). The spot check adds,
+with a mux, every column of the last row and of row 0 to the corner addresses. A shape is used
+only after its spot check passes (`CellLibrary::add_rom` -> `rom::timing`).
+
+**Access vs depth, x 32 bits** (`rom_sweep`, `rom_sweep_spot`; STA includes the input flops
+and the 4 rt guard; [M] redpiler = spot check worst access; blocks with random contents):
+
+| words | 1-D (M=1) STA | 2-D pick | 2-D STA | redpiler | 1-D footprint | 2-D footprint | blocks/bit 1-D -> 2-D | blocks²/bit 1-D -> 2-D |
+|---|---|---|---|---|---|---|---|---|
+| 256 | 126 | M=4 | **90** | 86 | 169 x 1067 | 458 x 315 | 26.3 -> 20.1 | 22.0 -> 17.6 |
+| 1024 | 386 | M=8 | **150** | 146 | 185 x 4139 | 858 x 587 | 28.5 -> 18.9 | 23.4 -> 15.4 |
+| 4096 | 1414 | M=16 | **265** | 261 | 201 x 16427 | 1642 x 1131 | 30.8 -> 18.3 | 25.2 -> 14.2 |
+
+Full sweep (STA, rt): 256: M=1/2/4/8/16/32 = 126/95/90/114/177/312; 1024: 386/227/158/150/197/324;
+4096: 1414/743/418/282/265/360. Small shapes (redpiler worst in brackets): 16x8 M=1/2/4/8 =
+32 (28) / 35 (31) / 38 (34) / 48 (44); 64x16 M=1 and M=4 both 54 (50).
+
+**Against the latency model** (section 1.3, t ≈ t_io + Z/12 + X/12 + abits + 2): it holds for
+both organisations once the mux bands are counted in Z and the select row in X; t_io (input
+flop launch after the fall, output riser, guard) comes to 18 rt. Phase 1 estimated 1024 x 32
+at ~120 rt + t_io ≈ 135 with M=8; measured STA 150 (redpiler 146). The 1-D 1024 estimate
+(~360 + t_io) measured 386.
+
+**Denser cell (optional item, not built).** The container/composter analog ROM
+(docs/primitives.md: ~3 blocks²/bit [E] vs R1's 12) was assessed and not prototyped; it is not
+cheap enough for this branch:
+- It needs a column ADC (successive approximation, ~10 rt and ~70 blocks² per column [E])
+  and bit-line segments of at most ~7 blocks (each dust block costs one level), so the
+  2-D structure built here (long bit lines with repeaters, digital gates) does not carry over:
+  every segment would need a comparator hub, and nothing in the column may be a repeater
+  (`ANA.REP.1` on the vanilla-compat branch).
+- Vanilla: barrels need block entities, which the exporter does not write. Composters are plain
+  block state (`level` 0-8), but vanilla schedules a tick on a composter placed at level 7 and
+  turns it into 8 (ready) [V, recalled, not re-read], so only 8 levels (0-6, 8) are stable: 3 bits
+  per cell. Containers are also outside the vanilla-compat `VAN.BLK.1` palette. MCHPRS turns
+  containers into constants, so a prototype would pass in MCHPRS while its vanilla behaviour
+  stays unproven.
+- Recommendation: R1x2 (two stacked R1 planes, section 1.1: 6 blocks²/bit footprint, digital,
+  same tests) is the cheaper next density step for the stage 3/4 weight ROMs; the analog cell only
+  pays together with an analog consumer (primitives.md item 3).
+
+**End to end** (rebased on master f5195c1 / a5cfbe8 for the _rf rows, vanilla rules on; seed 11; logs in the worktree's
+`tmp/r2/`, gitignored). Every run: 0 failed after sink repair, 0 HARD (non-HARD hits are
+VAN.BURN.1 PRACTICE and VAN.CHUNK.1 INFO from the vanilla deck), 0 router violations, 0 hold
+violations, gate level all vectors, lockstep 0 differing cycles, CHECK PASS.
+
+| design | ROM | access | period (rt) | register / input paths | wall, peak | log |
+|---|---|---|---|---|---|---|
+| pico_soc (256x32) | 1-D (`AGNI_ROM_MUX=0`) | 126 | 823 | 764 / 823 | 972 s, 1.56 GB | `ps1d/` (base 01468f5) |
+| pico_soc (256x32) | 2-D, M=4 | 90 | **793** | 756 / 793 | 824 s, 1.59 GB | `n_ps/` |
+| pico_soc1k (1024x32) | 1-D (`AGNI_ROM_MUX=0`) | 386 | 2014 | 1886 / 1827 | 2071 s, 4.50 GB | `n_p1k1d/` |
+| pico_soc1k (1024x32) | 2-D, M=8 | 150 | **841** | 793 / 841 | 935 s, 1.67 GB | `n_p1k/` |
+| pico_sa_rf (256x32 + 4x 16x32 + RF) | 1-D (`AGNI_ROM_MUX=0`) | 126 | 854 (s1) | 808 / 854 | 664 s, 1.90 GB | `n_sa1d/` |
+| pico_sa_rf | 2-D, M=4 | 90 | 901 (s1), 882 (s2; master s2 827) | 677 / 901, 714 / 882 | 602 s, 1.87 GB | `n_sa/`, `n_sa2/` |
+| pico_dma4_rf (256x32 + 11 macros) | 2-D, M=4 | 90 | 986 (s1; master s1-s3 900-1049) | 738 / 986 | 1016 s, 2.25 GB | `n_dma4/` |
+| romseq (32x16) | 1-D (pick) | 41 | 164 | 141 / 55 | 35 s | `n_rs/` |
+| mac (64x32) | 1-D (pick) | 58 | 306 | 306 / 231 | 136 s | `n_mac/` |
+
+pico_soc's period is set by the input paths (resetn to ~1600 flops) and the clock arrival
+spread (up to ~350 rt), not by the ROM: the ROM read sits inside a 380 rt reg2reg budget either
+way, so the 36 rt access gain is not what moves the period; 823 -> 793 is within the
+placement-to-placement spread of these runs (one seed each; not a claimed 30 rt gain). romseq and mac keep the 1-D geometry block for
+block (same cache key family, `-m0`), periods 164 and 306 (309 on the old base). `cargo test
+--release` 136 passed; 7-design suite 7/7 at gate level and in MCHPRS.
+
+**256 words is the one mixed case.** The 2-D macro is better on every macro metric (access
+126 -> 90, 180k -> 144k blocks², register paths of every design that uses it shorter: pico_soc
+764 -> 756, pico_sa_rf 808 -> 677), but these designs' periods are set by input paths (resetn
+to every flop) and clock skew, which move with the floorplan: pico_soc 823 -> 793, pico_sa_rf
+854 -> 901 on the same seed and base (s2 882 vs master's 827), pico_dma4_rf 986 inside master's
+900-1049. One seed per point; the effect on period is within placement spread in both
+directions. The pick stays access-optimal (M=4); `AGNI_ROM_MUX=0` restores the 1-D macro. The
+alternative (keep 1-D up to 256 words, 2-D from 512) is a one-line change in `pick_mux`.
+
+At 1024 words the ROM decides the design: the 1-D macro (185 x 4139) does not fit the 2192 die,
+legalization grows it 7 times to 4272 x 4256 (util 0.21), the logic spreads, and every path
+lengthens (reg2reg 1114, clock arrival up to 707 rt): **2014 rt**. The 2-D macro (858 x 587) fits
+the same 2192 die as pico_soc: **841 rt, 2.4x faster**, 2.2x less wall time, 2.7x less memory
+(the 1-D run peaked at 4.5 GB against the 2.2 GB declared to heavy.sh).

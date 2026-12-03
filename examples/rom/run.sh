@@ -2,7 +2,7 @@
 # ROM examples: contents, RTL vectors (<design>.tv), synthesis with ROMs kept
 # as unmapped $mem_v2 cells (agni-pnr lowers them to the ROM macro; memories
 # with a write port are mapped to flops as usual).
-# Usage: run.sh romseq|mac|rom2|pico_soc|pico_sa|pico_tsa4|pico_tsa8|pico_dma4|pico_dma8|pico_tdma8   (yosys, iverilog, vvp, python in PATH)
+# Usage: run.sh romseq|mac|rom2|pico_soc|pico_soc1k|pico_sa|pico_tsa4|pico_tsa8|pico_dma4|pico_dma8|pico_tdma8   (yosys, iverilog, vvp, python in PATH)
 # pico_soc / pico_sa need the picorv32 RTL: PICORV32_V=<path>/picorv32.v
 # (unmodified, github.com/YosysHQ/picorv32; the same file as examples/picorv32).
 # RF=1: also keep the CPU register file as a $mem_v2 (for the register-file
@@ -15,6 +15,7 @@ $PY gen_hex.py
 SRC=$D.v
 case $D in
   pico_soc) $PY pico_prog.py; SRC="$D.v ${PICORV32_V:?set PICORV32_V to picorv32.v}" ;;
+  pico_soc1k) $PY pico_prog.py 1k; SRC="$D.v ${PICORV32_V:?set PICORV32_V to picorv32.v}" ;;
   pico_sa) $PY pico_prog.py sa; SRC="$D.v sa4.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"
     # the array alone, cycle by cycle (row skew; the job sums cannot see it)
     iverilog -g2012 -o ${TMPDIR:-/tmp}/sa4_unit.vvp sa4_tb.v sa4.v

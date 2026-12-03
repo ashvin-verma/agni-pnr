@@ -307,6 +307,40 @@ impl Graph {
         Ok((s, order, tg))
     }
 
+    /// The longest path from `from` to any of `to`: (a block of each node,
+    /// arrival at that node), for debugging a pessimistic bound.
+    pub fn critical_path(&self, from: Pos3, to: &[Pos3]) -> Result<Vec<(Pos3, i32)>> {
+        let (s, order, tg) = self.sub(from, to)?;
+        let n = self.delay.len();
+        let mut hi = vec![i32::MIN; n];
+        let mut prev = vec![usize::MAX; n];
+        hi[s] = self.delay[s];
+        for &u in &order {
+            if hi[u] == i32::MIN {
+                continue;
+            }
+            for &v in &self.succ[u] {
+                if hi[u] + self.delay[v] > hi[v] {
+                    hi[v] = hi[u] + self.delay[v];
+                    prev[v] = u;
+                }
+            }
+        }
+        let mut pos_of = vec![Pos3::new(0, 0, 0); n];
+        for (k, &i) in &self.node_of {
+            pos_of[i] = Pos3::new(k.0, k.1, k.2);
+        }
+        let Some(&end) = tg.iter().filter(|&&t| hi[t] != i32::MIN).max_by_key(|&&t| hi[t]) else { return Ok(vec![]) };
+        let mut path = Vec::new();
+        let mut u = end;
+        while u != usize::MAX {
+            path.push((pos_of[u], hi[u]));
+            u = prev[u];
+        }
+        path.reverse();
+        Ok(path)
+    }
+
     /// (shortest, longest) delay from the dust at `from` to any dust in
     /// `to` (each target separately: min over targets of the shortest, max
     /// of the longest). None if no target is reachable.

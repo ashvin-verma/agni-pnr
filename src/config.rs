@@ -136,6 +136,9 @@ section!(Macros {
     placement: MacroPlace = MacroPlace::Tier,
     /// ROM timing cache dir; default `%TEMP%/agni_macro_cache`. AGNI_MACRO_CACHE
     cache: Option<String> = None,
+    /// ROM words per row (log2) for every ROM, clamped to the shape; 0 = the
+    /// 1-D layout; auto = the lowest estimated access (`rom::pick_mux`). AGNI_ROM_MUX
+    rom_mux: Option<i32> = None,
 });
 
 section!(
@@ -499,6 +502,7 @@ static ENV: &[(&str, &str, Kind)] = &[
     // macros
     ("AGNI_MACRO_PLACE", "macros.placement", Map(&[("tier", "\"tier\""), ("edge", "\"edge\"")])),
     ("AGNI_MACRO_CACHE", "macros.cache", Str),
+    ("AGNI_ROM_MUX", "macros.rom_mux", Int),
     // router
     ("AGNI_VIA_PENALTY", "route.via_penalty", Int),
     ("AGNI_BEND_PENALTY", "route.bend_penalty", Int),

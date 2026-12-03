@@ -186,8 +186,9 @@ impl CellLibrary {
         let tier = rom::ROM_TIER_D;
         let words = 1usize << abits;
         let data = rom::contents_from_init(init, words, bits as usize);
-        let timing = rom::timing(abits, bits, tier).unwrap_or_else(|e| panic!("{}: ROM timing failed: {:#}", t, e));
-        let (mut def, meta) = rom::rom(&rom::RomSpec { abits, bits, tier }, &data);
+        let mux = rom::pick_mux(abits, bits);
+        let timing = rom::timing(abits, bits, tier, mux).unwrap_or_else(|e| panic!("{}: ROM timing failed: {:#}", t, e));
+        let (mut def, meta) = rom::rom(&rom::RomSpec { abits, bits, tier, mux }, &data);
         def.name = t.to_string();
         def.delay_ticks = timing.access as u32;
         for port in def.ports.iter_mut() {
@@ -198,8 +199,8 @@ impl CellLibrary {
         }
         let keepout = mem::logic_keepout(&def);
         log::info!(
-            "macro {}: ROM {}x{}, {}x{}x{} blocks ({} placed), access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, tier {} below the logic, keep-out {:?}",
-            t, words, bits, def.width, def.height, def.depth, def.blocks.len(), timing.access, timing.setup, timing.hold,
+            "macro {}: ROM {}x{} ({} words per row), {}x{}x{} blocks ({} placed), access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, tier {} below the logic, keep-out {:?}",
+            t, words, bits, 1 << mux, def.width, def.height, def.depth, def.blocks.len(), timing.access, timing.setup, timing.hold,
             timing.min_high, tier, keepout
         );
         self.cells.insert(t.to_string(), def);
