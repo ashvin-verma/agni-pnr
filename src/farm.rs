@@ -360,7 +360,7 @@ fn diff(old: &[Value], new: &[Value], env: &Envelope) -> usize {
         ("wall_s", env.wall_pct, env.wall_min_s),
         ("peak_rss_mb", env.rss_pct, env.rss_min_mb),
     ];
-    let zero_keys = ["failed_nets", "drc_hard", "router_violations", "hold_violations", "lockstep_wrong", "burnouts"];
+    let zero_keys = ["failed_nets", "drc_hard", "router_violations", "hold_violations", "lockstep_wrong", "state_wrong", "burnouts"];
     let mut bad = 0;
     println!("\nQoR vs baseline (median over seeds; envelope = baseline worst seed + tolerance)");
     for ((d, c), rows) in &gn {

@@ -101,7 +101,7 @@ section!(
         engine: PlaceEngine = PlaceEngine::Gpl,
         /// gpl seed (`flow`)
         seed: u32 = 1,
-        /// gpl --timing-w (`flow`); the gpl default is 5
+        /// gpl --timing-w (`flow`); the gpl default is 8 (docs/signoff.md)
         timing_weight: Option<f64> = None,
         /// extra gpl.py arguments (`flow`)
         gpl_args: Vec<String> = Vec::new(),
@@ -299,6 +299,11 @@ section!(
         drc_examples: usize = 8,
         /// router invariant checker. AGNI_CHECK
         router_check: bool = true,
+        /// sign-off contract (docs/signoff.md): two-speed = state, macro
+        /// contents and ports at the published STA period, every pin at the
+        /// slower settled period; lockstep = every pin at one period,
+        /// max(STA x margin, settled) (the rule before 2026-12-03). `--signoff`
+        contract: Contract = Contract::TwoSpeed,
         period: Period = Period::default(),
         lockstep: Lockstep = Lockstep::default(),
         /// print the N worst timing endpoints. AGNI_TIMING
@@ -309,7 +314,9 @@ section!(
 section!(Period {
     /// sta: (raw STA period) x margin, at least the every-pin-settled bound; fixed: `period_rt`
     policy: PeriodPolicy = PeriodPolicy::Sta,
-    margin: f64 = 1.25,
+    /// raw STA x margin = the published period (`--sta-margin`; 1.25 before
+    /// 2026-12-03, docs/signoff.md section 2)
+    margin: f64 = 1.10,
     period_rt: Option<u32> = None,
     high_rt: Option<u32> = None,
     hold_margin_rt: i32 = 16,
@@ -317,6 +324,9 @@ section!(Period {
     apply_delay_rt: Option<u32> = None,
     /// extra periods to try (`--sweep-rt`)
     sweep_rt: Vec<u32> = Vec::new(),
+    /// after sign-off, repeat the at-speed check at these fractions of the
+    /// raw STA period (evidence only, never the verdict). `--sweep-frac`
+    sweep_frac: Vec<f64> = Vec::new(),
 });
 
 section!(Lockstep {
@@ -409,6 +419,7 @@ enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
+enum_kebab!(Contract { TwoSpeed = "two-speed", Lockstep = "lockstep" });
 enum_kebab!(TestKind { None = "none", Settle = "settle", Vectors = "vectors", Cpu = "cpu", Wishbone = "wishbone" });
 enum_kebab!(
     /// `mchprs-redpiler` / `mchprs-interp`: MCHPRS 8734f72, in process (today).

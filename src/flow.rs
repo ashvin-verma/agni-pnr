@@ -65,6 +65,11 @@ pub fn signoff_args(c: &config::Config, netlist: &str, init: Option<&str>) -> Re
             push(&mut a, "--high-rt", h.to_string());
         }
         push(&mut a, "--backend", c.signoff.engine.backend()?.into());
+        push(&mut a, "--signoff", c.signoff.contract.as_str().into());
+        if !p.sweep_frac.is_empty() {
+            let v: Vec<String> = p.sweep_frac.iter().map(|x| x.to_string()).collect();
+            push(&mut a, "--sweep-frac", v.join(","));
+        }
     }
     match t.kind {
         TestKind::None => {}
@@ -211,8 +216,8 @@ mod tests {
         let a = signoff_args(&c, "n.json", Some("p.json")).unwrap().join(" ");
         assert_eq!(
             a,
-            "sim-cpu-mc --netlist n.json --placement-init p.json --refine-temp 0 --sta --sta-margin 1.25 \
-             --hold-margin-rt 16 --backend redpiler --compare-gate-level --lockstep 0 --cycles 1100"
+            "sim-cpu-mc --netlist n.json --placement-init p.json --refine-temp 0 --sta --sta-margin 1.1 \
+             --hold-margin-rt 16 --backend redpiler --signoff two-speed --compare-gate-level --lockstep 0 --cycles 1100"
         );
         c.test.kind = TestKind::Settle;
         c.test.vectors = Some("x.tv".into());
@@ -221,6 +226,18 @@ mod tests {
         assert_eq!(a, "sim-mc --netlist n.json --anneal --testbench x.tv");
         // the generated command line parses
         Cli::try_parse_from(std::iter::once("agni-pnr".to_string()).chain(a.split(' ').map(String::from))).unwrap();
+    }
+
+    #[test]
+    fn clock_cli_defaults_match_config() {
+        // a sign-off run outside `flow` uses the CLI defaults: they must be the config's
+        let c = config::Config::default();
+        let cli = Cli::try_parse_from(["agni-pnr", "sim-cpu-mc", "--netlist", "n.json", "--sta"]).unwrap();
+        let Some(crate::Commands::SimCpuMc(a)) = cli.command else { panic!("not sim-cpu-mc") };
+        assert_eq!(a.clk.sta_margin, c.signoff.period.margin);
+        assert_eq!(a.clk.signoff, c.signoff.contract.as_str());
+        assert_eq!(a.clk.hold_margin_rt, c.signoff.period.hold_margin_rt);
+        assert!(a.clk.sweep_frac.is_empty() && c.signoff.period.sweep_frac.is_empty());
     }
 
     #[test]

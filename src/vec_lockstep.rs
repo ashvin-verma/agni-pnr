@@ -1,16 +1,18 @@
 //! `sim-mc-lockstep`: any clocked design, recorded test vectors, full pin
 //! lockstep. The routed design runs in MCHPRS on a real clock; every cell
 //! pin and output port is compared with the gate-level model 1 rt before
-//! every rising edge, and the vectors' expected outputs are checked on the
+//! every rising edge (two-speed sign-off: the state at speed, every pin at
+//! the settled period, docs/signoff.md), and the vectors' expected outputs are checked on the
 //! gate-level model and, where the inputs allow it, directly on the MCHPRS
 //! output ports.
 
 use crate::clocked_cmds::{
-    hold_verdict, parse_backend, prep_hold, prepare_mc, ClockArgs,
+    clock_plan, drive_runs, hold_verdict, parse_backend, prep_hold, prepare_mc, Check, ClockArgs, Cx,
+    Worlds,
 };
 use crate::sim::clocked::{self, ClockCfg, Engine};
-use crate::sim::lockstep::PinMap;
-use crate::sim::{self, redstone::PostPnrSim};
+use crate::sim::lockstep::{state_verdict, StatePlan};
+use crate::sim;
 use crate::Cli;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -34,6 +36,10 @@ pub struct LockstepArgs {
     pub verbose: usize,
     #[arg(long)]
     pub anneal: bool,
+    /// rt after a rising edge at which the inputs change (default: from the
+    /// hold analysis of the input paths, as sim-cpu-mc)
+    #[arg(long)]
+    pub apply_delay_rt: Option<u32>,
 }
 
 pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
@@ -49,42 +55,71 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     let plan = prep_hold(&prep, &a.clk);
     st.launch = plan.high.unwrap_or(0);
     let hold = plan.report;
-    // inputs move once every flop has captured, and no earlier than the hold plan allows
-    let apply = ((st.clk_arr_max + 2).max(2) as u32).max(plan.apply);
+    // one input-delay rule for every harness: the hold plan (as sim-cpu-mc)
+    let apply = a.apply_delay_rt.unwrap_or(plan.apply);
     let raw = st.suggested_cpu_period(apply);
-    let period = match (a.clk.period_rt, a.clk.sta) {
-        (Some(p), _) => p,
-        // as sim-cpu-mc: every pin must be settled at the one compare instant
-        (None, true) => ((raw as f64 * a.clk.sta_margin).ceil() as u32).max(st.observe_period(apply)),
-        (None, false) => anyhow::bail!("give --period-rt N or --sta"),
-    };
-    let launch = (st.launch > 0).then_some(st.launch);
-    let high = a.clk.high_rt.or(launch).unwrap_or((period / 2).max(1));
-    anyhow::ensure!(
-        apply + 1 < period,
-        "period {} too short for input apply delay {}",
-        period,
-        apply
-    );
     println!(
-        "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw period {} rt; run period={} high={} apply={} (settled from {}: register paths {}, input paths {})",
-        st.reg2reg, st.in2reg, st.clk2out, st.clk_arr_min, st.clk_arr_max, st.flops, raw,
-        period, high, apply, st.observe_period(apply), st.settle + st.launch as i32 + 2,
-        apply as i32 + st.in_settle + 2
+        "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw period {} rt (apply {})",
+        st.reg2reg, st.in2reg, st.clk2out, st.clk_arr_min, st.clk_arr_max, st.flops, raw, apply
     );
+    let cp = clock_plan(&st, apply, &a.clk, true)?;
+    println!("clock: period={} rt high={} rt apply_delay={} rt", cp.period, cp.high(cp.period), apply);
+    crate::run::clock_metrics(st.reg2reg, raw, cp.period, cp.high(cp.period));
+    cp.metrics();
+    let crate::clocked_cmds::McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
+    let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
+    let mut worlds = Worlds::new(mc, &schem, Vec::new(), origin);
+    let backend = parse_backend(&a.clk.backend)?;
+    // vanilla torch burnout (VAN.BURN) at the published clock: the first sign-off run
+    crate::clocked_cmds::burn_check(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply)?;
+    let mut first = true;
+    let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
+        let mut eng = Engine::new(mc, backend)?;
+        let mut dynb = std::mem::take(&mut first).then(|| {
+            crate::sim::burnout::BurnDyn::new(&nl, &celllib, &placement, &routing, run.period, cp.high(run.period), apply)
+        });
+        run_once(a, &cx, &tb, &clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), dynb.as_mut())
+    })?;
+    if !ok {
+        println!("CHECK FAIL");
+        crate::run::exit(1);
+    }
+    hold_verdict(&nl, &hold)?;
+    println!("CHECK PASS");
+    crate::run::metric("check", "PASS");
+    Ok(())
+}
 
-    crate::run::clock_metrics(st.reg2reg, raw, period, high);
-    crate::clocked_cmds::burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply)?;
-    let interp = a.clk.backend == "interp";
-    let mut dynb = crate::sim::burnout::BurnDyn::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, period, high, apply);
-    let mut gate = PostPnrSim::new(&prep.nl, &prep.celllib, &prep.placement, &prep.routing)?;
-    let pins =
-        PinMap::build(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, prep.origin);
-    let const_outs = clocked::const_output_bits(&prep.nl);
-    let mut eng = Engine::new(prep.mc, parse_backend(&a.clk.backend)?)?;
+/// One MCHPRS run of the vectors at `period`: every pin (`Check::Full`) or
+/// the state at speed (`Check::State`) against the gate model, plus the
+/// expected outputs. True when clean.
+#[allow(clippy::too_many_arguments)]
+fn run_once(
+    a: &LockstepArgs,
+    cx: &Cx,
+    tb: &sim::Testbench,
+    clk: &str,
+    n: usize,
+    eng: &mut Engine,
+    period: u32,
+    high: u32,
+    apply: u32,
+    check: Check,
+    launch: u32,
+    mut dynb: Option<&mut crate::sim::burnout::BurnDyn>,
+) -> Result<bool> {
+    anyhow::ensure!(apply + 1 < period, "period {} too short for input apply delay {}", period, apply);
+    let mut gate = cx.gate()?;
+    let pins = cx.pins();
+    let const_outs = clocked::const_output_bits(cx.nl);
     ClockCfg { period, high, in_lead: period - apply }.validate(true)?;
     let p = period as u64;
-    eng.set_clock(&clk, period, high, p);
+    eng.set_clock(clk, period, high, p);
+    let state = (check == Check::State).then(|| {
+        let s = StatePlan::build(&pins, cx.lib, &cx.hold.clk_arr, &gate, period, launch);
+        println!("at-speed state check: {}", s.describe());
+        s
+    });
     let mut ids: Vec<u32> = pins.cells.keys().copied().collect();
     ids.sort();
     let n_pins = pins.inputs.values().map(|v| v.len()).sum::<usize>() + pins.outputs.values().map(|v| v.len()).sum::<usize>();
@@ -104,21 +139,25 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         eng.advance_to((k as u64 + 1) * p - 1)?;
 
         let gv: HashMap<u32, bool> = gate.net_values().into_iter().collect();
-        dynb.cycle(&gv);
+        if let Some(d) = dynb.as_mut() {
+            d.cycle(&gv);
+        }
         let g = |n: u32| gv.get(&n).copied().unwrap_or(false);
         // (cell, pin, is an output whose cell inputs are all right)
         let mut bad = Vec::new();
-        for id in &ids {
-            let mut in_ok = true;
-            for pr in pins.inputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if eng.level_at(pr.pos) != g(pr.net) {
-                    in_ok = false;
-                    bad.push((*id, pr, false));
+        if state.is_none() {
+            for id in &ids {
+                let mut in_ok = true;
+                for pr in pins.inputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    if eng.level_at(pr.pos) != g(pr.net) {
+                        in_ok = false;
+                        bad.push((*id, pr, false));
+                    }
                 }
-            }
-            for pr in pins.outputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
-                if eng.level_at(pr.pos) != g(pr.net) {
-                    bad.push((*id, pr, in_ok));
+                for pr in pins.outputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    if eng.level_at(pr.pos) != g(pr.net) {
+                        bad.push((*id, pr, in_ok));
+                    }
                 }
             }
         }
@@ -181,7 +220,10 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
         if k == n {
             break;
         }
-        gate.step_clock(&clk)?;
+        gate.step_clock(clk)?;
+        if let Some(s) = &state {
+            s.schedule(eng, &pins, &gate, (k as u64 + 1) * p);
+        }
         if tv.expected.iter().all(|(nm, v)| gate.read_output(nm) == Some(*v)) {
             gate_ok += 1;
         }
@@ -189,26 +231,30 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     let secs = t0.elapsed().as_secs_f64();
     println!("gate-level: {}/{} vectors pass", gate_ok, n);
     println!("mchprs ports vs expected values: {} of {} checks wrong", direct_bad, direct);
-    println!(
-        "lockstep: {} of {} cycles differ ({} pins + {} ports each), first {:?}",
-        wrong,
-        n + 1,
-        n_pins,
-        pins.ports.len(),
-        first_wrong
-    );
-    println!("ran {} rt in {:.1}s = {:.0} rt/s", eng.now, secs, eng.now as f64 / secs.max(1e-9));
-    crate::run::metric("lockstep_wrong", wrong);
+    crate::run::metric_add("lockstep_wrong", wrong as i64);
     crate::run::metric("vectors", format!("{}/{}", gate_ok, n));
-    if gate_ok < n || direct_bad > 0 || wrong > 0 || direct == 0 {
-        println!("CHECK FAIL");
-        crate::run::exit(1);
+    let mut ok = gate_ok == n && direct_bad == 0 && wrong == 0 && direct > 0;
+    if state.is_some() {
+        if let Some(t) = eng.probes.last_time() {
+            eng.advance_to(t)?;
+        }
+        println!("at-speed ports: {} of {} cycles differ, first {:?}", wrong, n + 1, first_wrong);
+        ok &= state_verdict(eng, &pins);
+    } else {
+        println!(
+            "lockstep: {} of {} cycles differ ({} pins + {} ports each), first {:?}",
+            wrong,
+            n + 1,
+            n_pins,
+            pins.ports.len(),
+            first_wrong
+        );
     }
-    hold_verdict(&prep.nl, &hold)?;
-    let measured = crate::clocked_cmds::burn_measured(&eng.mc.burn, interp);
-    crate::clocked_cmds::burn_dynamic(&dynb)?;
-    measured?;
-    println!("CHECK PASS");
-    crate::run::metric("check", "PASS");
-    Ok(())
+    println!("ran {} rt in {:.1}s = {:.0} rt/s", eng.now, secs, eng.now as f64 / secs.max(1e-9));
+    if let Some(d) = dynb {
+        let measured = crate::clocked_cmds::burn_measured(&eng.mc.burn, a.clk.backend == "interp");
+        crate::clocked_cmds::burn_dynamic(d)?;
+        measured?;
+    }
+    Ok(ok)
 }

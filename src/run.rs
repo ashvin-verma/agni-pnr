@@ -38,6 +38,16 @@ pub fn metric_add(key: &str, v: i64) {
     m.insert(key.to_string(), Value::from(cur + v));
 }
 
+/// Put a metric back to a value read with `get_metric` (None removes it).
+pub fn metric_restore(key: &str, v: Option<Value>) {
+    let mut m = METRICS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(Map::new);
+    match v {
+        Some(v) => m.insert(key.to_string(), v),
+        None => m.remove(key),
+    };
+}
+
 /// Clock QoR of a sign-off run.
 pub fn clock_metrics(reg2reg: impl Into<Value>, raw_period: impl Into<Value>, period: u32, high: u32) {
     metric("reg2reg", reg2reg);

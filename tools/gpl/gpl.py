@@ -260,7 +260,7 @@ def main():
     ap.add_argument("--lam-growth", type=float, default=1.03)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--noise", type=float, default=0.02, help="init noise, fraction of area side")
-    ap.add_argument("--timing-w", type=float, default=5.0,
+    ap.add_argument("--timing-w", type=float, default=8.0,
                     help="weight of the critical driver->sink distances (0 = off)")
     ap.add_argument("--timing-span", type=float, default=0.2,
                     help="slack window, as a fraction of the period, that counts as critical")

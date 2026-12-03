@@ -59,14 +59,15 @@ test:
 | `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache` |
 | `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `lattice` |
-| `signoff` | `engine`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `period` (policy sta / fixed, `margin`, `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
+| `signoff` | `engine`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
 | `test` | `kind` (none / settle / vectors / cpu / wishbone), `vectors`, `settle_ticks`, `max_vectors`, `programs`, `wb_program`, `wb_expect`, `cycles`, `reset_cycles`, `extra_args` |
 | `diag` | sampling, dumps, checkpoints, probes (never part of a signed-off result) |
 | `tools` | `python`, `gpl` |
 
 `place.*` keys other than the old env knobs (`engine`, `seed`, `timing_weight`, `init`, ...), `signoff.period`,
 `signoff.lockstep.enable/dump` and `test.*` are read by `flow` only; the other subcommands keep their
-CLI flags for these.
+CLI flags for these. Their CLI defaults equal the config defaults (unit test
+`flow::tests::clock_cli_defaults_match_config`): `--sta-margin 1.10`, `--signoff two-speed`.
 
 ### Sign-off engine and vanilla rules
 
