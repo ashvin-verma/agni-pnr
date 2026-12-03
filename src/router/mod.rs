@@ -814,6 +814,16 @@ trait GridView {
         // even our own) can hold a support block
         let below = Pos3::new(pos.x, pos.y - 1, pos.z);
         if let Some(bidx) = self.index(below) {
+            // a cell block directly below is never this wire's support: the
+            // cell-interior sentinel reads as "solid", but the block may be
+            // cell dust (wire on wire: DRC.SUP.1 / ERC.SHORT.3; dff_fall's
+            // (4,1,3) on its top layer), a torch or a repeater, and a
+            // solid there is the cell's own (weak power, ERC.HOT.4). The
+            // isolation ring only looks cardinally, so an isolated block on
+            // a cell's top layer slipped through (pico_dma8_rf s1).
+            if self.cell_wire_hazard(bidx) && !self.cell_ports(idx) {
+                return None;
+            }
             if let Some(other) = self.net_at_index(bidx) {
                 if other == net_id {
                     // own REAL wire or headroom claim below: unsupportable.
@@ -3244,6 +3254,12 @@ fn route_with_negotiation(
         return (w, r, s, violations);
     }
 
+    if stack_audit_on() {
+        for l in route_geometry_audit(grid, &routes) {
+            log::warn!("STACK-AUDIT hard pass: {}", l);
+        }
+        log::info!("STACK-AUDIT hard pass done");
+    }
     // post-hard-pass transactional sink repair (AGNI_SINK_REPAIR=1)
     if repair::enabled(bounded_fallback) {
         repair::run(
@@ -4286,7 +4302,14 @@ fn check_path_invariants(grid: &OccupancyGrid, net_id: NetId, path: &RoutedPath)
                 "net {net_id}: cell {c:?} has no support (grid bottom) [support]"
             )),
             Some(bidx) => {
-                if grid.claimed(bidx) {
+                if grid.cell_wire_hazard(bidx)
+                    && !grid.index(*c).is_some_and(|i| grid.cell_ports(i))
+                {
+                    v.push(format!(
+                        "net {net_id}: cell {c:?} rests on a cell block below {below:?} \
+                         (cell dust/torch/repeater/solid is no support) [support]"
+                    ));
+                } else if grid.claimed(bidx) {
                     v.push(format!(
                         "net {net_id}: cell {c:?} rests on a headroom claim below {below:?} \
                          (air, cannot support) [support]"
@@ -4544,6 +4567,97 @@ fn net_repeater_loops(nid: NetId, paths: &[RoutedPath]) -> Vec<String> {
     v
 }
 
+/// Route-only audit (no occupancy grid read for the geometry): the stored
+/// paths of all nets are the wires the exporter will place, so their
+/// vertical stacking is checked from the paths themselves. A wire directly on
+/// a wire is DRC.SUP.1 (no solid under the upper one) and, between nets,
+/// ERC.SHORT.3. The grid-based checks miss it whenever the grid disagrees
+/// with the paths, so that disagreement is reported too ([grid-desync]: a
+/// path cell whose grid word is not its net's).
+fn route_geometry_audit(
+    grid: &OccupancyGrid,
+    routes: &HashMap<NetId, Vec<RoutedPath>>,
+) -> Vec<String> {
+    let mut nets: Vec<NetId> = routes.keys().copied().collect();
+    nets.sort_unstable();
+    let total: usize = routes.values().flat_map(|ps| ps.iter().map(|p| p.cells.len())).sum();
+    let mut owner: HashMap<Pos3, NetId> = HashMap::with_capacity(total);
+    let mut v = Vec::new();
+    for &nid in &nets {
+        for p in &routes[&nid] {
+            for c in &p.cells {
+                if let Some(o) = owner.insert(*c, nid) {
+                    if o != nid {
+                        v.push(format!(
+                            "net {nid}: cell {c:?} is also a wire of net {o} [overlap]"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for &nid in &nets {
+        let mut seen: HashSet<Pos3> = HashSet::new();
+        for p in &routes[&nid] {
+            for c in &p.cells {
+                if !seen.insert(*c) {
+                    continue;
+                }
+                let below = Pos3::new(c.x, c.y - 1, c.z);
+                if let Some(&o) = owner.get(&below) {
+                    v.push(format!(
+                        "net {nid}: wire {c:?} rests on net {o}'s wire at {below:?} [stack]"
+                    ));
+                }
+                if let Some(i) = grid.index(*c) {
+                    if grid.net_at_index(i) != Some(nid) {
+                        v.push(format!(
+                            "net {nid}: path cell {c:?} holds {:?} in the grid [grid-desync]",
+                            grid.net_at_index(i).map(|n| n as i64).unwrap_or(grid.occ(i) as i32 as i64)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+/// AGNI_STACK_AUDIT=1: stage-by-stage diagnostic (hard pass end, every
+/// accepted sink repair): wires of `nets` resting on any grid wire, and
+/// their path cells whose grid word is not theirs.
+pub(super) fn stack_audit_on() -> bool {
+    static B: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("AGNI_STACK_AUDIT").map(|v| v == "1").unwrap_or(false))
+}
+
+pub(super) fn stack_audit_nets(
+    grid: &OccupancyGrid,
+    routes: &HashMap<NetId, Vec<RoutedPath>>,
+    nets: &[NetId],
+) -> Vec<String> {
+    let mut v = Vec::new();
+    for &nid in nets {
+        for (bi, p) in routes.get(&nid).into_iter().flatten().enumerate() {
+            for c in &p.cells {
+                let Some(i) = grid.index(*c) else { continue };
+                if grid.net_at_index(i) != Some(nid) {
+                    v.push(format!("net {nid} branch {bi}: path cell {c:?} grid occ {:#x} [grid-desync]", grid.occ(i)));
+                }
+                for (dy, what) in [(-1, "below"), (1, "above")] {
+                    let n = Pos3::new(c.x, c.y + dy, c.z);
+                    if let Some(j) = grid.index(n) {
+                        if grid.is_wire(j) {
+                            v.push(format!("net {nid} branch {bi}: wire {c:?} has a wire {what} at {n:?} (net {:?}) [stack]", grid.net_at_index(j)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
 /// Run the commit-time invariant checker over every path in a routed set.
 /// `grid` must be consistent with `routes` (see `check_path_invariants`).
 fn validate_routes(
@@ -4552,7 +4666,7 @@ fn validate_routes(
 ) -> Vec<String> {
     let mut nets: Vec<NetId> = routes.keys().copied().collect();
     nets.sort_unstable();
-    let mut all = Vec::new();
+    let mut all = route_geometry_audit(grid, routes);
     for nid in nets {
         for p in &routes[&nid] {
             all.extend(check_path_invariants(grid, nid, p));
@@ -6249,6 +6363,78 @@ mod lever_strong_power_tests {
         };
         let v = check_path_invariants(&grid, 2, &path);
         assert!(v.iter().any(|m| m.contains("[lever-strong-power]")), "{v:?}");
+    }
+}
+
+#[cfg(test)]
+mod cell_top_support_tests {
+    use super::*;
+
+    /// pico_dma8_rf s1: a routed wire dipped one level (y 3 -> 2 -> 3) onto
+    /// the falling-launch DFF's only top-layer block, the dust at local
+    /// (4,1,3) (clock net). The interior sentinel read as a solid support
+    /// and the isolation ring only looks cardinally, so nothing refused it;
+    /// sign-off found DRC.SUP.1 + ERC.SHORT.3. The same marking as
+    /// `route_guarded` for a height-2 cell with that block.
+    #[test]
+    fn no_wire_on_a_cell_top_block() {
+        let mut grid = OccupancyGrid::new(GridBounds::new(0, 20, 0, 20, 8));
+        let cell = Pos3::new(4, 0, 4);
+        let (w, h, d) = (6, 2, 7);
+        for x in 0..w {
+            for y in -1..h {
+                for z in 0..d {
+                    grid.mark_cell_interior(cell + Pos3::new(x, y, z));
+                }
+            }
+        }
+        let blocks = [Pos3::new(4, 0, 3), Pos3::new(4, 1, 3), Pos3::new(3, 0, 3)];
+        for b in blocks {
+            grid.mark_cell_wire_hazard(cell + b);
+        }
+        let dust = cell + Pos3::new(4, 1, 3);
+        let on_dust = Pos3::new(dust.x, dust.y + 1, dust.z);
+        // over cell air (interior, no block) a wire is fine; on the dust it is not
+        let over_air = cell + Pos3::new(1, 2, 3);
+        assert!(grid.passability(&over_air, 7, 0, false, None).is_some());
+        assert_eq!(grid.passability(&on_dust, 7, 0, false, None), None);
+        assert_eq!(grid.passability(&on_dust, 7, 0, false, Some(5)), None);
+        // the dip the router built is flagged by the commit-time checker
+        let cells = vec![
+            Pos3::new(on_dust.x, 3, on_dust.z + 1),
+            on_dust,
+            Pos3::new(on_dust.x, 3, on_dust.z - 1),
+        ];
+        for c in &cells {
+            grid.mark(*c, 7);
+        }
+        let path = RoutedPath {
+            cells,
+            claims: Vec::new(),
+            start_strength: 15,
+            sink_min: 1,
+            repeaters: Vec::new(),
+        };
+        let v = check_path_invariants(&grid, 7, &path);
+        assert!(v.iter().any(|m| m.contains("rests on a cell block")), "{v:?}");
+    }
+
+    /// Routed wire on routed wire (any nets) is caught from the paths alone.
+    #[test]
+    fn route_audit_catches_stacked_wires() {
+        let grid = OccupancyGrid::new(GridBounds::new(0, 20, 0, 20, 8));
+        let p = |cells: Vec<Pos3>| RoutedPath {
+            cells,
+            claims: Vec::new(),
+            start_strength: 15,
+            sink_min: 1,
+            repeaters: Vec::new(),
+        };
+        let mut routes = HashMap::new();
+        routes.insert(1, vec![p(vec![Pos3::new(5, 0, 5), Pos3::new(6, 0, 5)])]);
+        routes.insert(2, vec![p(vec![Pos3::new(6, 1, 4), Pos3::new(6, 1, 5)])]);
+        let v = route_geometry_audit(&grid, &routes);
+        assert!(v.iter().any(|m| m.contains("[stack]") && m.contains("net 2")), "{v:?}");
     }
 }
 
