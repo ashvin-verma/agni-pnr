@@ -652,9 +652,14 @@ pub(super) fn build(
             let seeds: Vec<Pos3> = if pass == 0 {
                 sk.sink_seeds[i].clone()
             } else {
-                // second chance: any drop seed within reach
+                // second chance: any drop seed within reach, or any cell of the
+                // net already built (an earlier drop) that still has strength
                 let reach = 2 * cfg.tile.max(16) as u32 + 12;
-                all_seeds.iter().copied().filter(|c| manhattan(c, &sink) <= reach).collect()
+                let mut v: Vec<Pos3> = all_seeds.iter().copied().filter(|c| manhattan(c, &sink) <= reach).collect();
+                v.extend(t.strength_at.iter().filter(|(c, st)| **st >= 2 && manhattan(c, &sink) <= 48).map(|(c, _)| *c));
+                v.sort_by_key(|c| (c.y, c.z, c.x));
+                v.dedup();
+                v
             };
             match route_net_astar(grid, astar, net, &seeds, &t.strength_at, &t.rep_dirs, sink, smin, config, None, bounded_fallback) {
                 Some((mut routed, _)) => {
