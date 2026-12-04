@@ -1,0 +1,11 @@
+# picorv32 + ROM + 4x4 int8 systolic array (sa4.v), register file as a macro (examples/rom,
+# flow.sh pico_sa_rf with AGNI_MEM_MACRO=1; docs/multi_macro.md).
+design:
+  top: pico_sa
+  netlist: examples/rom/pico_sa_rf_synth.json
+synthesis:
+  memories:
+    regfile: macro
+test:
+  kind: vectors
+  vectors: examples/rom/pico_sa.tv

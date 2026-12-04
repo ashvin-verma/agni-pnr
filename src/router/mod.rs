@@ -9,6 +9,7 @@ mod ckpt;
 mod par;
 mod repair;
 mod spine;
+mod ctree;
 
 const MAX_SIGNAL_STRENGTH: i32 = 15;
 /// Strength modeled at a top-level input port (a lever drives the wire
@@ -2075,7 +2076,54 @@ fn route_guarded(
         .max()
         .unwrap_or(0)
         .max(0);
-    let bounds = GridBounds::new(min_x, max_x, min_z, max_z, config.routing_layers + top_base);
+    // low-skew trees (route.clock_tree): the clock and, optionally, high-fan-out
+    // input-port nets (reset), each on its own layer above the routing stack
+    let stack_top = config.routing_layers + top_base - 1;
+    let mut tree_nets: Vec<ctree::TreeNet> = Vec::new();
+    if ctree::enabled() {
+        let tc = &crate::config::get().route.tree;
+        let ctype: HashMap<u32, &str> = netlist.cells.iter().map(|c| (c.id, c.cell_type.as_str())).collect();
+        let is_clock = |net: &crate::netlist::Net| {
+            net.sinks.len() >= tc.min_sinks
+                && net.sinks.iter().any(|(cid, port)| port == "C" && ctype.get(cid).map(|t| celllib.is_seq(t)).unwrap_or(false))
+        };
+        let mut clocks: Vec<&crate::netlist::Net> = netlist.nets.iter().filter(|n| is_clock(n)).collect();
+        clocks.sort_by_key(|n| Reverse(n.sinks.len()));
+        let mut resets: Vec<&crate::netlist::Net> = if tc.reset {
+            netlist
+                .nets
+                .iter()
+                .filter(|n| {
+                    !is_clock(n)
+                        && n.sinks.len() >= tc.reset_min_sinks
+                        && n.driver.as_ref().map(|d| d.0 == u32::MAX).unwrap_or(false)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        resets.sort_by_key(|n| Reverse(n.sinks.len()));
+        for (k, (n, kind)) in clocks
+            .iter()
+            .map(|n| (*n, "clock"))
+            .chain(resets.iter().map(|n| (*n, "reset")))
+            .enumerate()
+        {
+            tree_nets.push(ctree::TreeNet { net: n.id, y: stack_top + 2 + ctree::LAYERS_PER_TREE * k as i32, kind });
+        }
+        println!(
+            "ctree: {} tree net(s) (kind, net, layer): {:?}",
+            tree_nets.len(),
+            tree_nets.iter().map(|t| (t.kind, t.net, t.y)).collect::<Vec<_>>()
+        );
+    }
+    let bounds = GridBounds::new(
+        min_x,
+        max_x,
+        min_z,
+        max_z,
+        config.routing_layers + top_base + ctree::LAYERS_PER_TREE * tree_nets.len() as i32,
+    );
     let mut grid = OccupancyGrid::new(bounds);
     grid.lever_guard = lever_guard;
     grid.log_layout();
@@ -2316,6 +2364,8 @@ fn route_guarded(
         &net_endpoints,
         &top_level_ports,
         &spine_nets,
+        &tree_nets,
+        stack_top,
         config,
         &|rt| crate::sim::timing::Graph::build(netlist, celllib, placement, rt),
     );
@@ -3033,6 +3083,8 @@ fn route_with_negotiation(
     net_endpoints: &[NetEndpoints],
     top_level_ports: &HashSet<Pos3>,
     spine_nets: &HashSet<NetId>,
+    tree_nets: &[ctree::TreeNet],
+    stack_top: i32,
     config: &RouterConfig,
     timing: &dyn Fn(&RoutingResult) -> crate::sim::timing::Graph,
 ) -> (Vec<Wire>, Vec<RepeaterPlacement>, RoutingStats, Vec<String>) {
@@ -3135,6 +3187,20 @@ fn route_with_negotiation(
                 spine_done.insert(i);
             }
         }
+    }
+    // Low-skew trees (route.clock_tree): built before everything else, frozen.
+    if !tree_nets.is_empty() && hard_fail_loaded.is_none() {
+        for tn in tree_nets {
+            let Some(&i) = index_by_net.get(&tn.net) else { continue };
+            if spine_done.contains(&i) {
+                continue;
+            }
+            if let Some(rep) = ctree::build(grid, astar, &net_endpoints[i], tn, config, &mut routes, bounded_fallback) {
+                fully_routed[i] = rep.unrouted == 0;
+                spine_done.insert(i);
+            }
+        }
+        ctree::block_above(grid, stack_top);
     }
     let hard_order: Vec<usize> = (0..net_endpoints.len().min(if hard_fail_loaded.is_some() { 0 } else { route_first_n }))
         .filter(|&i| attempt[i] && !spine_done.contains(&i))

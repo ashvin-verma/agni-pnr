@@ -150,7 +150,7 @@ class Timing:
     """Placement-time STA (same model as src/sim/timing.rs with distance-based
     wire delay): per driver->sink arc criticality for --timing-w."""
 
-    def __init__(self, D, dev, tier=None, via_rt=VIA_RT):
+    def __init__(self, D, dev, tier=None, via_rt=VIA_RT, uniform_clock=False):
         P = D["P"]
         cells, ports, nets = P["cells"], P["ports"], P["nets"]
         self.n = len(cells)
@@ -189,6 +189,8 @@ class Timing:
         self.via_rt = via_rt
         self.via = via_rt * (lt[self.sc] != lt[np.maximum(self.dc, 0)]) * (self.dc >= 0)
         self.clk_port = clk_port
+        # balanced clock tree (route.clock_tree): every flop sees the same arrival
+        self.uniform_clock = uniform_clock
         # virtual cell n drives the input ports
         flop = np.append(flop, True)
         self.flop = flop
@@ -215,7 +217,7 @@ class Timing:
     def sta(self, px, pz, cell_x, cell_z):
         wd = (np.abs(px[self.src] - px[self.dst]) + np.abs(pz[self.src] - pz[self.dst])) / BLOCKS_PER_RT + self.via
         clk = np.zeros(self.n + 1)
-        if self.clk_port is not None:
+        if self.clk_port is not None and not self.uniform_clock:
             clk[: self.n] = (np.abs(cell_x - px[self.clk_port]) + np.abs(cell_z - pz[self.clk_port])) / BLOCKS_PER_RT
             clk[: self.n] += self.via_rt * (self.lt[: self.n] != 0)
         at = np.where(self.flop, clk + self.delay, -1e9)
@@ -287,6 +289,10 @@ def main():
     ap.add_argument("--macro-hold-w", type=float, default=0.0,
                     help="macro SA: weight of the clock-skew (hold) proxy, worst macro-to-flop skew beyond "
                          "16 rt within 6 comb levels (0 = off)")
+    ap.add_argument("--clock-model", choices=["port", "uniform"], default="port",
+                    help="placement-STA clock arrival: Manhattan distance from the clock port / 13.5 "
+                         "(port, the routed ordinary clock net) or the same at every flop (uniform, "
+                         "route.clock_tree: htree)")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
     a = ap.parse_args()
@@ -386,7 +392,7 @@ def main():
     opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
 
     pin_total_cap = None
-    timing = Timing(D, dev, part, a.via_rt) if a.timing_w > 0 else None
+    timing = Timing(D, dev, part, a.via_rt, a.clock_model == "uniform") if a.timing_w > 0 else None
 
     def run_sta(update):
         with torch.no_grad():

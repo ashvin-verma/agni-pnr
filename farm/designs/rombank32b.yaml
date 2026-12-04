@@ -1,0 +1,7 @@
+# rombank32b: ROM-bank macro-placement benchmark (examples/rom/gen_rombank.py, docs/macro_placement.md).
+design:
+  top: rombank32b
+  netlist: examples/rom/rombank32b_synth.json
+test:
+  kind: vectors
+  vectors: examples/rom/rombank32b.tv

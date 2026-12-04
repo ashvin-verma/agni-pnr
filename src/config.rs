@@ -183,6 +183,11 @@ section!(
         repair: Repair = Repair::default(),
         parallel: Parallel = Parallel::default(),
         spine: Spine = Spine::default(),
+        /// low-skew clock / reset distribution (src/router/ctree.rs, docs/clock_tree.md):
+        /// off (the clock is an ordinary net) or htree (a pruned H-tree on dedicated layers
+        /// above the routing stack, matched repeater counts, balanced drops)
+        clock_tree: ClockTree = ClockTree::Off,
+        tree: Tree = Tree::default(),
         lattice: Lattice = Lattice::default(),
     }
 );
@@ -287,6 +292,22 @@ section!(Spine {
     stub_max: i32 = 16,
     y: i32 = 6,
     rep: i32 = 8,
+});
+
+section!(Tree {
+    /// H-tree leaf tile: recursion stops when a tile is at most this many blocks on both sides
+    tile: i32 = 32,
+    /// clock nets (a sink on a sequential C pin) with fewer sinks keep ordinary routing
+    min_sinks: usize = 32,
+    /// also build a tree for every net driven by a top-level input port with at least
+    /// `reset_min_sinks` sinks (resetn): its arrival matches the clock's insertion delay
+    reset: bool = false,
+    reset_min_sinks: usize = 64,
+    /// raise drop repeater delays so every sink of a tree has the same arrival
+    balance: bool = true,
+    /// gpl's placement-STA clock model when clock_tree is on: uniform arrival (no skew)
+    /// instead of Manhattan distance from the clock port (`flow`)
+    gpl_uniform_clock: bool = true,
 });
 
 section!(Lattice {
@@ -436,6 +457,7 @@ enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
+enum_kebab!(ClockTree { Off = "off", Htree = "htree" });
 enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });

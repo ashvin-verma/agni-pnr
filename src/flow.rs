@@ -193,6 +193,10 @@ fn gpl(c: &config::Config, netlist: &str, dir: &Path, cli: &Cli) -> Result<PathB
     if c.place.macro_place != config::GplMacroPlace::Push {
         cmd.arg("--macro-place").arg(c.place.macro_place.as_str());
     }
+    if c.route.clock_tree != config::ClockTree::Off && c.route.tree.gpl_uniform_clock {
+        // a balanced clock tree arrives at every flop at the same time
+        cmd.arg("--clock-model").arg("uniform");
+    }
     cmd.args(&c.place.gpl_args).arg(&prob).arg(&pos);
     let log = std::fs::File::create(dir.join("gpl.log"))?;
     cmd.stdout(log.try_clone()?).stderr(log);

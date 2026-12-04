@@ -58,7 +58,7 @@ test:
 | `flow` | `large_nets` (the size gate, 500) |
 | `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `macro_place` (push / sa: gpl `--macro-place`), `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache`, `rom_mux` (2-D ROM words per row, log2; auto) |
-| `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `lattice` |
+| `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `clock_tree` (off / htree: low-skew H-tree on its own layers, docs/clock_tree.md), `tree` (`tile` 32, `min_sinks` 32, `reset` false, `reset_min_sinks` 64, `balance` true, `gpl_uniform_clock` true), `lattice` |
 | `signoff` | `engine`, `parity`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
 | `test` | `kind` (none / settle / vectors / cpu / wishbone), `vectors`, `settle_ticks`, `max_vectors`, `programs`, `wb_program`, `wb_expect`, `cycles`, `reset_cycles`, `extra_args` |
 | `diag` | sampling, dumps, checkpoints, probes (never part of a signed-off result) |
