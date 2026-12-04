@@ -58,8 +58,8 @@ test:
 | `flow` | `large_nets` (the size gate, 500) |
 | `place` | `engine` (gpl / anneal / rows), `seed`, `timing_weight`, `macro_place` (push / sa: gpl `--macro-place`), `gpl_args`, `init` (saved positions), `refine_temp`, `layers` (1 / 2 = 3D), `target_util`, `macro_pack`, `die_scale`, `spacing_x/z`, `spacing_z_override`, `only_spacing`, `port_pitch`, `max_chunks` |
 | `macros` | `placement` (tier / edge), `cache`, `rom_mux` (2-D ROM words per row, log2; auto) |
-| `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `clock_tree` (off / htree: low-skew H-tree on its own layers, docs/clock_tree.md), `tree` (`tile` 32, `min_sinks` 32, `reset` false, `reset_min_sinks` 64, `balance` true, `gpl_uniform_clock` true), `lattice` |
-| `signoff` | `engine`, `parity`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `timing_report` |
+| `route` | penalties, stub depths, hazard rule, corridors, bands, `full_state`, `cap`, `tube`, `timing_route`, `negotiation`, `repair`, `parallel`, `spine`, `clock_tree` (off / htree / fishbone: low-skew H-tree on its own layers, docs/clock_tree.md), `tree` (`tile` 32, `min_sinks` 32, `reset` false, `reset_min_sinks` 64, `balance` true, `gpl_uniform_clock` true), `lattice` |
+| `signoff` | `engine`, `parity`, `vanilla_rules`, `drc` (auto / on / off), `drc_stub_depth`, `drc_examples`, `router_check`, `contract` (two-speed / lockstep, `--signoff`, docs/signoff.md), `period` (policy sta / fixed, `margin` (1.10), `period_rt`, `high_rt`, `hold_margin_rt`, `apply_delay_rt`, `sweep_rt`, `sweep_frac` (`--sweep-frac`)), `lockstep` (`enable`, `dump`, `settle_watch`), `burnout` (`mode` window / full / off, `window` (200 cycles), `hot` (true); `signoff.burnout: full` sets the mode; docs/vanilla_compat.md section 3.1), `timing_report` |
 | `test` | `kind` (none / settle / vectors / cpu / wishbone), `vectors`, `settle_ticks`, `max_vectors`, `programs`, `wb_program`, `wb_expect`, `cycles`, `reset_cycles`, `extra_args` |
 | `diag` | sampling, dumps, checkpoints, probes (never part of a signed-off result) |
 | `tools` | `python`, `gpl` |
@@ -75,14 +75,14 @@ CLI flags for these. Their CLI defaults equal the config defaults (unit test
 
 | value | meaning | status |
 |---|---|---|
-| `mchprs-redpiler` | the agni-parity MCHPRS fork (c682eec) in legacy mode (= upstream MCHPRS), un-optimised redpiler, in process (default, today's sign-off) | built |
+| `mchprs-redpiler` | the agni-parity MCHPRS fork (f5cd320, 2026-12-04; was c682eec) in legacy mode (= upstream MCHPRS), un-optimised redpiler, in process (default, today's sign-off) | built |
 | `mchprs-interp` | the same fork, interpreted engine | built |
 | `mchprs-fork-vanilla` | the fork in vanilla parity mode (redpiler); same as `signoff.parity: true` | built |
 | `vanilla` | a vanilla Minecraft server | not yet: error |
 
 `signoff.vanilla_rules` (default `true`, was `AGNI_VANILLA`, `0` = off) selects the vanilla rule
 set (`drc::vanilla_rules()`): VAN/ANA DRC classes, `McSim::load` pastes the settled vanilla
-schematic, torch burnout (VAN.BURN.2, interpreted engine) fails sign-off, and `build` also writes
+schematic, torch burnout (VAN.BURN.2, interpreted engine, over the windows `signoff.burnout` selects) fails sign-off, and `build` also writes
 `<out>.vanilla.schem`. Vanilla is the main flow; `false` is the MCHPRS-only rule set.
 
 `signoff.parity` (default `false`, was `AGNI_VANILLA_PARITY=1`; also on with
@@ -252,7 +252,8 @@ ignored sweeps in `src/celllib/rom_tests.rs`. `TEMP`/`TMP` (the temp dir) are th
 | `hold_violations` | hold sign-off |
 | `reg2reg`, `raw_period`, `period`, `high` | STA and the clock used |
 | `lockstep_wrong` | cycles with any pin differing |
-| `burnouts` | VAN.BURN.2 measured torch burnouts (interpreted engine runs) |
+| `burnouts` | VAN.BURN.2 measured torch burnouts (interpreted engine: `sim-mc`, and the windows of the published-period run per `signoff.burnout`) |
+| `burnout_window` | the burnout measurement: `mode`, `windows` ([start, end) cycles), `hot_score`, `cycles_measured`, `cycles`, `period`, `torch_offs`, `max_offs_30rt`, `interp_rt`, `interp_s`, `compiles`, `compile_s` |
 | `vectors` | vectors passed (`settle`, `vectors`) |
 | `check` | PASS / FAIL |
 | `seed`, `place_engine`, `positions_hash`, `gpl_s`, `signoff_argv` | `flow` |

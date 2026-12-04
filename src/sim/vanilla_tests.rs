@@ -50,3 +50,44 @@ fn vanilla_paste_settled_xor() {
 fn vanilla_paste_settled_counter4() {
     check("counter4");
 }
+
+/// Torch-burnout windows (`signoff.burnout`): the engine hands the world from the
+/// interpreted engine to redpiler and back mid-run, mid-cycle; the outputs must
+/// equal a run on the interpreted engine alone, cycle by cycle.
+#[test]
+fn engine_switch_matches_interp() {
+    use super::clocked::{Backend, Engine};
+    let design = "counter4";
+    let nl = crate::netlist::parse_yosys_json(&std::fs::read_to_string(format!("examples/{design}_synth.json")).unwrap()).unwrap();
+    let tb = crate::sim::parse_test_vectors(std::path::Path::new(&format!("examples/{design}.tv"))).unwrap();
+    let lib = CellLibrary::for_netlist(&nl);
+    let pl = crate::placer::place(&nl, &lib, &Default::default()).unwrap();
+    let rt = crate::router::route(&nl, &lib, &pl, &Default::default()).unwrap();
+    let schem = std::env::temp_dir().join("agni_switch_counter4_settled.schem");
+    crate::write_settled(&nl, &lib, &pl, &rt, &schem, 20000).unwrap();
+    let p = 60u64;
+    let trace = |mut e: Engine| {
+        e.set_clock("clk", p as u32, (p / 2) as u32, p);
+        let mut outs = e.mc.output_names();
+        outs.sort();
+        let mut t = Vec::new();
+        for k in 0..3 * tb.vectors.len() as u64 {
+            let tv = &tb.vectors[k as usize % tb.vectors.len()];
+            e.advance_to(k * p + 5).unwrap();
+            for (n, v) in &tv.inputs {
+                e.set_input(n, *v).unwrap();
+            }
+            e.advance_to((k + 1) * p - 1).unwrap();
+            t.push(outs.iter().map(|o| e.read_output(o).unwrap()).collect::<Vec<_>>());
+        }
+        (t, e.compiles, e.interp_rt)
+    };
+    let (want, _, _) = trace(Engine::new(McSim::load(&schem).unwrap(), Backend::Interp).unwrap());
+    let windows = vec![(0, 3 * p + 17), (7 * p + 31, 12 * p + 2), (20 * p, 21 * p)];
+    let (got, compiles, irt) = trace(Engine::with_interp_windows(McSim::load(&schem).unwrap(), windows).unwrap());
+    assert_eq!(compiles, 3, "one compile after each window");
+    assert_eq!(irt, 3 * p + 17 + 5 * p - 29 + p);
+    assert_eq!(got, want, "engine switches must not change the outputs");
+    let (rp, _, _) = trace(Engine::new(McSim::load(&schem).unwrap(), Backend::Redpiler).unwrap());
+    assert_eq!(rp, want);
+}

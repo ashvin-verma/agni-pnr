@@ -49,6 +49,17 @@ pub struct Engine {
     clk: Option<ClockDrv>,
     /// scheduled state samples (at-speed sign-off), read at their exact tick
     pub probes: StateProbes,
+    /// rt ranges [start, end) run on the interpreted engine, the rest on
+    /// redpiler (torch-burnout windows, `signoff.burnout`); sorted, disjoint
+    interp_windows: Vec<(u64, u64)>,
+    /// rt ticked on the interpreted engine and the wall time it took
+    pub interp_rt: u64,
+    pub interp_secs: f64,
+    /// redpiler compiles (the initial one included) and their wall time
+    pub compiles: u32,
+    pub compile_secs: f64,
+    /// `mc.now` at construction (the torch monitor's clock runs on from it)
+    mc_off: u64,
 }
 
 /// Level checks scheduled at exact ticks: `advance_to` reads every probe
@@ -96,27 +107,89 @@ impl Engine {
             now: 0,
             clk: None,
             probes: StateProbes { keep: 64, ..Default::default() },
+            interp_windows: Vec::new(),
+            interp_rt: 0,
+            interp_secs: 0.0,
+            compiles: 0,
+            compile_secs: 0.0,
+            mc_off: 0,
         };
+        e.mc_off = e.mc.now;
         for n in e.mc.input_names() {
             e.levers.insert(n, false);
         }
         if backend == Backend::Redpiler {
-            let w = &e.mc.world;
-            let bounds = (
-                BlockPos::new(0, 0, 0),
-                BlockPos::new(w.x_size * 16 - 1, w.y_size * 16 - 1, w.z_size * 16 - 1),
-            );
-            let mut c = Compiler::default();
-            c.compile(
-                &e.mc.world,
-                bounds,
-                CompilerOptions::default(),
-                e.mc.world.to_be_ticked.clone(),
-                Arc::new(TaskMonitor::default()),
-            );
-            e.rp = Some(c);
+            e.to_redpiler();
         }
         Ok(e)
+    }
+
+    /// Like `new` with `backend` redpiler, but the rt ranges `windows`
+    /// ([start, end), sorted, disjoint) run on the interpreted engine, which
+    /// sees every torch turn-off (VAN.BURN.2); state moves between the two
+    /// engines at the window edges (`Compiler::reset` writes redpiler's
+    /// blocks and scheduled ticks back into the world; a compile takes them).
+    pub fn with_interp_windows(mc: McSim, windows: Vec<(u64, u64)>) -> Result<Self> {
+        let start_interp = windows.first().map_or(false, |w| w.0 == 0 && w.1 > 0);
+        let mut e = Self::new(mc, if start_interp { Backend::Interp } else { Backend::Redpiler })?;
+        e.interp_windows = windows.into_iter().filter(|w| w.1 > w.0).collect();
+        Ok(e)
+    }
+
+    fn bounds(&self) -> (BlockPos, BlockPos) {
+        let w = &self.mc.world;
+        (BlockPos::new(0, 0, 0), BlockPos::new(w.x_size * 16 - 1, w.y_size * 16 - 1, w.z_size * 16 - 1))
+    }
+
+    /// Compile the world (and its scheduled ticks, which redpiler takes
+    /// over) and tick redpiler from now on.
+    fn to_redpiler(&mut self) {
+        if self.rp.is_some() {
+            return;
+        }
+        let t0 = Instant::now();
+        let bounds = self.bounds();
+        // redpiler owns the scheduled ticks from here; `reset` hands them back
+        let ticks = std::mem::take(&mut self.mc.world.to_be_ticked);
+        let mut c = Compiler::default();
+        c.compile(&self.mc.world, bounds, CompilerOptions::default(), ticks, Arc::new(TaskMonitor::default()));
+        self.rp = Some(c);
+        self.dirty = false;
+        self.compiles += 1;
+        self.compile_secs += t0.elapsed().as_secs_f64();
+    }
+
+    /// Write redpiler's state (blocks, scheduled ticks) back into the world
+    /// and tick the interpreted engine from now on.
+    fn to_interp(&mut self) {
+        let bounds = self.bounds();
+        if let Some(mut c) = self.rp.take() {
+            // `reset` hands back the scheduled ticks and comparator entities but writes blocks
+            // only in io_only mode: the blocks come from a flush (every node changed since the
+            // compile, which started from this world)
+            c.flush(&mut self.mc.world);
+            c.reset(&mut self.mc.world, bounds);
+        }
+        self.dirty = false;
+        // the torch monitor's clock follows the engine's (redpiler does not advance it)
+        self.mc.now = self.mc_off + self.now;
+    }
+
+    /// Switch engines at the interpreted windows' edges (before the tick of `now`).
+    fn follow_windows(&mut self) {
+        if self.interp_windows.is_empty() {
+            return;
+        }
+        let now = self.now;
+        while self.interp_windows.first().map_or(false, |w| w.1 <= now) {
+            self.interp_windows.remove(0);
+            if self.interp_windows.first().map_or(true, |w| w.0 > now) {
+                self.to_redpiler();
+            }
+        }
+        if self.rp.is_some() && self.interp_windows.first().map_or(false, |w| w.0 <= now) {
+            self.to_interp();
+        }
     }
 
     pub fn backend(&self) -> Backend {
@@ -141,12 +214,18 @@ impl Engine {
     }
 
     fn tick(&mut self) {
+        self.follow_windows();
         match &mut self.rp {
             Some(c) => {
                 c.tick();
                 self.dirty = true;
             }
-            None => self.mc.tick(),
+            None => {
+                let t0 = Instant::now();
+                self.mc.tick();
+                self.interp_rt += 1;
+                self.interp_secs += t0.elapsed().as_secs_f64();
+            }
         }
     }
 

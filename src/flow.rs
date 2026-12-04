@@ -66,6 +66,10 @@ pub fn signoff_args(c: &config::Config, netlist: &str, init: Option<&str>) -> Re
         }
         push(&mut a, "--backend", c.signoff.engine.backend()?.into());
         push(&mut a, "--signoff", c.signoff.contract.as_str().into());
+        let b = &c.signoff.burnout;
+        push(&mut a, "--burnout", b.mode.as_str().into());
+        push(&mut a, "--burnout-window", b.window.to_string());
+        push(&mut a, "--burnout-hot", b.hot.to_string());
         if !p.sweep_frac.is_empty() {
             let v: Vec<String> = p.sweep_frac.iter().map(|x| x.to_string()).collect();
             push(&mut a, "--sweep-frac", v.join(","));
@@ -224,7 +228,7 @@ mod tests {
         assert_eq!(
             a,
             "sim-cpu-mc --netlist n.json --placement-init p.json --refine-temp 0 --sta --sta-margin 1.1 \
-             --hold-margin-rt 16 --backend redpiler --signoff two-speed --compare-gate-level --lockstep 0 --cycles 1100"
+             --hold-margin-rt 16 --backend redpiler --signoff two-speed --burnout window --burnout-window 200 --burnout-hot true --compare-gate-level --lockstep 0 --cycles 1100"
         );
         c.test.kind = TestKind::Settle;
         c.test.vectors = Some("x.tv".into());
@@ -245,6 +249,8 @@ mod tests {
         assert_eq!(a.clk.signoff, c.signoff.contract.as_str());
         assert_eq!(a.clk.hold_margin_rt, c.signoff.period.hold_margin_rt);
         assert!(a.clk.sweep_frac.is_empty() && c.signoff.period.sweep_frac.is_empty());
+        let b = c.signoff.burnout;
+        assert_eq!((a.clk.burnout.as_str(), a.clk.burnout_window, a.clk.burnout_hot), (b.mode.as_str(), b.window, b.hot));
     }
 
     #[test]

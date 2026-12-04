@@ -7,8 +7,7 @@
 //! output ports.
 
 use crate::clocked_cmds::{
-    clock_plan, drive_runs, hold_verdict, parse_backend, prep_hold, prepare_mc, Check, ClockArgs, Cx,
-    Worlds,
+    clock_plan, drive_runs, hold_verdict, prep_hold, prepare_mc, BurnPlan, Check, ClockArgs, Cx, Worlds,
 };
 use crate::sim::clocked::{self, ClockCfg, Engine};
 use crate::sim::lockstep::{state_verdict, StatePlan};
@@ -72,16 +71,18 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     let crate::clocked_cmds::McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
     let mut worlds = Worlds::new(mc, &schem, Vec::new(), origin);
-    let backend = parse_backend(&a.clk.backend)?;
     // vanilla torch burnout (VAN.BURN) at the published clock: the first sign-off run
     crate::clocked_cmds::burn_check(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply)?;
-    let mut first = true;
+    // VAN.BURN.1 workload over the gate model's cycles; it also places the hot burnout window
+    let mut dynb = crate::sim::burnout::BurnDyn::new(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply);
+    workload(&cx, &tb, &clk, n, &mut dynb)?;
+    let bp = BurnPlan::new(&a.clk, Some(&dynb))?;
+    drop(dynb);
     let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
-        let mut eng = Engine::new(mc, backend)?;
-        let mut dynb = std::mem::take(&mut first).then(|| {
-            crate::sim::burnout::BurnDyn::new(&nl, &celllib, &placement, &routing, run.period, cp.high(run.period), apply)
-        });
-        run_once(a, &cx, &tb, &clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), dynb.as_mut())
+        let mut eng = bp.engine(run, mc)?;
+        let ok = run_once(a, &cx, &tb, &clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt())?;
+        bp.verdict(run, &eng)?;
+        Ok(ok)
     })?;
     if !ok {
         println!("CHECK FAIL");
@@ -90,6 +91,27 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     hold_verdict(&nl, &hold)?;
     println!("CHECK PASS");
     crate::run::metric("check", "PASS");
+    Ok(())
+}
+
+/// The vectors on the gate model alone, each cycle's settled values into
+/// `dynb` (the same instants `run_once` reads: inputs applied, before the edge).
+fn workload(cx: &Cx, tb: &sim::Testbench, clk: &str, n: usize, dynb: &mut crate::sim::burnout::BurnDyn) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let mut gate = cx.gate()?;
+    for k in 0..=n {
+        for (name, v) in &tb.vectors[k.min(n - 1)].inputs {
+            gate.set_input(name, *v);
+        }
+        gate.propagate();
+        let gv: HashMap<u32, bool> = gate.net_values().into_iter().collect();
+        dynb.cycle(&gv);
+        if k == n {
+            break;
+        }
+        gate.step_clock(clk)?;
+    }
+    println!("VAN.BURN.1 workload profile: {} cycles on the gate model in {:.1}s", n + 1, t0.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -109,7 +131,6 @@ fn run_once(
     apply: u32,
     check: Check,
     launch: u32,
-    mut dynb: Option<&mut crate::sim::burnout::BurnDyn>,
 ) -> Result<bool> {
     anyhow::ensure!(apply + 1 < period, "period {} too short for input apply delay {}", period, apply);
     let mut gate = cx.gate()?;
@@ -142,9 +163,6 @@ fn run_once(
         eng.advance_to((k as u64 + 1) * p - 1)?;
 
         let gv: HashMap<u32, bool> = gate.net_values().into_iter().collect();
-        if let Some(d) = dynb.as_mut() {
-            d.cycle(&gv);
-        }
         let g = |n: u32| gv.get(&n).copied().unwrap_or(false);
         // (cell, pin, is an output whose cell inputs are all right)
         let mut bad = Vec::new();
@@ -254,10 +272,5 @@ fn run_once(
         );
     }
     println!("ran {} rt in {:.1}s = {:.0} rt/s", eng.now, secs, eng.now as f64 / secs.max(1e-9));
-    if let Some(d) = dynb {
-        let measured = crate::clocked_cmds::burn_measured(&eng.mc.burn, a.clk.backend == "interp");
-        crate::clocked_cmds::burn_dynamic(d)?;
-        measured?;
-    }
     Ok(ok)
 }

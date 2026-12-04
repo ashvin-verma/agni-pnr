@@ -193,7 +193,9 @@ What it rests on, and how vanilla compares:
   `sim::burnout`, docs/vanilla_compat.md) cover it: VAN.BURN.1 (static and per-cycle bounds,
   printed) and VAN.BURN.2 (the vanilla rule applied to measured MCHPRS torch turn-offs; interpreted
   engine only, a sign-off failure). Both run here on the at-speed run, i.e. at the published period
-  (`burn_check` with the plan's period, `BurnDyn` and `burn_measured` on the first sign-off run).
+  (`burn_check` with the plan's period; `BurnDyn` on the gate model; VAN.BURN.2 per `signoff.burnout`
+  on the first sign-off run, interpreted-engine windows inside the redpiler run since 2026-12-04,
+  docs/vanilla_compat.md section 3.1).
   Not rerun on the interpreted engine at the new periods in this branch (hours per CPU design).
 - **Nothing adopted here is MCHPRS-only.** Two runs instead of one, a per-cell sample time from the
   STA and a margin are all engine-independent; the old single-instant rule was not more

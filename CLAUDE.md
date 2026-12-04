@@ -748,7 +748,12 @@ The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules
   - The measurement decides: VAN.BURN.2, the vanilla rule applied to MCHPRS torch turn-offs. It
     is interpreted engine only.
   - pico_soc measured max 3 turn-offs per 30 rt over the full testbench, 0 burnouts; the suite max 4.
-  - Redpiler runs print `VAN.BURN.2 not measured ... UNVERIFIED`.
+  - Sign-off policy `signoff.burnout` (2026-12-04, docs/vanilla_compat.md 3.1): `window` (default) runs
+    200 cycles of the published-period run on the interpreted engine (cycles 0-99 from reset + the 100
+    hottest per the VAN.BURN.1 workload profile), the rest on redpiler (engine switch at the window edges:
+    flush + `Compiler::reset` hands blocks and scheduled ticks back, a compile takes them); `full` = that
+    whole run interpreted (release); `off` = UNVERIFIED (experiments). metrics `burnouts`, `burnout_window`.
+  - MCHPRS fork at f5cd320 (agni-parity; redpiler runs pistons) since 2026-12-04, was c682eec.
 - **Analog nets:** `(* agni_analog = L *)` on a wire. The router uses no repeater and keeps
   the strength budget to the sink. `RoutingResult.analog` predicts each sink strength. Test:
   predicted 3, MCHPRS 3.

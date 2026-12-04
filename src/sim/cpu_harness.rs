@@ -148,6 +148,52 @@ impl PinPort for GatePort<'_> {
     }
 }
 
+/// Gate-level backend that hands each cycle's settled net values (inputs
+/// applied, before the edge) to a `BurnDyn`: the VAN.BURN.1 workload profile
+/// that places the hot torch-burnout window (`signoff.burnout`).
+pub struct ProfiledGate<'a> {
+    pub sim: &'a mut PostPnrSim,
+    pub dynb: Option<&'a mut crate::sim::burnout::BurnDyn>,
+}
+
+impl ProfiledGate<'_> {
+    fn note(&mut self) {
+        if let Some(d) = self.dynb.as_mut() {
+            let gv: std::collections::HashMap<u32, bool> = self.sim.net_values().into_iter().collect();
+            d.cycle(&gv);
+        }
+    }
+}
+
+impl CpuPort for ProfiledGate<'_> {
+    fn set_resetn(&mut self, level: bool) -> Result<()> {
+        GatePort(&mut *self.sim).set_resetn(level)
+    }
+    fn drive(&mut self, ready: bool, rdata: u32) -> Result<()> {
+        GatePort(&mut *self.sim).drive(ready, rdata)
+    }
+    fn sample(&mut self) -> Result<BusSample> {
+        GatePort(&mut *self.sim).sample()
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        self.note();
+        CpuPort::clock_edge(&mut GatePort(&mut *self.sim))
+    }
+}
+
+impl PinPort for ProfiledGate<'_> {
+    fn apply(&mut self, inputs: &[(&str, usize, u32)]) -> Result<()> {
+        GatePort(&mut *self.sim).apply(inputs)
+    }
+    fn read(&mut self, name: &str, width: usize) -> Result<u32> {
+        GatePort(&mut *self.sim).read(name, width)
+    }
+    fn clock_edge(&mut self) -> Result<()> {
+        self.note();
+        PinPort::clock_edge(&mut GatePort(&mut *self.sim))
+    }
+}
+
 /// Run the CPU with the testbench_ez memory model.
 /// `reset_cycles` low-reset cycles, then `run_cycles` of execution.
 pub fn run(sim: &mut PostPnrSim, reset_cycles: u32, run_cycles: u32) -> Result<CpuHarnessReport> {
