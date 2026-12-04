@@ -3201,6 +3201,10 @@ fn route_with_negotiation(
             }
         }
         ctree::block_above(grid, stack_top);
+        if cfg.diag.tree_only {
+            println!("ctree: diag.tree_only set, stopping after the trees");
+            std::process::exit(0);
+        }
     }
     let hard_order: Vec<usize> = (0..net_endpoints.len().min(if hard_fail_loaded.is_some() { 0 } else { route_first_n }))
         .filter(|&i| attempt[i] && !spine_done.contains(&i))

@@ -411,6 +411,8 @@ pub fn place(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerConfig) ->
         }
     }
 
+    clock_port_mid(netlist, celllib, &mut port_positions, max_x);
+
     log::info!(
         "placed {} cells ({} probes), bounding box: {}x x {}z",
         cell_positions.len(),
@@ -1293,4 +1295,33 @@ impl SimpleRng {
         let range = (max - min + 1) as u64;
         min + (self.next_u64() % range) as i32
     }
+}
+
+/// `route.tree.clock_port: mid` (with a clock tree): the clock pad moves to
+/// the middle of the north edge (swapping with the port bit already there),
+/// so the tree's feeder runs half the die height, not half its perimeter.
+/// A pad position is the designer's choice; port timing is unchanged.
+fn clock_port_mid(netlist: &Netlist, celllib: &CellLibrary, ports: &mut HashMap<String, Pos3>, max_x: i32) {
+    let gc = crate::config::get();
+    if gc.route.clock_tree == crate::config::ClockTree::Off || gc.route.tree.clock_port != crate::config::ClockPort::Mid {
+        return;
+    }
+    let ctype: HashMap<u32, &str> = netlist.cells.iter().map(|c| (c.id, c.cell_type.as_str())).collect();
+    let Some(clk) = netlist
+        .nets
+        .iter()
+        .filter(|n| n.driver.as_ref().map_or(false, |d| d.0 == TOP_LEVEL_PORT_CELL_ID))
+        .max_by_key(|n| n.sinks.iter().filter(|(c, p)| p == "C" && ctype.get(c).map_or(false, |t| celllib.is_seq(t))).count())
+    else {
+        return;
+    };
+    let name = clk.driver.as_ref().unwrap().1.clone();
+    let Some(&cp) = ports.get(&name) else { return };
+    let pitch = port_pitch().max(1);
+    let mid = Pos3::new((max_x / 2) / pitch * pitch, cp.y, cp.z);
+    if let Some(other) = ports.iter().find(|(_, p)| **p == mid).map(|(n, _)| n.clone()) {
+        ports.insert(other, cp);
+    }
+    ports.insert(name.clone(), mid);
+    log::info!("clock port {} moved from x {} to the north edge middle x {}", name, cp.x, mid.x);
 }

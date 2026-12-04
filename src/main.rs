@@ -631,6 +631,15 @@ pub(crate) fn do_pnr(
         router_config.bend_penalty = v;
     }
     let (pl, mut rt) = pnr_best_spacing(netlist, &celllib, cli, cli.anneal, &router_config)?;
+    // useful skew: clock repeater delays from the timing constraints (docs/clock_tree.md)
+    if config::get().route.tree.skew && rt.stats.failed_nets == 0 {
+        if let Some(r) = sim::skew::schedule(netlist, &celllib, &pl, &mut rt, sim::hold::MARGIN) {
+            run::metric("skew_model_before", r.before);
+            run::metric("skew_model_after", r.after);
+            run::metric("skew_repeaters_changed", r.changed);
+            run::metric("route_hash", format!("{:016x}", route_hash(netlist, &pl, &rt)));
+        }
+    }
     // pulsed-latch flops: min-delay padding before sign-off and export
     if celllib.dff_pulse && rt.stats.failed_nets == 0 {
         sim::hold::pad_pulse(netlist, &celllib, &pl, &mut rt);

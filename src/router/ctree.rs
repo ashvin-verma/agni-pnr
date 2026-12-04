@@ -52,7 +52,10 @@ pub(super) const LAYERS_PER_TREE: i32 = 3;
 /// Repeater gap on tree lines: a repeater every <= 13 cells keeps >= 2 at the
 /// end of every line (15 at the repeater, -1 per cell). 14 (>= 1) cost 7% of
 /// the drops on SERV: they start from weaker leaf cells.
-const GAP: i32 = 13;
+/// `route.tree.gap` (default 13); at most 14 (a line end must keep >= 1).
+fn gap() -> i32 {
+    crate::config::get().route.tree.gap.clamp(4, 14)
+}
 
 /// A net built as a tree, and the layer its lines run on.
 #[derive(Clone, Copy, Debug)]
@@ -202,7 +205,7 @@ pub(super) fn rep_positions(n: i32, c: i32) -> Vec<i32> {
 
 /// Repeaters a line of `n` + 1 cells needs (first one right after the junction).
 pub(super) fn rep_count(n: i32) -> i32 {
-    ((n - 1 + GAP - 1) / GAP).max(1)
+    ((n - 1 + gap() - 1) / gap()).max(1)
 }
 
 fn facing_for(d: (i32, i32)) -> crate::celllib::Direction {
@@ -645,7 +648,8 @@ pub(super) fn build(
     };
     let mut drop_path: Vec<Option<usize>> = vec![None; ne.sinks.len()];
     let mut failed: Vec<usize> = Vec::new();
-    for pass in 0..2 {
+    let mut pass_fail: Vec<usize> = Vec::new();
+    for pass in 0..3 {
         let todo: Vec<usize> = if pass == 0 { order.clone() } else { std::mem::take(&mut failed) };
         for i in todo {
             let (sink, smin) = ne.sinks[i];
@@ -656,7 +660,13 @@ pub(super) fn build(
                 let reach = 2 * cfg.tile.max(16) as u32 + 12;
                 all_seeds.iter().copied().filter(|c| manhattan(c, &sink) <= reach).collect()
             };
-            match route_net_astar(grid, astar, net, &seeds, &t.strength_at, &t.rep_dirs, sink, smin, config, None, bounded_fallback) {
+            // third pass: one search state per (cell, strength, direction)
+            if pass == 2 {
+                FULL_STATE.with(|c| c.set(true));
+            }
+            let r = route_net_astar(grid, astar, net, &seeds, &t.strength_at, &t.rep_dirs, sink, smin, config, None, bounded_fallback);
+            FULL_STATE.with(|c| c.set(false));
+            match r {
                 Some((mut routed, _)) => {
                     let mut sc: Vec<Pos3> = Vec::new();
                     commit_branch(grid, &mut routed, smin, ne.source_strength, &mut t.strength_at, &mut sc, &mut t.rep_dirs);
@@ -669,10 +679,12 @@ pub(super) fn build(
                 None => failed.push(i),
             }
         }
+        pass_fail.push(failed.len());
         if failed.is_empty() {
             break;
         }
     }
+    println!("ctree: {} net {} drops failed after each pass: {:?}", tn.kind, net, pass_fail);
     rep.unrouted = failed.len();
     if rep.unrouted > 0 {
         let ex: Vec<String> = failed
@@ -797,9 +809,9 @@ mod tests {
                 assert_eq!(r[0], 1);
                 assert!(*r.last().unwrap() < m, "n {n} m {m} {r:?}");
                 for w in r.windows(2) {
-                    assert!(w[1] > w[0] && w[1] - w[0] <= GAP, "n {n} m {m} {r:?}");
+                    assert!(w[1] > w[0] && w[1] - w[0] <= gap(), "n {n} m {m} {r:?}");
                 }
-                assert!(m - r.last().unwrap() <= GAP, "n {n} m {m} {r:?}");
+                assert!(m - r.last().unwrap() <= gap(), "n {n} m {m} {r:?}");
             }
         }
     }
@@ -828,7 +840,7 @@ mod tests {
         for sg in &p.segs {
             let n = manhattan(&sg.from, &sg.to) as i32;
             assert!(n - 1 >= cnt[sg.depth], "depth {} n {}", sg.depth, n);
-            assert!((n - 1) <= GAP * cnt[sg.depth] , "depth {} n {} c {}", sg.depth, n, cnt[sg.depth]);
+            assert!((n - 1) <= gap() * cnt[sg.depth] , "depth {} n {} c {}", sg.depth, n, cnt[sg.depth]);
         }
         // every leaf is at the full depth: same repeater total on every path
         let leaves: Vec<&HalfSeg> = p.segs.iter().filter(|s| s.leaf.is_some()).collect();

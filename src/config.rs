@@ -309,6 +309,15 @@ section!(Tree {
     reset_min_sinks: usize = 64,
     /// raise drop repeater delays so every sink of a tree has the same arrival
     balance: bool = true,
+    /// useful skew (src/sim/skew.rs): after routing, set the clock net's repeater
+    /// delays (1..4 rt) to the schedule that minimises the raw sign-off period
+    skew: bool = false,
+    /// clock pad position with a tree: row (netlist order on the port row) or mid
+    /// (middle of the north edge, swapping with the port bit there)
+    clock_port: ClockPort = ClockPort::Row,
+    /// H-tree repeater gap (blocks between repeaters on tree lines, at most 14):
+    /// insertion delay ~ path length / gap
+    gap: i32 = 13,
     /// gpl's placement-STA clock model with clock_tree htree: uniform arrival (no skew)
     /// instead of Manhattan distance from the clock port (`flow`; fishbone keeps the
     /// distance model, which it implements)
@@ -490,6 +499,9 @@ section!(
         stack_audit: bool = false,
         /// AGNI_MC_PULSE
         mc_pulse: bool = false,
+        /// stop the process right after the clock/reset trees are built (route.clock_tree
+        /// experiments: drop statistics without the rest of the flow)
+        tree_only: bool = false,
         /// AGNI_LATTICE_DIAG / AGNI_LATTICE_VERBOSE / AGNI_LATTICE_FUZZ_TRIALS
         lattice_diag: bool = false,
         lattice_verbose: bool = false,
@@ -523,6 +535,7 @@ enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
 enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
+enum_kebab!(ClockPort { Row = "row", Mid = "mid" });
 enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
