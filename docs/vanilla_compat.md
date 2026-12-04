@@ -74,8 +74,8 @@ Outside the DRC (they need the clock or a simulation):
   toggles, printed by `sim-mc-lockstep`. Report only (see section 3 for why).
 - **VAN.BURN.2 (measured)**: the exact vanilla rule applied to every torch turn-off in MCHPRS
   (`McSim::tick`, interpreted engine only: redpiler does not expose torches). A sign-off error
-  wherever it runs: `sim-mc` (the suite) and `sim-mc-lockstep --backend interp`. On the
-  redpiler backend the run prints `VAN.BURN.2 not measured ... UNVERIFIED`.
+  wherever it runs: `sim-mc` (the suite) and, per `signoff.burnout` (section 3.1), a window of
+  the published-period run of `sim-mc-lockstep` and `sim-cpu-mc`.
 
 ### The switch: vanilla rules are the default
 
@@ -133,6 +133,66 @@ path delays (XOR: 31 slots) is flagged even when its value changes once. Both st
 making either HARD would fail every CPU we have, while the measurement leaves a margin of 5 (3 of 8).
 Tightening the bound needs a value-and-time simulation, which is what the interpreted MCHPRS run
 already is.
+
+### 3.1 Sign-off policy: `signoff.burnout` (2026-12-04)
+
+Function is checked by the fast lockstep (redpiler). Burnout is measured on the interpreted
+engine during the **first sign-off run** (the at-speed run, at the published period: the
+shortest period, so the densest windows), on the same world and the same stimulus:
+
+| `signoff.burnout` | cycles on the interpreted engine | use |
+|---|---|---|
+| `window` (default) | `window` (200) cycles in all: with `hot` (default true) the first half from reset (reset and the start of the program) and the second half at the stretch where the VAN.BURN.1 workload estimate is highest; with `hot: false` all of them from reset. The rest of the run on redpiler | every sign-off |
+| `full` | the whole run | release |
+| `off` | none; prints `VAN.BURN.2 not measured (signoff.burnout = off) ... UNVERIFIED` and a config warning | experiments |
+
+`signoff.burnout.window` (default 200) is in cycles: one clock period, i.e. one test vector or one
+CPU bus cycle. It is the total: two full 200-cycle windows took 7.2 min on pico_soc (below), over the
+5-minute budget, so the hot window shares the 200 cycles with the reset window. `signoff.burnout: full` is short for `signoff.burnout.mode: full`. Flags of the
+sign-off subcommands: `--burnout window|full|off --burnout-window N --burnout-hot true|false`.
+With `--backend interp` (`signoff.engine: mchprs-interp`) the whole run is measured (`full`).
+
+How it runs (`clocked_cmds::BurnPlan`, `Engine::with_interp_windows`):
+- The engine switches at the window edges: `Compiler::reset` writes redpiler's blocks and pending
+  scheduled ticks back into the world, and a compile takes the world and its scheduled ticks back.
+  Each window starts 30 rt early so that the monitor sees the turn-offs the first cycle adds to.
+- The hot window comes from the VAN.BURN.1 workload profile (`BurnDyn::per_cycle`): per cycle, the
+  torches over the safe bound and the sum of all torches' slots, computed on the gate model alone
+  before the MCHPRS runs (`burnout::hot_window`: the stretch with the most torch-cycles over the
+  bound, then the most slots, outside the first window). `sim-mc-lockstep` always computed the
+  profile; the CPU harnesses now compute it in their gate-level pass.
+- A burnout fails sign-off (`SIGN-OFF FAIL: VAN.BURN.2`). metrics.json: `burnouts` and
+  `burnout_window` (`mode`, `windows` [start, end) in cycles, `hot_score`, `cycles_measured`,
+  `cycles`, `period`, `torch_offs`, `max_offs_30rt`, `interp_rt`, `interp_s`, `compiles`,
+  `compile_s`). The farm already requires `burnouts` to stay 0.
+- Not measured in `window` mode: the cycles outside the windows. The workload bound says where the
+  glitch density is highest, so the hot window covers the worst stretch the bound can see; `full`
+  closes the gap for a release.
+
+Measured cost (2026-12-04, binary of this change, MCHPRS fork f5cd320; machine shared with ~10
+other jobs, so the interpreted engine ran at 350-930 rt/s; logs `C:/Users/ashvi/agni-pnr/tmp/burn/`):
+
+| run | windows (cycles) | interpreted rt / time | compiles | VAN.BURN.2 | wall (whole flow) |
+|---|---|---|---|---|---|
+| pico_soc s11, 431 rt, `window` (default) | 0-99, 1280-1379 hot | 86k rt / 245 s | 2 / 21 s | 480k turn-offs, max 3 per 30 rt, 0 burnouts | 1024 s (psoc11b) |
+| pico_soc s11, two full 200-cycle windows (first version) | 0-199, 1281-1480 hot | 172k rt / 415 s | 2 / 16 s | 978k, max 3, 0 | 1147 s (psoc11) |
+| picorv32+macro p11, 474 rt, `window` | 0-99, 412-511 hot | 95k rt / 102 s | 2 / 10 s | 220k, max 3, 0 | 533 s (p11b) |
+| picorv32+macro p11, two 200-cycle windows | 0-199, 435-634 hot | 190k rt / 204 s | 2 / 9 s | 447k, max 3, 0 | 620 s (p11) |
+| romseq, 122 rt, `full` vs `window` 20 | all 122 vs 0-9, hot | 15k rt / 7 s vs 4.9k / 2 s | 0 vs 2 | max 4 both, 0 | |
+
+`full` is now only the first run interpreted (the every-pin run stays on redpiler): pico_soc 650k rt,
+about 20 min at the 535 rt/s the 38-minute run reached (that run interpreted every run, 1.22M rt), ~30
+min on a loaded machine (estimates from the measured rates, not run). The window's maximum (3 turn-offs per torch per 30 rt) equals the full-testbench
+measurement of section 3 on pico_soc.
+
+Long-term: measure in the fast run itself. The fork's redpiler records torch turn-off times only in
+parity mode (`DirectBackend::torch_toggles`, for in-world burnout, which changes behaviour); in legacy
+mode it keeps none. A fork change that needs nothing else from agni: an opt-in turn-off log in
+`DirectBackend::tick_node` (`NodeType::Torch`, powered -> unpowered, with a tick counter kept in
+legacy mode too) and `Compiler::drain_torch_offs() -> Vec<(BlockPos, u64)>` (node -> first block
+position), or the vanilla counter (8 in 30 rt) kept per node in the backend with only the burnout
+count exposed. agni runs redpiler unoptimised, so every torch is a node. `Engine` would then feed
+`TorchMonitor` from redpiler and `window` could measure every cycle at redpiler speed.
 
 ## 4. Analog nets
 

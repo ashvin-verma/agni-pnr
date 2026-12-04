@@ -322,6 +322,10 @@ section!(
         contract: Contract = Contract::TwoSpeed,
         period: Period = Period::default(),
         lockstep: Lockstep = Lockstep::default(),
+        /// torch-burnout sign-off (VAN.BURN.2, docs/vanilla_compat.md section 3):
+        /// `window` (default), `full` or `off`; `signoff.burnout: full` is
+        /// short for `signoff.burnout.mode: full`
+        burnout: Burnout = Burnout::default(),
         /// print the N worst timing endpoints. AGNI_TIMING
         timing_report: Option<usize> = None,
     }
@@ -353,6 +357,62 @@ section!(Lockstep {
     /// follow late pins to see whether they settle. AGNI_LOCKSTEP_SETTLE
     settle_watch: bool = false,
 });
+
+/// Torch-burnout sign-off policy (VAN.BURN.2). The fast lockstep (redpiler)
+/// checks function; burnout is measured on MCHPRS's interpreted engine,
+/// which sees every torch turn-off, on the published-period (first) sign-off run:
+/// `window` measures `window` cycles: from reset (reset and the start of the
+/// program) and, with `hot`, half of them at the stretch where the VAN.BURN.1
+/// workload estimate is highest; the rest runs on redpiler;
+/// `full` runs that whole run on the interpreted engine (release); `off` does
+/// not measure (experiments: torch burnout is then UNVERIFIED).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(from = "BurnoutRepr")]
+pub struct Burnout {
+    pub mode: BurnMode,
+    /// cycles (clock periods; one test vector each) measured in all
+    pub window: u32,
+    /// split `window` in two: half from reset, half at the most toggle-heavy
+    /// stretch (VAN.BURN.1 workload)
+    pub hot: bool,
+}
+
+impl Default for Burnout {
+    fn default() -> Self {
+        Self { mode: BurnMode::Window, window: 200, hot: true }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct BurnoutKeys {
+    mode: BurnMode,
+    window: u32,
+    hot: bool,
+}
+
+impl Default for BurnoutKeys {
+    fn default() -> Self {
+        let d = Burnout::default();
+        Self { mode: d.mode, window: d.window, hot: d.hot }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BurnoutRepr {
+    Mode(BurnMode),
+    Keys(BurnoutKeys),
+}
+
+impl From<BurnoutRepr> for Burnout {
+    fn from(r: BurnoutRepr) -> Self {
+        match r {
+            BurnoutRepr::Mode(mode) => Self { mode, ..Self::default() },
+            BurnoutRepr::Keys(k) => Self { mode: k.mode, window: k.window, hot: k.hot },
+        }
+    }
+}
 
 section!(
     /// The test the design runs in sign-off (Hammer: `sim.inputs`).
@@ -440,10 +500,11 @@ enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
 enum_kebab!(Contract { TwoSpeed = "two-speed", Lockstep = "lockstep" });
+enum_kebab!(BurnMode { Window = "window", Full = "full", Off = "off" });
 enum_kebab!(TestKind { None = "none", Settle = "settle", Vectors = "vectors", Cpu = "cpu", Wishbone = "wishbone" });
 enum_kebab!(
     /// `mchprs-redpiler` / `mchprs-interp`: the agni-parity MCHPRS fork
-    /// (c682eec) in legacy mode = upstream MCHPRS behaviour, in process.
+    /// (f5cd320; c682eec before 2026-12-04) in legacy mode = upstream MCHPRS behaviour, in process.
     /// `mchprs-fork-vanilla`: the same fork in vanilla parity mode (redpiler).
     /// `vanilla`: a vanilla Minecraft server (not built).
     Engine {
@@ -752,6 +813,9 @@ impl Config {
         if !(self.place.macro_pack > 0.0 && self.place.macro_pack <= 1.0) {
             bail!("place.macro_pack = {}: expected a fraction in (0, 1]", self.place.macro_pack);
         }
+        if self.signoff.burnout.mode == BurnMode::Window && self.signoff.burnout.window == 0 {
+            bail!("signoff.burnout.window = 0: use signoff.burnout: off to skip the measurement");
+        }
         if self.signoff.period.policy == PeriodPolicy::Fixed && self.signoff.period.period_rt.is_none() {
             bail!("signoff.period.policy = fixed needs signoff.period.period_rt");
         }
@@ -771,6 +835,9 @@ impl Config {
         }
         if !self.signoff.router_check {
             w.push("signoff.router_check = false: router invariants are not checked".into());
+        }
+        if self.signoff.burnout.mode == BurnMode::Off && self.signoff.vanilla_rules {
+            w.push("signoff.burnout = off: torch burnout (VAN.BURN.2) is not measured".into());
         }
         if !self.route.cell_top_guard {
             w.push("route.cell_top_guard = false: wires may rest on cell blocks (diagnostic)".into());
@@ -942,6 +1009,23 @@ mod tests {
         assert!(resolve(&[], &[], &env_of(&[("AGNI_VANILLA_PARITY", "1")])).unwrap().cfg.signoff.vanilla_parity());
         let fv = resolve(&[], &["signoff.engine=mchprs-fork-vanilla".into()], &env_of(&[])).unwrap().cfg;
         assert!(fv.signoff.vanilla_parity() && fv.signoff.engine.backend().unwrap() == "redpiler");
+        // torch burnout: window of 200 cycles by default; the scalar form sets the mode
+        assert_eq!(d0().signoff.burnout, Burnout { mode: BurnMode::Window, window: 200, hot: true });
+        let b = |sets: &[&str]| {
+            let s: Vec<String> = sets.iter().map(|x| x.to_string()).collect();
+            resolve(&[], &s, &env_of(&[])).map(|r| r.cfg.signoff.burnout)
+        };
+        assert_eq!(b(&["signoff.burnout=full"]).unwrap().mode, BurnMode::Full);
+        assert_eq!(b(&["signoff.burnout=off"]).unwrap().window, 200);
+        let w = b(&["signoff.burnout.window=50", "signoff.burnout.hot=false"]).unwrap();
+        assert_eq!((w.mode, w.window, w.hot), (BurnMode::Window, 50, false));
+        assert!(b(&["signoff.burnout=sometimes"]).is_err());
+        assert!(b(&["signoff.burnout.window=0"]).is_err());
+        let y = std::env::temp_dir().join("agni_cfg_burn.yaml");
+        std::fs::write(&y, "signoff:
+  burnout: full
+").unwrap();
+        assert_eq!(resolve(&[y], &[], &env_of(&[])).unwrap().cfg.signoff.burnout.mode, BurnMode::Full);
         // vanilla rules: on by default, AGNI_VANILLA=0 (or the key) turns them off
         let d = resolve(&[], &[], &env_of(&[])).unwrap();
         assert!(d.cfg.signoff.vanilla_rules);

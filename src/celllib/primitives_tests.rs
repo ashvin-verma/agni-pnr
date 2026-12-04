@@ -1252,7 +1252,7 @@ fn prim_torch_burnout_parity() {
     assert!(tr[199], "{tr:?}");
 }
 
-/// Pistons (interpreted engine; redpiler refuses them): a piston pushes a redstone block
+/// Pistons (interpreted engine and, since fork f5cd320, redpiler): a piston pushes a redstone block
 /// next to a lamp. Block events and the 1 rt move need `tick_world` (`build_with`).
 #[test]
 fn prim_piston_push() {
@@ -1275,7 +1275,10 @@ fn prim_piston_push() {
     d.run(3);
     assert_eq!(d.w.get_block(p(3, 0, 0)), B::Air {});
     assert!(d.on(4, 0, 1));
-    // redpiler refuses the world instead of simulating it differently
+    // the fork's redpiler runs pistons since f5cd320 (it refused them at c682eec): same trace
     let bounds = (BlockPos::new(0, 0, 0), BlockPos::new(8 * 16 - 1, 3 * 16 - 1, 8 * 16 - 1));
-    assert_eq!(mchprs_redpiler::check_supported(&d.w, bounds), Err((p(2, 0, 0), "a piston")));
+    assert_eq!(mchprs_redpiler::check_supported(&d.w, bounds), Ok(()));
+    let mut r = pr.build_with(Mode::Rp, Some(Parity::LEGACY));
+    r.set(0, true);
+    assert_eq!(r.trace((4, 0, 1), 3), lamp, "redpiler piston push");
 }

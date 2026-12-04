@@ -459,9 +459,39 @@ impl TorchMonitor {
     }
 }
 
+/// The `len`-cycle stretch, starting at or after `from`, where the workload
+/// profile (`BurnDyn::per_cycle`) is heaviest: most torch-cycles over the
+/// safe bound, then most slots. None when no such stretch fits.
+pub fn hot_window(per_cycle: &[(u32, u64)], from: usize, len: usize) -> Option<(usize, (u64, u64))> {
+    if len == 0 || per_cycle.len() < from + len {
+        return None;
+    }
+    let sum = |r: &[(u32, u64)]| r.iter().fold((0u64, 0u64), |a, x| (a.0 + x.0 as u64, a.1 + x.1));
+    let mut cur = sum(&per_cycle[from..from + len]);
+    let mut best = (from, cur);
+    for s in from + 1..=per_cycle.len() - len {
+        let (o, i) = (per_cycle[s - 1], per_cycle[s + len - 1]);
+        cur = (cur.0 - o.0 as u64 + i.0 as u64, cur.1 - o.1 + i.1);
+        if cur > best.1 {
+            best = (s, cur);
+        }
+    }
+    Some(best)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_window_picks_busiest_stretch() {
+        let mut p = vec![(0u32, 1u64); 20];
+        p[12] = (0, 50);
+        p[13] = (2, 0);
+        assert_eq!(hot_window(&p, 5, 4), Some((10, (2, 52))), "risk first, then slots; earliest best");
+        assert_eq!(hot_window(&p, 18, 4), None);
+        assert_eq!(hot_window(&p, 16, 4).map(|h| h.0), Some(16));
+    }
 
     #[test]
     fn window_counts() {
@@ -511,6 +541,10 @@ pub struct BurnDyn {
     pub worst: Vec<usize>,
     prev_vals: HashMap<NetId, bool>,
     pub cycles: usize,
+    /// per `cycle` call: (torches over MAX_SAFE_SLOTS, sum of every torch's
+    /// slots) in the 30-rt windows ending in that cycle; the workload profile
+    /// that picks the hot burnout window (`signoff.burnout.hot`)
+    pub per_cycle: Vec<(u32, u64)>,
 }
 
 struct DynCell {
@@ -648,6 +682,7 @@ impl BurnDyn {
             worst: vec![0; n],
             prev_vals: HashMap::new(),
             cycles: 0,
+            per_cycle: Vec::new(),
         }
     }
 
@@ -658,6 +693,7 @@ impl BurnDyn {
         // vanilla export starts in that state, nothing toggles to reach it
         if self.prev_vals.is_empty() {
             self.prev_vals = vals.clone();
+            self.per_cycle.push((0, 0));
             return;
         }
         let toggled = |n: NetId| self.prev_vals.get(&n) != vals.get(&n);
@@ -740,6 +776,7 @@ impl BurnDyn {
             }
         }
         // torches: every pin event reaches them (no masking inside a cell)
+        let (mut risky, mut slots) = (0u32, 0u64);
         for (ti, &(ci, k)) in self.torches.iter().enumerate() {
             let c = &self.nl_cells[ci];
             let cs = &self.sets[&c.ty];
@@ -765,9 +802,12 @@ impl BurnDyn {
             if w > self.worst[ti] {
                 self.worst[ti] = w;
             }
+            risky += (w > MAX_SAFE_SLOTS) as u32;
+            slots += w as u64;
             self.prev[ti] = s;
         }
         let _ = macro_cells;
+        self.per_cycle.push((risky, slots));
         self.prev_vals = vals.clone();
         self.cycles += 1;
     }

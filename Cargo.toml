@@ -18,11 +18,11 @@ serde_yaml_ng = "0.10"
 
 # MCHPRS embedded as the redstone ground-truth simulator (sim-mc).
 # Pinned to the rev installed/tested on this machine.
-mchprs_world = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496", features = ["testing"] }
-mchprs_blocks = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
-mchprs_redstone = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
-mchprs_schematic = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
-mchprs_redpiler = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "c682eec42496" }
+mchprs_world = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094", features = ["testing"] }
+mchprs_blocks = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
+mchprs_redstone = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
+mchprs_schematic = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
+mchprs_redpiler = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
 
 [profile.release]
 opt-level = 3

@@ -45,6 +45,19 @@ pub struct ClockArgs {
     /// changes the verdict; stops after two failures in a row)
     #[arg(long, value_delimiter = ',')]
     pub sweep_frac: Vec<f64>,
+    /// Torch-burnout sign-off (VAN.BURN.2, `signoff.burnout`): "window" =
+    /// --burnout-window cycles of the published-period run (from reset, and with
+    /// --burnout-hot half of them at the busiest stretch of the VAN.BURN.1 workload) on
+    /// the interpreted engine, the rest on --backend; "full" = that whole run
+    /// on the interpreted engine; "off" = not measured (UNVERIFIED)
+    #[arg(long, default_value = "window")]
+    pub burnout: String,
+    /// Cycles measured in --burnout window mode (with --burnout-hot: half from reset, half hot)
+    #[arg(long, default_value_t = 200)]
+    pub burnout_window: u32,
+    /// Spend half of --burnout-window at the busiest stretch of the workload
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub burnout_hot: bool,
 }
 
 #[derive(clap::Args, Clone)]
@@ -261,6 +274,13 @@ pub fn hold_signoff(
     hold_verdict(nl, &p.report)
 }
 
+/// The VAN.BURN.1 workload model at the plan's published clock, when the
+/// burnout policy needs it to place the hot window.
+fn workload_model(clk: &ClockArgs, cx: &Cx, cp: &ClockPlan, apply: u32) -> Option<sim::burnout::BurnDyn> {
+    BurnPlan::wants_profile(clk)
+        .then(|| sim::burnout::BurnDyn::new(cx.nl, cx.lib, cx.pl, cx.rt, cp.period, cp.high(cp.period), apply))
+}
+
 /// Hold violations fail sign-off: no clock period can fix them.
 /// VAN.BURN.1 static bound at the run's real clock (period, high, input
 /// apply delay): printed only; it ignores logical masking (see BurnDyn).
@@ -292,21 +312,145 @@ pub(crate) fn burn_dynamic(d: &sim::burnout::BurnDyn) -> Result<()> {
     Ok(())
 }
 
-/// VAN.BURN.2: measured burnouts (interpreted engine only; redpiler does
-/// not expose torch ticks).
-pub(crate) fn burn_measured(mon: &sim::burnout::TorchMonitor, interp: bool) -> Result<()> {
-    if !interp {
-        if crate::drc::vanilla_rules() {
-            println!("VAN.BURN.2 not measured: redpiler hides torches; torch burnout is UNVERIFIED for vanilla (rerun with --backend interp)");
+/// VAN.BURN.2 policy for one sign-off (`signoff.burnout`, docs/vanilla_compat.md
+/// section 3): which cycles of the torch-burnout run (`Run::burn`, the first
+/// sign-off run, at the published period) go on the interpreted engine, whose
+/// torch turn-offs the exact vanilla rule is applied to. Function is checked by
+/// the run itself on whatever engine; the windows only add the measurement.
+pub(crate) struct BurnPlan {
+    mode: crate::config::BurnMode,
+    backend: Backend,
+    /// cycle ranges [start, end) measured (window mode)
+    windows: Vec<(u64, u64)>,
+    /// the hot window's workload score (torch-cycles over the safe bound, slots)
+    hot: Option<(u64, u64)>,
+}
+
+impl BurnPlan {
+    pub fn new(clk: &ClockArgs, profile: Option<&sim::burnout::BurnDyn>) -> Result<Self> {
+        use crate::config::BurnMode;
+        let mode = match clk.burnout.as_str() {
+            "window" => BurnMode::Window,
+            "full" => BurnMode::Full,
+            "off" => BurnMode::Off,
+            o => anyhow::bail!("unknown --burnout '{}' (window|full|off)", o),
+        };
+        let backend = parse_backend(&clk.backend)?;
+        if let Some(d) = profile {
+            burn_dynamic(d)?;
         }
-        return Ok(());
+        let w = clk.burnout_window as u64;
+        anyhow::ensure!(mode != BurnMode::Window || w > 0, "--burnout-window 0: use --burnout off");
+        // `w` cycles in all: with a hot window, the first half from reset, the second half where
+        // the workload is heaviest (after the first); without one (or if none fits) all from reset
+        let mut windows = vec![(0, w)];
+        let mut hot = None;
+        if mode == BurnMode::Window && clk.burnout_hot && w >= 2 {
+            let (w1, w2) = ((w + 1) / 2, w / 2);
+            if let Some((s, score)) = profile.and_then(|d| sim::burnout::hot_window(&d.per_cycle, w1 as usize, w2 as usize)) {
+                windows = vec![(0, w1), (s as u64, s as u64 + w2)];
+                hot = Some(score);
+            }
+        }
+        Ok(Self { mode, backend, windows, hot })
     }
-    println!("{}", mon.line("clocked run, interpreted engine"));
-    crate::run::metric("burnouts", mon.burnouts);
-    if mon.burnouts > 0 {
-        anyhow::bail!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mon.burnouts);
+
+    /// Whether the workload profile is needed (to place the hot window).
+    pub fn wants_profile(clk: &ClockArgs) -> bool {
+        clk.burnout == "window" && clk.burnout_hot && clk.backend != "interp"
     }
-    Ok(())
+
+    fn measured(&self) -> bool {
+        self.mode != crate::config::BurnMode::Off || self.backend == Backend::Interp
+    }
+
+    /// The engine for `run`: the burnout run gets its interpreted windows.
+    pub fn engine(&self, run: &Run, mc: sim::mc::McSim) -> Result<Engine> {
+        use crate::config::BurnMode;
+        if !run.burn || self.backend == Backend::Interp {
+            return Engine::new(mc, self.backend);
+        }
+        match self.mode {
+            BurnMode::Off => Engine::new(mc, self.backend),
+            BurnMode::Full => Engine::new(mc, Backend::Interp),
+            BurnMode::Window => {
+                let p = run.period as u64;
+                // 30 rt of lead-in so the monitor sees the turn-offs a window's first cycle adds to
+                let lead = sim::burnout::WINDOW_RT as u64;
+                let rt = self.windows.iter().map(|&(a, b)| ((a * p).saturating_sub(lead), b * p)).collect();
+                Engine::with_interp_windows(mc, rt)
+            }
+        }
+    }
+
+    /// VAN.BURN.2 verdict after the burnout run: prints the measurement,
+    /// records `burnouts` and `burnout_window`, fails sign-off on a burnout.
+    pub fn verdict(&self, run: &Run, eng: &Engine) -> Result<()> {
+        use crate::config::BurnMode;
+        if !run.burn {
+            return Ok(());
+        }
+        let p = run.period as u64;
+        let cycles = eng.now / p.max(1);
+        let mode = if self.backend == Backend::Interp { BurnMode::Full } else { self.mode };
+        if !self.measured() {
+            if crate::drc::vanilla_rules() {
+                println!("VAN.BURN.2 not measured (signoff.burnout = off): torch burnout is UNVERIFIED for vanilla");
+            }
+            crate::run::metric("burnout_window", serde_json::json!({"mode": "off"}));
+            return Ok(());
+        }
+        let wins: Vec<(u64, u64)> = match mode {
+            BurnMode::Window => self.windows.iter().filter(|w| w.0 < cycles).map(|&(a, b)| (a, b.min(cycles))).collect(),
+            _ => vec![(0, cycles)],
+        };
+        let measured: u64 = wins.iter().map(|w| w.1 - w.0).sum();
+        let desc = wins
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{}-{}{}", w.0, w.1.saturating_sub(1), if i == 1 { " (hot)" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tag = format!(
+            "{} {}, cycles {} of {} at {} rt, interpreted engine {} rt in {:.0}s, {} redpiler compiles in {:.0}s",
+            mode.as_str(),
+            if mode == BurnMode::Window { "mode" } else { "run" },
+            desc,
+            cycles,
+            p,
+            eng.interp_rt,
+            eng.interp_secs,
+            eng.compiles,
+            eng.compile_secs
+        );
+        let mon = &eng.mc.burn;
+        println!("{}", mon.line(&tag));
+        if mode == BurnMode::Window && measured < cycles {
+            println!("VAN.BURN.2: {} of {} cycles measured (signoff.burnout: full measures all)", measured, cycles);
+        }
+        crate::run::metric("burnouts", mon.burnouts);
+        crate::run::metric(
+            "burnout_window",
+            serde_json::json!({
+                "mode": mode.as_str(),
+                "windows": wins.iter().map(|w| [w.0, w.1]).collect::<Vec<_>>(),
+                "hot_score": self.hot.map(|h| [h.0, h.1]),
+                "cycles_measured": measured,
+                "cycles": cycles,
+                "period": p,
+                "torch_offs": mon.offs,
+                "max_offs_30rt": mon.max_in_window,
+                "interp_rt": eng.interp_rt,
+                "interp_s": (eng.interp_secs * 10.0).round() / 10.0,
+                "compiles": eng.compiles,
+                "compile_s": (eng.compile_secs * 10.0).round() / 10.0,
+            }),
+        );
+        if mon.burnouts > 0 {
+            anyhow::bail!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mon.burnouts);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> {
@@ -363,6 +507,9 @@ pub(crate) struct Run {
     pub check: Check,
     /// fraction of the raw STA period (period sweeps)
     pub frac: Option<f64>,
+    /// the torch-burnout run (VAN.BURN.2): the first sign-off run, at the
+    /// published period
+    pub burn: bool,
 }
 
 /// The periods of one sign-off (docs/signoff.md).
@@ -426,14 +573,15 @@ pub(crate) fn clock_plan(
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
     let structural = period.max(obs);
-    let run = |period, check| Run { period, check, frac: None };
-    let runs = if !lockstep_gate {
+    let run = |period, check| Run { period, check, frac: None, burn: false };
+    let mut runs = if !lockstep_gate {
         vec![run(period, Check::Ports)]
     } else if two && structural > period {
         vec![run(period, Check::State), run(structural, Check::Full)]
     } else {
         vec![run(period, Check::Full)]
     };
+    runs[0].burn = true;
     let mut fr = clk.sweep_frac.clone();
     fr.sort_by(|a, b| b.partial_cmp(a).unwrap());
     let sweeps = fr
@@ -442,6 +590,7 @@ pub(crate) fn clock_plan(
             period: (raw as f64 * f).round() as u32,
             check: if lockstep_gate { Check::State } else { Check::Ports },
             frac: Some(f),
+            burn: false,
         })
         .collect();
     println!(
@@ -653,19 +802,24 @@ fn run_wb_mc(
     let prog = wb::Program::load(hex, exp)?;
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold };
-    let gate_trace = if a.compare_gate_level {
+    let mut dynb = workload_model(&a.clk, &cx, plan, apply);
+    let gate_trace = if a.compare_gate_level || dynb.is_some() {
         let mut g = cx.gate()?;
-        let (r, t) = wb::run(&mut cpu_harness::GatePort(&mut g), &prog, a.reset_cycles, a.cycles)?;
-        print!("gate-level (routed) ");
-        wb_verdict(&r, None)?;
-        Some(t)
+        let (r, t) = wb::run(&mut cpu_harness::ProfiledGate { sim: &mut g, dynb: dynb.as_mut() }, &prog, a.reset_cycles, a.cycles)?;
+        if a.compare_gate_level {
+            print!("gate-level (routed) ");
+            wb_verdict(&r, None)?;
+        }
+        a.compare_gate_level.then_some(t)
     } else {
         None
     };
+    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?;
+    drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let ok = drive_runs(plan, apply, &mut worlds, |run, mc| {
-        let mut eng = Engine::new(mc, backend)?;
+        let mut eng = bp.engine(run, mc)?;
         let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period - apply };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
@@ -696,6 +850,7 @@ fn run_wb_mc(
                 None => println!("gate-level compare: all {} cycles match", gt.len()),
             }
         }
+        bp.verdict(run, &eng)?;
         Ok(report.pass() && same && ls_ok)
     })?;
     if ok {
@@ -892,16 +1047,21 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     }
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
-    let gate_trace = if a.compare_gate_level {
+    let mut dynb = workload_model(&a.clk, &cx, &cp, apply);
+    let gate_trace = if a.compare_gate_level || dynb.is_some() {
         let mut g = cx.gate()?;
-        Some(cpu_harness::run_port(&mut cpu_harness::GatePort(&mut g), a.reset_cycles, a.cycles)?.1)
+        let mut port = cpu_harness::ProfiledGate { sim: &mut g, dynb: dynb.as_mut() };
+        let t = cpu_harness::run_port(&mut port, a.reset_cycles, a.cycles)?.1;
+        a.compare_gate_level.then_some(t)
     } else {
         None
     };
+    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?;
+    drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
-        let mut eng = Engine::new(mc, backend)?;
+        let mut eng = bp.engine(run, mc)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period - apply };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
@@ -937,6 +1097,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                 None => println!("gate-level compare: all {} cycles match", n),
             }
         }
+        bp.verdict(run, &eng)?;
         Ok(report.pass() && same && ls_ok)
     })?;
     if ok {
@@ -995,13 +1156,17 @@ fn run_cpu_programs(
 ) -> Result<()> {
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold };
-    let gate_reports = if a.compare_gate_level {
+    let mut dynb = if a.sweep_rt.is_empty() { workload_model(&a.clk, &cx, cp, apply) } else { None };
+    let gate_reports = if a.compare_gate_level || dynb.is_some() {
         let mut g = cx.gate()?;
         println!("-- gate level");
-        Some(a.prog.run_all(&mut cpu_harness::GatePort(&mut g), progs, a.reset_cycles)?)
+        let r = a.prog.run_all(&mut cpu_harness::ProfiledGate { sim: &mut g, dynb: dynb.as_mut() }, progs, a.reset_cycles)?;
+        a.compare_gate_level.then_some(r)
     } else {
         None
     };
+    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?;
+    drop(dynb);
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let swept;
     let cp = if a.sweep_rt.is_empty() {
@@ -1011,7 +1176,7 @@ fn run_cpu_programs(
         swept = ClockPlan {
             raw: cp.raw,
             period: cp.period,
-            runs: a.sweep_rt.iter().map(|&p| Run { period: p, check, frac: None }).collect(),
+            runs: a.sweep_rt.iter().map(|&p| Run { period: p, check, frac: None, burn: false }).collect(),
             sweeps: Vec::new(),
             launch: cp.launch,
             high_rt: cp.high_rt,
@@ -1019,7 +1184,7 @@ fn run_cpu_programs(
         &swept
     };
     let ok_all = drive_runs(cp, apply, &mut worlds, |run, mc| {
-        let mut eng = Engine::new(mc, parse_backend(&a.clk.backend)?)?;
+        let mut eng = bp.engine(run, mc)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
@@ -1068,6 +1233,7 @@ fn run_cpu_programs(
             progs.len(),
             if ok { "OK" } else { "FAIL" }
         );
+        bp.verdict(run, &eng)?;
         Ok(ok)
     })?;
     if ok_all {
