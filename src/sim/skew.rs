@@ -72,8 +72,11 @@ struct Cap {
     elem: usize,
     setup: i32,
     hold: i32,
+    /// pulsed-latch flop pin: `pad_pulse` can add up to PULSE_PAD_MAX rt of hold
+    padded: bool,
 }
 
+#[derive(Clone)]
 /// The schedule's view of the design: constraints that do not depend on
 /// (H, T), and the (H, T)-dependent ones as constant + coefficients.
 struct Model {
@@ -195,36 +198,21 @@ pub fn schedule(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &mut Routin
     let h_now = model.min_high(&x_now);
     let before = model.period(&x_now, h_now);
     // scan H, binary-search T
-    let mut best: Option<(i32, i32, Vec<i32>)> = None;
-    let mut solver = Solver::new(model.n_nodes);
-    let mut feas_calls = 0usize;
     let h_hi = h_now.max(model.h_min) + 64;
-    let mut h = model.h_min;
-    while h <= h_hi {
-        let lo0 = (model.floor_h + h).max(model.floor);
-        let hi0 = best.as_ref().map_or(before.max(lo0) , |b| b.0 - 1);
-        if hi0 < lo0 {
-            h += 2;
-            continue;
-        }
-        feas_calls += 1;
-        if let Some(x) = solver.solve(&model, h, hi0) {
-            let (mut lo, mut hi, mut xb) = (lo0, hi0, x);
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                feas_calls += 1;
-                match solver.solve(&model, h, mid) {
-                    Some(x) => {
-                        hi = mid;
-                        xb = x;
-                    }
-                    None => lo = mid + 1,
-                }
-            }
-            best = Some((hi, h, xb));
-        }
-        h += 2;
-    }
+    let (best, feas_calls) = search(&model, before, h_hi);
+    // diagnostics: the same search with unlimited delay per repeater (the
+    // tree's capacity is not binding) and with no tree at all (Fishburn's
+    // bound: arrivals free, even below the tree's own)
+    let free = Model { fixed: model.fixed.iter().map(|c| Con { c: if c.c == REP_SPAN { POS / 4 } else { c.c }, ..*c }).collect(), ..model.clone() };
+    let unc = search(&free, before, h_hi).0.map(|b| b.0);
+    let nofloor = Model { fixed: Vec::new(), ..model.clone() };
+    let fish = search(&nofloor, before, h_hi).0.map(|b| b.0);
+    println!(
+        "SKEW bounds: tree capacity unlimited -> {:?} rt, no tree floor (Fishburn) -> {:?} rt; class at the current delays: {}",
+        unc,
+        fish,
+        model.classes(&x_now, h_now)
+    );
     let Some((t_best, h_best, x)) = best else {
         println!("SKEW: no feasible schedule found (model period {}, {:.1}s)", before, t0.elapsed().as_secs_f64());
         return None;
@@ -253,6 +241,7 @@ pub fn schedule(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &mut Routin
         }
     }
     let arr: Vec<i32> = (2..tree.parent.len()).map(|r| x[r]).collect();
+    println!("SKEW class at the new delays: {}", model.classes(&x, h_best));
     println!(
         "SKEW: useful-skew schedule: model raw period {} -> {} rt (high {} -> {}), {} of {} clock repeaters changed, extra delay up to {} rt; {} solves, {:.1}s",
         before,
@@ -322,7 +311,8 @@ fn build_model(
                 if let Some(n) = conn(&port) {
                     let w = wd(n, cellpin(c, &port));
                     ends.entry(n).or_default().push((caps.len(), w));
-                    caps.push(Cap { elem: e, setup: setup.max(SETUP), hold });
+                    let padded = lib.dff_pulse && !mac;
+                    caps.push(Cap { elem: e, setup: setup.max(SETUP), hold, padded });
                 }
             }
             for p in def.ports.iter().filter(|p| p.direction == PortDirection::Output) {
@@ -459,7 +449,15 @@ fn build_model(
             // setup: a_i + L_i + c2q + dmax + su - a_j <= T
             add(lj.node, li.node, -li.c2q - dmax - cp.setup - li.m + lj.m, 1, -kh);
             // hold: a_j - a_i <= [H] + c2q_min + dmin - hold - margin (fall), - 0 (rise)
-            let hm = if li.fall { margin } else { 0 };
+            // rising launches (pulsed latches) need slack >= 0; a pulsed-latch
+            // capture pin's padding (set after this, up to PULSE_PAD_MAX, aiming
+            // at PAD_TARGET) covers a shortfall of up to PULSE_PAD_MAX - PAD_TARGET
+            let pad = if cp.padded {
+                crate::celllib::seq::PULSE_PAD_MAX as i32 - super::hold::PAD_TARGET
+            } else {
+                0
+            };
+            let hm = if li.fall { margin } else { -pad };
             add(li.node, lj.node, li.c2q_min + dmin - cp.hold - hm + li.m - lj.m, 0, kh);
         }
         if out.0 > NEG / 2 {
@@ -518,6 +516,26 @@ impl Model {
         }
         h
     }
+    /// Which constraint class sets the period of `x` at high `h`.
+    fn classes(&self, x: &[i32], h: i32) -> String {
+        let mut a = NEG;
+        for &(u, v, c, kt, kh) in &self.var {
+            if kt == 0 && kh == 0 && u == A {
+                a = a.max(x[v] - c);
+            }
+        }
+        let mut xx = x.to_vec();
+        xx[A] = a;
+        // reg2reg (element -> element), clk2out (Z -> element), in2reg (element -> A), A-only (Z -> A)
+        let mut m = [NEG; 4];
+        for &(u, v, c, kt, kh) in &self.var {
+            if kt == 1 {
+                let k = if u == Z && v == A { 3 } else if v == A { 2 } else if u == Z { 1 } else { 0 };
+                m[k] = m[k].max(xx[v] - xx[u] - c - kh as i32 * h);
+            }
+        }
+        format!("reg2reg {} clk2out {} input {} in2out/apply {} (apply {})", m[0], m[1], m[2], m[3], a)
+    }
     /// Raw period of `x` at high `h` (smallest T meeting every constraint).
     fn period(&self, x: &[i32], h: i32) -> i32 {
         let mut t = (self.floor_h + h).max(self.floor);
@@ -539,6 +557,37 @@ impl Model {
         }
         t
     }
+}
+
+/// Scan H (step 1) and binary-search the smallest feasible T at each, never
+/// above `start`. Returns the best (T, H, earliest x) and the solver calls.
+fn search(model: &Model, start: i32, h_hi: i32) -> (Option<(i32, i32, Vec<i32>)>, usize) {
+    let mut best: Option<(i32, i32, Vec<i32>)> = None;
+    let mut solver = Solver::new(model.n_nodes);
+    let mut calls = 0usize;
+    for h in model.h_min..=h_hi {
+        let lo0 = (model.floor_h + h).max(model.floor);
+        let hi0 = best.as_ref().map_or(start.max(lo0), |b| b.0 - 1);
+        if hi0 < lo0 {
+            continue;
+        }
+        calls += 1;
+        let Some(x) = solver.solve(model, h, hi0) else { continue };
+        let (mut lo, mut hi, mut xb) = (lo0, hi0, x);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            calls += 1;
+            match solver.solve(model, h, mid) {
+                Some(x) => {
+                    hi = mid;
+                    xb = x;
+                }
+                None => lo = mid + 1,
+            }
+        }
+        best = Some((hi, h, xb));
+    }
+    (best, calls)
 }
 
 /// Bellman-Ford (queue-based) on the reversed constraint graph: the earliest

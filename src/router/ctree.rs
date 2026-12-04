@@ -649,6 +649,7 @@ pub(super) fn build(
     let mut drop_path: Vec<Option<usize>> = vec![None; ne.sinks.len()];
     let mut failed: Vec<usize> = Vec::new();
     let mut pass_fail: Vec<usize> = Vec::new();
+    let mut rejected = 0usize;
     for pass in 0..3 {
         let todo: Vec<usize> = if pass == 0 { order.clone() } else { std::mem::take(&mut failed) };
         for i in todo {
@@ -669,7 +670,19 @@ pub(super) fn build(
             match r {
                 Some((mut routed, _)) => {
                     let mut sc: Vec<Pos3> = Vec::new();
+                    // the repeater plan is made here; a full-state path can
+                    // admit none that obeys the rules (repeater off a
+                    // straight-flat run): such a drop is taken back
+                    let (s_bak, r_bak) = if pass == 2 { (Some(t.strength_at.clone()), Some(t.rep_dirs.clone())) } else { (None, None) };
                     commit_branch(grid, &mut routed, smin, ne.source_strength, &mut t.strength_at, &mut sc, &mut t.rep_dirs);
+                    if pass == 2 && !check_path_invariants(grid, net, &routed).is_empty() {
+                        grid.unmark_net(net, &[&routed.cells[1..], routed.claims.as_slice()]);
+                        t.strength_at = s_bak.unwrap();
+                        t.rep_dirs = r_bak.unwrap();
+                        rejected += 1;
+                        failed.push(i);
+                        continue;
+                    }
                     rep.drop_cells += routed.cells.len() - 1;
                     rep.drop_reps += routed.repeaters.len();
                     let v = routes.entry(net).or_default();
@@ -684,7 +697,10 @@ pub(super) fn build(
             break;
         }
     }
-    println!("ctree: {} net {} drops failed after each pass: {:?}", tn.kind, net, pass_fail);
+    println!(
+        "ctree: {} net {} drops failed after each pass: {:?} ({} full-state drops rejected by the rule check)",
+        tn.kind, net, pass_fail, rejected
+    );
     rep.unrouted = failed.len();
     if rep.unrouted > 0 {
         let ex: Vec<String> = failed

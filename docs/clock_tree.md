@@ -21,6 +21,40 @@ Code: `src/router/ctree.rs`, hook in `src/router/mod.rs` (`route_guarded`,
   distance model already exploits as useful skew), no insertion delay near the port.
 * STA / hold / burnout / timing graph all read `net_cell_arrivals`, so the real tree
   arrivals reach the at-speed contract and hold plan with no extra code.
+* **Drops** (branch ctree-skew): three passes, all before the hard pass on an otherwise empty
+  grid: own leaf seeds; any leaf seed within reach; then a full-state A* (one search state per
+  cell, strength and direction, as sink repair's tier 1). The ordinary search keeps one state per
+  cell and prunes the only legal descent (9 staircase steps + a flat repeater landing + the 2-deep
+  pin stub, strength >= 5 at the C pin). A full-state path whose repeater plan breaks a rule
+  (repeater off a straight-flat run: 3 of 568 on picorv32) is taken back and left to sink repair.
+  Tree-only counts (`diag.tree_only`, saved placements): SHA-256 195 -> 168 -> **0**, pico_soc
+  93 -> 87 -> **0**, pico_sa_rf 151 -> 142 -> **0**. The earlier failures were search pruning, not
+  blockage, and sink repair could not recover them only because the generic nets had filled the
+  space by then.
+* **Useful skew** (`route.tree.skew: true`, `src/sim/skew.rs`): after routing, every clock
+  repeater may run at 1..4 rt without moving a block, so the repeater delays are the clock
+  schedule. The scheduler builds, from the routed design and the sign-off timing model:
+  per launch/capture pair a setup constraint (max path, library gate delays) and a hold constraint
+  (min path, 1 rt per gate, margin 16, + H for falling-edge launches); per flop clk->out; per
+  capture pin the input paths (in2reg after the input delay, the input delay from the input hold
+  bound). For fixed clock high H and period T these are difference constraints on the arrivals
+  (Fishburn 1990). The tree is encoded in the same system: x_r = extra delay summed from the port
+  to repeater r, a flop's arrival = (repeaters on its path) + x_last, and 0 <= x_r - x_parent <= 3
+  per repeater. Feasibility = no negative cycle (queue Bellman-Ford with walk-to-root cycle checks);
+  the earliest solution gives each repeater's delay as 1 + x_r - x_parent, exactly. T is
+  binary-searched for every H from the macro/pulse minimum up to the planned high + 64. The model
+  equals the sign-off STA to the rt on every run (e.g. SERV 303 = 303, pico_soc 309 = 309) and
+  takes 0.2-1.1 s. Pulsed latches: hold of a flop capture pin may be short by up to
+  PULSE_PAD_MAX - PAD_TARGET (the in-cell pads fix it after). Delays only go up: the tree's own
+  arrivals are the floor. The log prints two bounds: unlimited delay per repeater, and no floor
+  at all (Fishburn's bound).
+* **Insertion delay** (`route.tree.clock_port: mid`, `route.tree.gap`): the clock pad moves to the
+  middle of the north edge (swapping with the port bit there; a pad position, port timing
+  unchanged) so the feeder runs half the die height, not half the perimeter, and the tree's
+  repeater gap goes 13 -> 14 (the full-state drop pass absorbs the weaker leaf cells). SHA-256
+  tree arrival 329 -> 307 (gap 14) -> **234 rt** (+ mid port); pico_soc 317 -> 294 -> 222.
+  Zero skew cannot go lower than (farthest sink from the pad) / 14-16: the H-tree is already
+  within ~10% of that bound, so the I/O cost of an H-tree is physics, not construction.
 
 ## Sources
 * H. B. Bakoglu, *Circuits, Interconnections and Packaging for VLSI*, 1990 (H-tree).
@@ -30,7 +64,14 @@ Code: `src/router/ctree.rs`, hook in `src/router/mod.rs` (`route_guarded`,
 * K. Han, A. B. Kahng, J. Li, "Optimal generalized H-tree topology and buffering for
   high-performance and low-power clock distribution", IEEE TCAD 2020 (TritonCTS 2.0 GH-tree);
   OpenROAD `src/cts/README.md`.
-* J. P. Fishburn, "Clock skew optimization", IEEE Trans. Computers 1990 (useful skew).
+* J. P. Fishburn, "Clock skew optimization", IEEE Trans. Computers 1990 (useful skew, LP over
+  setup/hold difference constraints).
+* R. B. Deokar, S. S. Sapatnekar, "A graph-theoretic approach to clock skew optimization",
+  ISCAS 1994 (the same constraints as a constraint graph / Bellman-Ford).
+* B. V. Cherkassky, A. V. Goldberg, "Negative-cycle detection algorithms", Math. Programming 1999
+  (walk-to-root cycle detection inside Bellman-Ford).
+* OpenROAD TritonCTS / `repair_timing` documentation (latency balancing, useful skew as delay
+  insertion on clock branches after routing).
 
 ## Results (full flow, 2026-12-04; logs `tmp/ct/runs/<run>.log`, `python tmp/ct/table.py <runs>`)
 old = agni-base (8722ec8), htree = agni-ct2/ct3, fishbone = agni-ct3. Period in rt; "bar" = full bar.
