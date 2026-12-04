@@ -18,7 +18,7 @@
 //!    junctions are T's;
 //!  * repeaters: the same count on every half-segment of a depth, the first one
 //!    on the cell after the junction (a fresh 15 whatever the junction carries),
-//!    the rest spread evenly with gaps <= 14 so every segment ends with >= 1.
+//!    the rest spread evenly with gaps <= 13 so every segment ends with >= 2.
 //!    Lengths at a depth differ by at most one block, so every root-to-leaf path
 //!    has exactly the same repeaters;
 //!  * the feeder enters the root perpendicular to the first split, along the
@@ -49,10 +49,10 @@ pub(super) fn enabled() -> bool {
 /// Grid layers one tree takes above the routing stack: support, line, headroom.
 pub(super) const LAYERS_PER_TREE: i32 = 3;
 
-/// Repeater gap on tree lines: a repeater every <= 14 cells keeps >= 1 at the
-/// end of every line (15 at the repeater, -1 per cell), enough for the next
-/// repeater to read.
-const GAP: i32 = 14;
+/// Repeater gap on tree lines: a repeater every <= 13 cells keeps >= 2 at the
+/// end of every line (15 at the repeater, -1 per cell). 14 (>= 1) cost 7% of
+/// the drops on SERV: they start from weaker leaf cells.
+const GAP: i32 = 13;
 
 /// A net built as a tree, and the layer its lines run on.
 #[derive(Clone, Copy, Debug)]
@@ -320,10 +320,234 @@ fn arrivals(paths: &[RoutedPath], src: Pos3) -> HashMap<Pos3, u32> {
     lat
 }
 
-/// Build `ne` as an H-tree on layer `y`. On success the paths are in
-/// `routes`, the cells marked and the net frozen; `fully_routed` is false if
-/// some drop failed (sink repair then tries it). On a skeleton failure the
-/// net is ripped and None is returned (the caller routes it normally).
+/// A tree's planned lines and, per sink, the tree cells its drop may start from.
+struct Skel {
+    /// straight lines (cells, repeater indices), each starting on the tree
+    lines: Vec<(Vec<Pos3>, Vec<i32>)>,
+    /// where the source's A* feed joins the lines
+    e: Pos3,
+    sink_seeds: Vec<Vec<Pos3>>,
+    /// equalise drop arrivals afterwards (H-tree only)
+    balance: bool,
+    desc: String,
+    leaves: usize,
+    depth: usize,
+}
+
+/// H-tree skeleton (see the module doc).
+fn htree_skel(sinks: &[Pos3], src: Pos3, y: i32, tile: i32, b: GridBounds) -> Result<Skel, String> {
+    let pl = plan(sinks, y, tile);
+    // F: just outside the bounding box on the first split line, on the
+    // source's side; E: the end of a straight run from F towards the source
+    let (bx0, bx1, bz0, bz1) = pl.bbox;
+    let root = pl.root;
+    let (f, e) = if pl.x_first {
+        let zf = if src.z <= root.z { bz0 - 2 } else { bz1 + 2 };
+        let zf = zf.clamp(b.z0 + 2, b.max_z() - 2);
+        let ex = src.x.clamp(b.x0 + 2, b.max_x() - 2);
+        (Pos3::new(root.x, y, zf), Pos3::new(ex, y, zf))
+    } else {
+        let xf = if src.x <= root.x { bx0 - 2 } else { bx1 + 2 };
+        let xf = xf.clamp(b.x0 + 2, b.max_x() - 2);
+        let ez = src.z.clamp(b.z0 + 2, b.max_z() - 2);
+        (Pos3::new(xf, y, root.z), Pos3::new(xf, y, ez))
+    };
+    let mut lines: Vec<(Vec<Pos3>, Vec<i32>)> = Vec::new();
+    for (a, z) in [(e, f), (f, root)] {
+        if a != z {
+            let cells = line(a, z);
+            let n = cells.len() as i32 - 1;
+            lines.push((cells, rep_positions(n, rep_count(n))));
+        }
+    }
+    // one repeater count per depth
+    let mut cnt: Vec<i32> = vec![1; pl.depth + 1];
+    for sg in &pl.segs {
+        let n = manhattan(&sg.from, &sg.to) as i32;
+        cnt[sg.depth] = cnt[sg.depth].max(rep_count(n));
+    }
+    let mut leaf_seeds: Vec<Vec<Pos3>> = vec![Vec::new(); pl.n_leaves];
+    for sg in &pl.segs {
+        let cells = line(sg.from, sg.to);
+        let n = cells.len() as i32 - 1;
+        if n < 2 {
+            return Err(format!("degenerate segment {:?}->{:?}", sg.from, sg.to));
+        }
+        let reps = rep_positions(n, cnt[sg.depth]);
+        if let Some(l) = sg.leaf {
+            let last = *reps.last().unwrap_or(&0) as usize;
+            leaf_seeds[l] = cells[last + 1..].to_vec();
+        }
+        lines.push((cells, reps));
+    }
+    let sink_seeds = pl.sink_leaf.iter().map(|&l| leaf_seeds[l].clone()).collect();
+    Ok(Skel {
+        lines,
+        e,
+        sink_seeds,
+        balance: true,
+        desc: format!("H-tree root {:?}, feeder {:?}->{:?}", root, e, f),
+        leaves: pl.n_leaves,
+        depth: pl.depth,
+    })
+}
+
+/// Repeater indices on a line of cells whose cell 0 carries `s0` (unknown: 1),
+/// greedy: a repeater where the signal would fall to `floor`, never on a
+/// `junction` cell (one before it instead), the first one at index 1 when the
+/// start is unknown.
+fn greedy_reps(cells: &[Pos3], s0: Option<i32>, floor: i32, junction: &HashSet<Pos3>) -> Vec<i32> {
+    let mut reps = Vec::new();
+    let mut s = s0.unwrap_or(1);
+    let n = cells.len();
+    for i in 1..n {
+        s -= 1;
+        let last = i + 1 == n;
+        let next_j = i + 1 < n && junction.contains(&cells[i + 1]);
+        let need = s <= floor || (next_j && s <= floor + 1) || (i == 1 && s0.is_none());
+        if need && !last && !junction.contains(&cells[i]) {
+            reps.push(i as i32);
+            s = MAX_SIGNAL_STRENGTH;
+        }
+    }
+    reps
+}
+
+/// Fishbone (spine and ribs) skeleton: a trunk perpendicular to the die edge
+/// the source sits on, at the source's coordinate, and ribs across it every
+/// `rib` blocks. Every source-to-sink path is monotone (trunk, then rib), so
+/// a sink's arrival is its Manhattan distance from the source / ~14 plus a
+/// constant: no zero skew, but a smooth gradient with local skew bounded by
+/// distance / 14 between any two sinks — no faster than a data wire between
+/// them — and no insertion delay near the source.
+fn fishbone_skel(sinks: &[Pos3], src: Pos3, y: i32, rib: i32, b: GridBounds) -> Result<Skel, String> {
+    let rib = rib.max(8);
+    let bx0 = sinks.iter().map(|p| p.x).min().unwrap_or(0);
+    let bx1 = sinks.iter().map(|p| p.x).max().unwrap_or(0);
+    let bz0 = sinks.iter().map(|p| p.z).min().unwrap_or(0);
+    let bz1 = sinks.iter().map(|p| p.z).max().unwrap_or(0);
+    // the source's side: the largest overhang beyond the sink box
+    let over = [(bz0 - src.z, 0), (src.z - bz1, 1), (bx0 - src.x, 2), (src.x - bx1, 3)];
+    let side = over.iter().max_by_key(|o| o.0).unwrap().1;
+    // local frame: u along the trunk, v across it
+    let trunk_z = side <= 1;
+    let uv = |p: Pos3| if trunk_z { (p.z, p.x) } else { (p.x, p.z) };
+    let at = |u: i32, v: i32| if trunk_z { Pos3::new(v, y, u) } else { Pos3::new(u, y, v) };
+    let (su, sv) = uv(src);
+    let (bu0, bu1, bv0, bv1) = if trunk_z { (bz0, bz1, bx0, bx1) } else { (bx0, bx1, bz0, bz1) };
+    let (gu0, gu1, gv0, gv1) = if trunk_z {
+        (b.z0 + 2, b.max_z() - 2, b.x0 + 2, b.max_x() - 2)
+    } else {
+        (b.x0 + 2, b.max_x() - 2, b.z0 + 2, b.max_z() - 2)
+    };
+    let vt = sv.clamp(bv0, bv1).clamp(gv0, gv1);
+    let uj = su.clamp(bu0 - 2, bu1 + 2).clamp(gu0, gu1);
+    // ribs: u = bu0 + rib/2 + k*rib; each sink on the nearest
+    // ribs at bu0 + rib/2 + k rib, all inside the box (sinks past the last one
+    // take it: a drop of < rib blocks)
+    let nrib = ((bu1 - bu0 - rib / 2) / rib + 1).max(1);
+    let rib_u = |k: i32| (bu0 + rib / 2 + k * rib).min(bu1);
+    let mut lo: Vec<Option<i32>> = vec![None; nrib as usize];
+    let mut hi: Vec<Option<i32>> = vec![None; nrib as usize];
+    let mut sink_rib: Vec<usize> = Vec::with_capacity(sinks.len());
+    for p in sinks {
+        let (u, v) = uv(*p);
+        let k = ((u - bu0 - rib / 2 + rib / 2).div_euclid(rib)).clamp(0, nrib - 1) as usize;
+        sink_rib.push(k);
+        if v < vt {
+            lo[k] = Some(lo[k].map_or(v, |x| x.min(v)));
+        } else {
+            hi[k] = Some(hi[k].map_or(v, |x| x.max(v)));
+        }
+    }
+    let used: Vec<i32> = (0..nrib).filter(|&k| lo[k as usize].is_some() || hi[k as usize].is_some()).collect();
+    let junctions: HashSet<Pos3> = used.iter().map(|&k| at(rib_u(k), vt)).chain(std::iter::once(at(uj, vt))).collect();
+    let e = at(uj, vt);
+    let mut lines: Vec<(Vec<Pos3>, Vec<i32>)> = Vec::new();
+    // trunk: from E towards both ends (a repeater right after E: its strength is unknown)
+    let umin = used.iter().map(|&k| rib_u(k)).min().unwrap_or(uj).min(uj);
+    let umax = used.iter().map(|&k| rib_u(k)).max().unwrap_or(uj).max(uj);
+    let mut strength: HashMap<Pos3, i32> = HashMap::new();
+    for end in [umin, umax] {
+        if end == uj {
+            continue;
+        }
+        let cells = line(e, at(end, vt));
+        let reps = greedy_reps(&cells, None, 2, &junctions);
+        let mut s = 1;
+        for (i, c) in cells.iter().enumerate().skip(1) {
+            s -= 1;
+            if reps.contains(&(i as i32)) {
+                s = MAX_SIGNAL_STRENGTH;
+            }
+            strength.insert(*c, s);
+        }
+        lines.push((cells, reps));
+    }
+    strength.insert(e, 1);
+    // ribs, each side of the trunk; at least 3 cells so a drop has room
+    for &k in &used {
+        let u = rib_u(k);
+        let j = at(u, vt);
+        let sj = strength.get(&j).copied().unwrap_or(1);
+        for (end, dir) in [(lo[k as usize], -1), (hi[k as usize], 1)] {
+            let Some(end) = end else { continue };
+            let end = if dir < 0 { end.min(vt - 3) } else { end.max(vt + 3) }.clamp(gv0, gv1);
+            if end == vt {
+                continue;
+            }
+            let cells = line(j, at(u, end));
+            let reps = greedy_reps(&cells, Some(sj), 2, &HashSet::new());
+            lines.push((cells, reps));
+        }
+    }
+    // seeds: rib (or trunk junction) cells within 16 of the sink across the trunk
+    let mut by_rib: HashMap<i32, Vec<Pos3>> = HashMap::new();
+    for (cells, reps) in &lines {
+        for (i, c) in cells.iter().enumerate() {
+            if reps.contains(&(i as i32)) {
+                continue;
+            }
+            let (u, _) = uv(*c);
+            by_rib.entry(u).or_default().push(*c);
+        }
+    }
+    let mut sink_seeds = Vec::with_capacity(sinks.len());
+    for (i, p) in sinks.iter().enumerate() {
+        let u = rib_u(sink_rib[i] as i32);
+        let (_, v) = uv(*p);
+        let mut sd: Vec<Pos3> = by_rib
+            .get(&u)
+            .map(|cs| cs.iter().copied().filter(|c| (uv(*c).1 - v).abs() <= 16).collect())
+            .unwrap_or_default();
+        if sd.is_empty() {
+            sd.push(at(u, vt));
+        }
+        sink_seeds.push(sd);
+    }
+    Ok(Skel {
+        lines,
+        e,
+        sink_seeds,
+        balance: false,
+        desc: format!(
+            "fishbone trunk along {} at {} from {:?}, {} ribs every {}",
+            if trunk_z { "z" } else { "x" },
+            vt,
+            e,
+            used.len(),
+            rib
+        ),
+        leaves: used.len(),
+        depth: 0,
+    })
+}
+
+/// Build `ne` as a tree on layer `y` (H-tree or fishbone, `route.clock_tree`).
+/// On success the paths are in `routes`, the cells marked and the net frozen;
+/// the report's `unrouted` counts drops that failed (sink repair then tries
+/// them). On a skeleton failure the net is ripped and None is returned (the
+/// caller routes it normally).
 pub(super) fn build(
     grid: &mut OccupancyGrid,
     astar: &mut AstarScratch,
@@ -336,77 +560,35 @@ pub(super) fn build(
     let t0 = std::time::Instant::now();
     let net = ne.net_id;
     let y = tn.y;
-    let cfg = &crate::config::get().route.tree;
+    let gc = crate::config::get();
+    let cfg = &gc.route.tree;
     let b = grid.bounds;
     if ne.sinks.is_empty() || y + 1 > b.max_y() {
         return None;
     }
     let sinks: Vec<Pos3> = ne.sinks.iter().map(|s| s.0).collect();
-    let pl = plan(&sinks, y, cfg.tile);
     let src = ne.source;
     let fail = |grid: &mut OccupancyGrid, routes: &mut HashMap<NetId, Vec<RoutedPath>>, why: &str| {
         println!("WARNING ctree: {} net {} falls back to ordinary routing: {}", tn.kind, net, why);
         rip_net(grid, routes, net);
         None
     };
-
-    // ---- feeder geometry: enters the root along the first split line ----
-    let (bx0, bx1, bz0, bz1) = pl.bbox;
-    let root = pl.root;
-    // F: just outside the bounding box on the first split line, on the
-    // source's side; E: the end of a straight run from F towards the source
-    let (f, e) = if pl.x_first {
-        let zf = if src.z <= root.z { bz0 - 2 } else { bz1 + 2 };
-        let zf = zf.clamp(b.z0 + 2, b.max_z() - 2);
-        let ex = src.x.clamp(b.x0 + 2, b.max_x() - 2);
-        (Pos3::new(root.x, y, zf), Pos3::new(ex, y, zf))
-    } else {
-        let xf = if src.x <= root.x { bx0 - 2 } else { bx1 + 2 };
-        let xf = xf.clamp(b.x0 + 2, b.max_x() - 2);
-        let ez = src.z.clamp(b.z0 + 2, b.max_z() - 2);
-        (Pos3::new(xf, y, root.z), Pos3::new(xf, y, ez))
+    let sk = match gc.route.clock_tree {
+        crate::config::ClockTree::Fishbone => fishbone_skel(&sinks, src, y, cfg.rib, b),
+        _ => htree_skel(&sinks, src, y, cfg.tile, b),
     };
-
-    let mut lines: Vec<(Vec<Pos3>, Vec<i32>)> = Vec::new();
-    for (a, z) in [(e, f), (f, root)] {
-        if a != z {
-            let cells = line(a, z);
-            let n = cells.len() as i32 - 1;
-            let reps = rep_positions(n, rep_count(n));
-            lines.push((cells, reps));
-        }
-    }
-    // H-tree half-segments: one repeater count per depth
-    let mut cnt: Vec<i32> = vec![1; pl.depth + 1];
-    for s in &pl.segs {
-        let n = manhattan(&s.from, &s.to) as i32;
-        cnt[s.depth] = cnt[s.depth].max(rep_count(n));
-    }
-    let mut leaf_seeds: Vec<Vec<Pos3>> = vec![Vec::new(); pl.n_leaves];
-    for s in &pl.segs {
-        let cells = line(s.from, s.to);
-        let n = cells.len() as i32 - 1;
-        if n < 2 {
-            log::warn!("ctree: {} net {}: degenerate segment {:?}->{:?}", tn.kind, net, s.from, s.to);
-            return None;
-        }
-        let reps = rep_positions(n, cnt[s.depth]);
-        if let Some(l) = s.leaf {
-            let last = *reps.last().unwrap_or(&0) as usize;
-            leaf_seeds[l] = cells[last + 1..].to_vec();
-        }
-        lines.push((cells, reps));
-    }
-    let mut rep = CtReport { sinks: ne.sinks.len(), leaves: pl.n_leaves, depth: pl.depth, ..Default::default() };
+    let sk = match sk {
+        Ok(s) => s,
+        Err(why) => return fail(grid, routes, &why),
+    };
+    let e = sk.e;
+    let mut rep = CtReport { sinks: ne.sinks.len(), leaves: sk.leaves, depth: sk.depth, ..Default::default() };
 
     // ---- source -> E first (ordinary A*): the skeleton and its isolation
     // ring are closed meanwhile so the feed cannot wander into them ----
     let mut closed: Vec<usize> = Vec::new();
-    for (cells, _) in &lines {
+    for (cells, _) in &sk.lines {
         for c in cells {
-            if *c == e {
-                continue;
-            }
             for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
                 for dy in -1..=1 {
                     let q = Pos3::new(c.x + dx, c.y + dy, c.z + dz);
@@ -439,7 +621,7 @@ pub(super) fn build(
         }
         None => return fail(grid, routes, "source -> tree feeder unroutable"),
     }
-    for (cells, reps) in lines {
+    for (cells, reps) in sk.lines {
         rep.skel_cells += cells.len() - 1;
         rep.skel_reps += reps.len();
         if let Err(why) = commit_line(grid, net, cells, &reps, &mut t, routes) {
@@ -447,27 +629,32 @@ pub(super) fn build(
         }
     }
     println!(
-        "ctree: {} net {} skeleton: {} sinks, depth {}, {} leaves, root {:?}, feeder {:?}->{:?}, {} cells, {} repeaters ({:.1}s)",
-        tn.kind, net, rep.sinks, pl.depth, pl.n_leaves, root, e, f, rep.skel_cells, rep.skel_reps,
+        "ctree: {} net {} skeleton: {} sinks, {} ({} leaves/ribs, depth {}), {} cells, {} repeaters ({:.1}s)",
+        tn.kind, net, rep.sinks, sk.desc, sk.leaves, sk.depth, rep.skel_cells, rep.skel_reps,
         t0.elapsed().as_secs_f64()
     );
 
     // ---- drops ----
     let mut order: Vec<usize> = (0..ne.sinks.len()).collect();
-    order.sort_by_key(|&i| (pl.sink_leaf[i], ne.sinks[i].0.z, ne.sinks[i].0.x));
+    order.sort_by_key(|&i| (sk.sink_seeds[i].first().copied().map(|c| (c.z, c.x)), ne.sinks[i].0.z, ne.sinks[i].0.x));
+    let all_seeds: Vec<Pos3> = {
+        let mut v: Vec<Pos3> = sk.sink_seeds.iter().flatten().copied().collect();
+        v.sort_by_key(|c| (c.z, c.x));
+        v.dedup();
+        v
+    };
     let mut drop_path: Vec<Option<usize>> = vec![None; ne.sinks.len()];
     let mut failed: Vec<usize> = Vec::new();
     for pass in 0..2 {
         let todo: Vec<usize> = if pass == 0 { order.clone() } else { std::mem::take(&mut failed) };
         for i in todo {
             let (sink, smin) = ne.sinks[i];
-            let leaf = pl.sink_leaf[i];
             let seeds: Vec<Pos3> = if pass == 0 {
-                leaf_seeds[leaf].clone()
+                sk.sink_seeds[i].clone()
             } else {
-                // second chance: every leaf segment within reach
-                let reach = 2 * cfg.tile.max(16) as u32;
-                leaf_seeds.iter().flatten().copied().filter(|c| manhattan(c, &sink) <= reach + 12).collect()
+                // second chance: any drop seed within reach
+                let reach = 2 * cfg.tile.max(16) as u32 + 12;
+                all_seeds.iter().copied().filter(|c| manhattan(c, &sink) <= reach).collect()
             };
             match route_net_astar(grid, astar, net, &seeds, &t.strength_at, &t.rep_dirs, sink, smin, config, None, bounded_fallback) {
                 Some((mut routed, _)) => {
@@ -488,20 +675,32 @@ pub(super) fn build(
     }
     rep.unrouted = failed.len();
     if rep.unrouted > 0 {
-        println!("WARNING ctree: {} net {}: {} of {} drops unrouted (sink repair will try them)", tn.kind, net, rep.unrouted, ne.sinks.len());
+        let ex: Vec<String> = failed
+            .iter()
+            .take(8)
+            .map(|&i| {
+                let s = ne.sinks[i];
+                let near = sk.sink_seeds[i].iter().map(|c| manhattan(c, &s.0)).min().unwrap_or(0);
+                let st = sk.sink_seeds[i].iter().filter_map(|c| t.strength_at.get(c)).max().copied().unwrap_or(0);
+                format!("{:?} min {} (seeds {} away, best strength {})", s.0, s.1, near, st)
+            })
+            .collect();
+        println!(
+            "WARNING ctree: {} net {}: {} of {} drops unrouted (sink repair will try them), e.g. {}",
+            tn.kind, net, rep.unrouted, ne.sinks.len(), ex.join("; ")
+        );
     }
 
-    // ---- balance: raise drop repeater delays up to the slowest drop ----
+    // ---- balance (H-tree): raise drop repeater delays up to the slowest drop ----
     let paths = routes.get_mut(&net).unwrap();
     let lat = arrivals(paths, src);
     let sink_arr: Vec<Option<u32>> = ne.sinks.iter().map(|s| lat.get(&s.0).copied()).collect();
     let live: Vec<u32> = sink_arr.iter().flatten().copied().collect();
     let (mn, mx) = (live.iter().copied().min().unwrap_or(0), live.iter().copied().max().unwrap_or(0));
     rep.arr_before = (mn, mx);
-    if cfg.balance && mx > mn {
-        // a drop's own repeaters (after its first cell) are on no other path
-        // once ahead of its first repeater: other drops may share only the
-        // pre-repeater cells (same stage), so raising them delays this sink only
+    if sk.balance && cfg.balance && mx > mn {
+        // other drops may share only a drop's pre-repeater cells (same stage),
+        // so raising its own repeaters delays this sink only
         let mut owner: HashMap<Pos3, usize> = HashMap::new();
         let mut shared: HashSet<Pos3> = HashSet::new();
         for (k, p) in paths.iter().enumerate() {
@@ -549,13 +748,13 @@ pub(super) fn build(
         let lat = arrivals(routes.get(&net).unwrap(), src);
         for s in &ne.sinks {
             if let Some(a) = lat.get(&s.0) {
-                *hist.entry(*a).or_default() += 1;
+                *hist.entry(*a / 10 * 10).or_default() += 1;
             }
         }
     }
     println!(
         "ctree: {} net {} DONE in {:.1}s: {} sinks, skeleton {} cells / {} repeaters, drops {} cells / {} repeaters, \
-         {} unrouted; sink arrival (rt) {}..{} (skew {}) -> balanced {}..{} (skew {}), {} drops padded; arrival histogram {:?}",
+         {} unrouted; sink arrival (rt) {}..{} (spread {}) -> after balance {}..{} (spread {}), {} drops padded; arrival histogram (10 rt bins) {:?}",
         tn.kind, net, t0.elapsed().as_secs_f64(), rep.sinks, rep.skel_cells, rep.skel_reps, rep.drop_cells, rep.drop_reps,
         rep.unrouted, rep.arr_before.0, rep.arr_before.1, rep.arr_before.1 - rep.arr_before.0, rep.arr_after.0,
         rep.arr_after.1, rep.arr_after.1 - rep.arr_after.0, rep.padded, hist

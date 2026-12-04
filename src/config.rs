@@ -184,8 +184,10 @@ section!(
         parallel: Parallel = Parallel::default(),
         spine: Spine = Spine::default(),
         /// low-skew clock / reset distribution (src/router/ctree.rs, docs/clock_tree.md):
-        /// off (the clock is an ordinary net) or htree (a pruned H-tree on dedicated layers
-        /// above the routing stack, matched repeater counts, balanced drops)
+        /// off (the clock is an ordinary net), htree (a pruned H-tree on dedicated layers
+        /// above the routing stack, matched repeater counts, balanced drops: zero skew) or
+        /// fishbone (trunk + ribs on the same layers: arrival = distance from the port / 14,
+        /// local skew bounded by distance)
         clock_tree: ClockTree = ClockTree::Off,
         tree: Tree = Tree::default(),
         lattice: Lattice = Lattice::default(),
@@ -297,6 +299,8 @@ section!(Spine {
 section!(Tree {
     /// H-tree leaf tile: recursion stops when a tile is at most this many blocks on both sides
     tile: i32 = 32,
+    /// fishbone: rib pitch (blocks between ribs across the trunk)
+    rib: i32 = 20,
     /// clock nets (a sink on a sequential C pin) with fewer sinks keep ordinary routing
     min_sinks: usize = 32,
     /// also build a tree for every net driven by a top-level input port with at least
@@ -305,8 +309,9 @@ section!(Tree {
     reset_min_sinks: usize = 64,
     /// raise drop repeater delays so every sink of a tree has the same arrival
     balance: bool = true,
-    /// gpl's placement-STA clock model when clock_tree is on: uniform arrival (no skew)
-    /// instead of Manhattan distance from the clock port (`flow`)
+    /// gpl's placement-STA clock model with clock_tree htree: uniform arrival (no skew)
+    /// instead of Manhattan distance from the clock port (`flow`; fishbone keeps the
+    /// distance model, which it implements)
     gpl_uniform_clock: bool = true,
 });
 
@@ -457,7 +462,7 @@ enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
-enum_kebab!(ClockTree { Off = "off", Htree = "htree" });
+enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
 enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
