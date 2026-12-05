@@ -55,6 +55,29 @@ Code: `src/router/ctree.rs`, hook in `src/router/mod.rs` (`route_guarded`,
   tree arrival 329 -> 307 (gap 14) -> **234 rt** (+ mid port); pico_soc 317 -> 294 -> 222.
   Zero skew cannot go lower than (farthest sink from the pad) / 14-16: the H-tree is already
   within ~10% of that bound, so the I/O cost of an H-tree is physics, not construction.
+  The first split's axis is now chosen by the shorter source -> leaf path (feeder + longest
+  segment per depth), not always the longer die axis: on the near-square pico_soc die the feeder
+  had run down the west side to the root's row (x 25, 2000 blocks); split along x instead, it
+  drops straight from the mid pad: tree arrival **361 -> 222 rt**.
+* **Port clock** (`signoff.port_clock: tree`, default `pad`): the I/O interface is timed against
+  the clock as it reaches the design, not against the lever. The I/O frame lags the lever by
+  L = the earliest clock arrival at any sink of the clock net (`StaReport::port_lead`); inputs
+  are applied at max(hold plan, L + 2) rt after each lever rise and outputs are sampled at
+  P + L - 1, i.e. after the lever's next rise but before any sink has seen it (every sink's
+  arrival >= L, every output change after the edge is later still, so the sample sees the
+  previous cycle's outputs). STA: clk2out and in2out pay `- L`; in2reg + apply and apply + 2
+  <= P are unchanged; the every-pin period is `settle + 2 - L`. The skew model gets a node P
+  for the frame (0 <= P <= every element's arrival, A >= P + 2; clk2out and in2out relative to
+  P). Both harnesses (vectors: `sim-mc-lockstep`; CPU bus: `McCpuPort::sample_time`) sample at
+  the shifted instant in the MCHPRS at-speed and every-pin runs, so the check is physical, not
+  a re-labelling. This is a source-synchronous interface (the environment receives the clock
+  the design uses, as with a forwarded clock or a deskew PLL/DLL on a real chip); the insertion
+  delay is not removed, it moves to the port latency, which every run prints (`PORT clock:` line,
+  metric `port_lead`). It changes the contract of docs/signoff.md section 1 ("ports compared 1 rt
+  before the edge") for runs that set it, so it stays opt-in until the user approves it.
+* **Hold relax**: a hold constraint the routed delays already break (pulsed-latch launch into a
+  macro capture pin, which has no in-cell pad) made every schedule infeasible ("no feasible
+  schedule"); it is now held at its current slack (never worse; hold sign-off still reports it).
 
 ## Sources
 * H. B. Bakoglu, *Circuits, Interconnections and Packaging for VLSI*, 1990 (H-tree).

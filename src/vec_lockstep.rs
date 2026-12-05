@@ -58,7 +58,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     }
     let hold = plan.report;
     // one input-delay rule for every harness: the hold plan (as sim-cpu-mc)
-    let apply = a.apply_delay_rt.unwrap_or(plan.apply);
+    let apply = crate::clocked_cmds::io_apply(&st, a.apply_delay_rt.unwrap_or(plan.apply));
     let raw = st.suggested_cpu_period(apply);
     println!(
         "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw period {} rt (apply {})",
@@ -80,7 +80,7 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     drop(dynb);
     let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
         let mut eng = bp.engine(run, mc)?;
-        let ok = run_once(a, &cx, &tb, &clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt())?;
+        let ok = run_once(a, &cx, &tb, &clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), cp.port_lead)?;
         bp.verdict(run, &eng)?;
         Ok(ok)
     })?;
@@ -131,6 +131,7 @@ fn run_once(
     apply: u32,
     check: Check,
     launch: u32,
+    port_lead: u32,
 ) -> Result<bool> {
     anyhow::ensure!(apply + 1 < period, "period {} too short for input apply delay {}", period, apply);
     let mut gate = cx.gate()?;
@@ -160,7 +161,9 @@ fn run_once(
             gate.set_input(name, *v);
         }
         gate.propagate();
-        eng.advance_to((k as u64 + 1) * p - 1)?;
+        // output sample: 1 rt before the I/O frame's next edge, which lags
+        // the lever by `port_lead` (signoff.port_clock: tree)
+        eng.advance_to((k as u64 + 1) * p + port_lead as u64 - 1)?;
 
         let gv: HashMap<u32, bool> = gate.net_values().into_iter().collect();
         let g = |n: u32| gv.get(&n).copied().unwrap_or(false);

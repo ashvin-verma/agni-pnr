@@ -733,6 +733,12 @@ pub struct StaReport {
     pub reg2reg_mac: i32,
     pub clk2out_mac: i32,
     pub settle_mac: i32,
+    /// `signoff.port_clock: tree`: rt by which the I/O frame (input apply,
+    /// output sample) lags the clock lever = the earliest clock arrival at
+    /// any sink of the clock net (0 with `pad`). Outputs are sampled at
+    /// `E_{k+1} + port_lead - 1`: after the lever's next rise but before any
+    /// sink has seen it, so no output can have moved yet.
+    pub port_lead: i32,
 }
 
 impl StaReport {
@@ -778,8 +784,9 @@ impl StaReport {
     /// input-fed pin of a late-clocked flop may legally settle after the
     /// next edge, like a register-fed one).
     pub fn observe_period(&self, apply: u32) -> u32 {
-        (self.settle_l() + 2)
-            .max(apply as i32 + self.in_settle + 2)
+        (self.settle_l() + 2 - self.port_lead)
+            .max(apply as i32 + self.in_settle + 2 - self.port_lead)
+            .max(apply as i32 + 2)
             .max(0) as u32
     }
     /// Raw (no margin) minimum period for `run_clocked_vectors`.
@@ -795,11 +802,13 @@ impl StaReport {
     /// Raw minimum period for the CPU bus model (inputs applied `delay`
     /// rt after the previous rising edge, outputs sampled 1 rt before).
     pub fn suggested_cpu_period(&self, apply_delay: u32) -> u32 {
+        // outputs are sampled 1 rt before the next edge of the I/O frame,
+        // which lags the lever by `port_lead` (0 unless port_clock: tree)
         self.r2r()
-            .max(self.c2o() + 1)
+            .max(self.c2o() + 1 - self.port_lead)
             .max(self.in2reg + apply_delay as i32)
             // an input -> output path must reach the port by the sample
-            .max(self.in2out + apply_delay as i32 + 1)
+            .max(self.in2out + apply_delay as i32 + 1 - self.port_lead)
             .max(self.pulse_floor())
             .max(6)
             .max(apply_delay as i32 + 2) as u32
@@ -977,7 +986,19 @@ pub fn sta(
         reg2reg_mac: NEG,
         clk2out_mac: NEG,
         settle_mac: NEG,
+        port_lead: 0,
     };
+    if crate::config::get().signoff.port_clock == crate::config::PortClock::Tree {
+        // earliest clock arrival at any sink of the clock net (and any
+        // sequential cell): the I/O frame may lag the lever by this much
+        let mut lead = r.clk_arr_min;
+        if let Some(cn) = clock.and_then(|c| nl.nets.iter().find(|n| n.driver.as_ref().map_or(false, |d| d.0 == u32::MAX && d.1 == c))) {
+            for (cid, port) in &cn.sinks {
+                lead = lead.min(wire_delay(cn.id, sink_pos(*cid, port)));
+            }
+        }
+        r.port_lead = lead.max(0);
+    }
     let wd = &wire_delay;
     let pn = &pin;
     // pulsed latches: flop-launched paths first, then a second pass over
@@ -1052,6 +1073,9 @@ pub struct McCpuPort<'a> {
     pub period: u64,
     pub apply_delay: u64,
     pub sample_lead: u64,
+    /// I/O frame lag behind the lever (`StaReport::port_lead`): outputs are
+    /// sampled at `E_k + port_lead - sample_lead`
+    pub port_lead: u64,
     cycle: u64,
     resetn: bool,
     /// constant-tied output bits (no routed net, so the port wire is not
@@ -1071,6 +1095,7 @@ impl<'a> McCpuPort<'a> {
             period: cfg.period as u64,
             apply_delay: apply_delay as u64,
             sample_lead: sample_lead as u64,
+            port_lead: 0,
             cycle: 0,
             resetn: false,
             const_outputs: HashMap::new(),
@@ -1083,8 +1108,12 @@ impl<'a> McCpuPort<'a> {
     }
     /// Advance to the output sample point of the current cycle.
     pub fn to_sample(&mut self) -> Result<()> {
-        let t = self.next_edge() - self.sample_lead;
+        let t = self.sample_time();
         self.eng.advance_to(t)
+    }
+    /// Output sample instant of the current cycle.
+    pub fn sample_time(&self) -> u64 {
+        self.next_edge() + self.port_lead - self.sample_lead
     }
     fn edge(&self, k: u64) -> u64 {
         self.period * (k + 1)

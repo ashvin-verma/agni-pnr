@@ -355,6 +355,13 @@ section!(
         /// slower settled period; lockstep = every pin at one period,
         /// max(STA x margin, settled) (the rule before 2026-12-03). `--signoff`
         contract: Contract = Contract::TwoSpeed,
+        /// port timing reference (docs/clock_tree.md): pad = the clock lever
+        /// (inputs `apply` rt after its rise, outputs sampled 1 rt before the
+        /// next rise); tree = the clock as it reaches the design (source-
+        /// synchronous: the I/O frame lags the lever by the earliest clock
+        /// arrival at any sink, so a clock tree's insertion delay is not paid
+        /// on the I/O paths; the lag is reported as the port latency)
+        port_clock: PortClock = PortClock::Pad,
         period: Period = Period::default(),
         lockstep: Lockstep = Lockstep::default(),
         /// torch-burnout sign-off (VAN.BURN.2, docs/vanilla_compat.md section 3):
@@ -536,6 +543,7 @@ enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
 enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
 enum_kebab!(ClockPort { Row = "row", Mid = "mid" });
+enum_kebab!(PortClock { Pad = "pad", Tree = "tree" });
 enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });

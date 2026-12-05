@@ -623,7 +623,7 @@ impl<'a> LockstepPort<'a> {
     }
 
     fn step_watch_to_sample(&mut self) -> Result<()> {
-        let t = self.mc.next_edge() - self.mc.sample_lead;
+        let t = self.mc.sample_time();
         self.step_watch(t)
     }
 

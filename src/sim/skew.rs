@@ -81,6 +81,11 @@ struct Cap {
 /// (H, T), and the (H, T)-dependent ones as constant + coefficients.
 struct Model {
     n_nodes: usize,
+    /// the I/O frame's edge (`signoff.port_clock`): pinned to Z with `pad`,
+    /// else at most the earliest element arrival
+    p: usize,
+    /// (node, offset) per element: x_P - x_node <= offset (tree port clock)
+    lead_caps: Vec<(usize, i32)>,
     /// tree constraints
     fixed: Vec<Con>,
     /// x_v - x_u <= c0 + kt * T + kh * H
@@ -187,15 +192,35 @@ pub fn schedule(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &mut Routin
     }
     // current delays (to compare the model against the sign-off STA)
     let delay_at: HashMap<Pos3, i32> = rt.repeaters.iter().map(|r| (r.pos, r.delay as i32)).collect();
-    let model = build_model(nl, lib, pl, rt, clk, &tree, margin);
+    let mut model = build_model(nl, lib, pl, rt, clk, &tree, margin);
     let mut x_now = vec![0i32; model.n_nodes];
     for r in 2..tree.parent.len() {
         // parents precede children
         let p = tree.parent[r];
         x_now[r] = x_now[p] + delay_at.get(&tree.pos[r]).copied().unwrap_or(1) - 1;
     }
+    x_now[model.p] = model.lead_of(&x_now);
     // the model's raw period at the current delays and the planned high
     let h_now = model.min_high(&x_now);
+    // a hold constraint the current delays already break (pulsed-latch
+    // capture at a macro pin: no in-cell pad) would make every schedule
+    // infeasible: hold it at its current value instead (never worse; the
+    // hold sign-off still reports it)
+    let mut relaxed = 0usize;
+    for k in 0..model.var.len() {
+        let (u, v, c, kt, kh) = model.var[k];
+        if kt != 0 || [u, v].iter().any(|&n| n == A || n == model.p) {
+            continue;
+        }
+        let need = x_now[v] - x_now[u] - kh as i32 * h_now;
+        if need > c {
+            model.var[k].2 = need;
+            relaxed += 1;
+        }
+    }
+    if relaxed > 0 {
+        println!("SKEW: {} hold constraints already broken at the current delays, kept at their current slack", relaxed);
+    }
     let before = model.period(&x_now, h_now);
     // scan H, binary-search T
     let h_hi = h_now.max(model.h_min) + 64;
@@ -274,7 +299,9 @@ fn build_model(
     let wd = |net: NetId, at: Option<Pos3>| -> i32 {
         at.and_then(|p| arr.get(&net).and_then(|m| m.get(&p)).copied()).unwrap_or(0)
     };
-    let n_nodes = tree.parent.len();
+    let p_node = tree.parent.len();
+    let n_nodes = p_node + 1;
+    let tree_port = crate::config::get().signoff.port_clock == crate::config::PortClock::Tree;
     let c2q_dff = lib.get("$_DFF_P_").map_or(1, |d| d.delay_ticks as i32);
     // elements, capture pins, launch nets, combinational graph
     let mut elems: Vec<Elem> = Vec::new();
@@ -420,7 +447,7 @@ fn build_model(
         (capd, out)
     };
     let mut fixed: Vec<Con> = Vec::new();
-    for r in 2..n_nodes {
+    for r in 2..p_node {
         let p = tree.parent[r];
         fixed.push(Con { u: p, v: r, c: REP_SPAN });
         fixed.push(Con { u: r, v: p, c: 0 });
@@ -461,8 +488,9 @@ fn build_model(
             add(li.node, lj.node, li.c2q_min + dmin - cp.hold - hm + li.m - lj.m, 0, kh);
         }
         if out.0 > NEG / 2 {
-            // clk2out: a_i + L_i + c2q + dout + 1 <= T
-            add(Z, li.node, -li.c2q - out.0 - 1 - li.m, 1, -kh);
+            // clk2out: a_i + L_i + c2q + dout + 1 <= T + P (sampled 1 rt
+            // before the I/O frame's next edge)
+            add(p_node, li.node, -li.c2q - out.0 - 1 - li.m, 1, -kh);
         }
     }
     let (capd, out) = prop(&inputs);
@@ -474,17 +502,32 @@ fn build_model(
         // input hold: a_j + hold - dmin + margin <= A
         add(A, lj.node, dmin - cp.hold - margin - lj.m, 0, 0);
     }
-    // A >= 2, A + 2 <= T, in2out: A + in2out + 1 <= T
+    // A >= 2, A + 2 <= T, in2out: A + in2out + 1 <= T + P
     add(A, Z, -2, 0, 0);
     add(Z, A, -2, 1, 0);
     if out.0 > NEG / 2 {
-        add(Z, A, -out.0 - 1, 1, 0);
+        add(p_node, A, -out.0 - 1, 1, 0);
+    }
+    // the I/O frame: P = 0 (pad), or 0 <= P <= every element's arrival and
+    // A >= P + 2 (tree; StaReport::port_lead, clocked_cmds::io_apply)
+    let mut lead_caps: Vec<(usize, i32)> = Vec::new();
+    add(p_node, Z, 0, 0, 0);
+    if tree_port {
+        add(A, p_node, -2, 0, 0);
+        for e in &elems {
+            add(e.node, p_node, e.m, 0, 0);
+            lead_caps.push((e.node, e.m));
+        }
+    } else {
+        add(Z, p_node, 0, 0, 0);
     }
     let fall_any = elems.iter().any(|e| e.fall);
     let macro_access = lib.macros.values().map(|m| m.timing.access).max().unwrap_or(0);
     let pulse_half = if lib.dff_pulse { 2 * crate::celllib::seq::PULSE_MIN_HALF } else { 0 };
     let model = Model {
         n_nodes,
+        p: p_node,
+        lead_caps,
         fixed,
         var: var.into_iter().map(|((u, v, kt, kh), c)| (u, v, c, kt, kh)).collect(),
         floor_h: if fall_any { MIN_LOW.max(macro_access) } else { NEG },
@@ -505,6 +548,11 @@ fn build_model(
 }
 
 impl Model {
+    /// The I/O frame's edge for repeater solution `x`: the earliest element
+    /// arrival (tree port clock), else 0.
+    fn lead_of(&self, x: &[i32]) -> i32 {
+        self.lead_caps.iter().map(|&(n, m)| x[n] + m).min().unwrap_or(0).max(0)
+    }
     /// Smallest high time the hold plan would pick for `x`.
     fn min_high(&self, x: &[i32]) -> i32 {
         let mut h = self.h_min;
@@ -530,7 +578,8 @@ impl Model {
         let mut m = [NEG; 4];
         for &(u, v, c, kt, kh) in &self.var {
             if kt == 1 {
-                let k = if u == Z && v == A { 3 } else if v == A { 2 } else if u == Z { 1 } else { 0 };
+                let io = u == Z || u == self.p;
+                let k = if io && v == A { 3 } else if v == A { 2 } else if io { 1 } else { 0 };
                 m[k] = m[k].max(xx[v] - xx[u] - c - kh as i32 * h);
             }
         }
@@ -720,7 +769,7 @@ mod tests {
         // a_i = 2 + x3, a_j = 2 + x4; setup: a_i + H + 1 + 10 + 2 - a_j <= T
         // hold: a_j - a_i <= H + 1 + 1 - (-1) - 16
         let var = vec![(4, 3, -13, 1, -1), (3, 4, 3 - 16, 0, 1), (A, Z, -2, 0, 0), (Z, A, -2, 1, 0)];
-        let m = Model { n_nodes: 5, fixed, var, floor_h: 12, floor: 6, h_min: 5 };
+        let m = Model { n_nodes: 5, p: Z, lead_caps: Vec::new(), fixed, var, floor_h: 12, floor: 6, h_min: 5 };
         let mut s = Solver::new(5);
         // H = 16: hold allows a_j - a_i <= 3; best T = 13 + 16 - 3 = 26
         assert!(s.solve(&m, 16, 25).is_none());

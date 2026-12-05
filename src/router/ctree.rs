@@ -108,12 +108,21 @@ pub(super) struct Plan {
 
 /// The H-tree geometry for `sinks` (only x/z are used) on layer `y`.
 pub(super) fn plan(sinks: &[Pos3], y: i32, tile: i32) -> Plan {
+    let x0 = sinks.iter().map(|p| p.x).min().unwrap_or(0);
+    let x1 = sinks.iter().map(|p| p.x).max().unwrap_or(0);
+    let z0 = sinks.iter().map(|p| p.z).min().unwrap_or(0);
+    let z1 = sinks.iter().map(|p| p.z).max().unwrap_or(0);
+    plan_axis(sinks, y, tile, x1 - x0 >= z1 - z0)
+}
+
+/// `plan` with the first split's axis given (longer axis first is the
+/// default; the feeder decides between the two in `htree_skel`).
+pub(super) fn plan_axis(sinks: &[Pos3], y: i32, tile: i32, x_first: bool) -> Plan {
     let tile = tile.max(16);
     let x0 = sinks.iter().map(|p| p.x).min().unwrap_or(0);
     let x1 = sinks.iter().map(|p| p.x).max().unwrap_or(0);
     let z0 = sinks.iter().map(|p| p.z).min().unwrap_or(0);
     let z1 = sinks.iter().map(|p| p.z).max().unwrap_or(0);
-    let x_first = x1 - x0 >= z1 - z0;
     // leaf depth: the same for every region (sizes at a depth differ by <= 1)
     let (mut w, mut h, mut d, mut ax) = (x1 - x0 + 1, z1 - z0 + 1, 0usize, x_first);
     while d == 0 || w > tile || h > tile {
@@ -339,22 +348,48 @@ struct Skel {
 
 /// H-tree skeleton (see the module doc).
 fn htree_skel(sinks: &[Pos3], src: Pos3, y: i32, tile: i32, b: GridBounds) -> Result<Skel, String> {
-    let pl = plan(sinks, y, tile);
     // F: just outside the bounding box on the first split line, on the
     // source's side; E: the end of a straight run from F towards the source
-    let (bx0, bx1, bz0, bz1) = pl.bbox;
-    let root = pl.root;
-    let (f, e) = if pl.x_first {
-        let zf = if src.z <= root.z { bz0 - 2 } else { bz1 + 2 };
-        let zf = zf.clamp(b.z0 + 2, b.max_z() - 2);
-        let ex = src.x.clamp(b.x0 + 2, b.max_x() - 2);
-        (Pos3::new(root.x, y, zf), Pos3::new(ex, y, zf))
-    } else {
-        let xf = if src.x <= root.x { bx0 - 2 } else { bx1 + 2 };
-        let xf = xf.clamp(b.x0 + 2, b.max_x() - 2);
-        let ez = src.z.clamp(b.z0 + 2, b.max_z() - 2);
-        (Pos3::new(xf, y, root.z), Pos3::new(xf, y, ez))
+    let feed = |pl: &Plan| -> (Pos3, Pos3) {
+        let (bx0, bx1, bz0, bz1) = pl.bbox;
+        let root = pl.root;
+        if pl.x_first {
+            let zf = if src.z <= root.z { bz0 - 2 } else { bz1 + 2 };
+            let zf = zf.clamp(b.z0 + 2, b.max_z() - 2);
+            let ex = src.x.clamp(b.x0 + 2, b.max_x() - 2);
+            (Pos3::new(root.x, y, zf), Pos3::new(ex, y, zf))
+        } else {
+            let xf = if src.x <= root.x { bx0 - 2 } else { bx1 + 2 };
+            let xf = xf.clamp(b.x0 + 2, b.max_x() - 2);
+            let ez = src.z.clamp(b.z0 + 2, b.max_z() - 2);
+            (Pos3::new(xf, y, root.z), Pos3::new(xf, y, ez))
+        }
     };
+    // first split axis: the one with the shorter source -> leaf path (feeder
+    // + the longest segment per depth). Longer axis first gives the shorter
+    // tree, but on a near-square die a pad on the north edge reaches the root
+    // in half the die height only if the root segments run east-west.
+    let insertion = |pl: &Plan| -> u32 {
+        let (f, e) = feed(pl);
+        let mut per_depth: Vec<u32> = vec![0; pl.depth + 1];
+        for sg in &pl.segs {
+            per_depth[sg.depth] = per_depth[sg.depth].max(manhattan(&sg.from, &sg.to));
+        }
+        manhattan(&src, &e) + manhattan(&e, &f) + manhattan(&f, &pl.root) + per_depth.iter().sum::<u32>()
+    };
+    let pl = {
+        let a = plan(sinks, y, tile);
+        let bp = plan_axis(sinks, y, tile, !a.x_first);
+        let (ia, ib) = (insertion(&a), insertion(&bp));
+        if ib < ia {
+            println!("ctree: H-tree first split {} (source -> leaf {} blocks, {} the other way)", if bp.x_first { "x" } else { "z" }, ib, ia);
+            bp
+        } else {
+            a
+        }
+    };
+    let root = pl.root;
+    let (f, e) = feed(&pl);
     let mut lines: Vec<(Vec<Pos3>, Vec<i32>)> = Vec::new();
     for (a, z) in [(e, f), (f, root)] {
         if a != z {
