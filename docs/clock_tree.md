@@ -1,4 +1,4 @@
-# Clock tree (`route.clock_tree`) — status: experimental, default off
+# Clock tree (`route.clock_tree`) — status: experimental, default off (see the 2026-12-05 results)
 
 `route.clock_tree: off | htree | fishbone` (keys under `route.tree`: `tile`, `rib`,
 `min_sinks`, `reset`, `reset_min_sinks`, `balance`, `gpl_uniform_clock`).
@@ -95,6 +95,52 @@ Code: `src/router/ctree.rs`, hook in `src/router/mod.rs` (`route_guarded`,
   (walk-to-root cycle detection inside Bellman-Ford).
 * OpenROAD TritonCTS / `repair_timing` documentation (latency balancing, useful skew as delay
   insertion on clock branches after routing).
+
+## Results: useful-skew H-tree (full flow, 2026-12-05; logs `tmp/sk/runs/<run>.log`, `python tmp/sk/table.py <runs>`)
+Branch ctree-skew. `ht` = htree + `route.tree.skew` + `gap 14` + `clock_port mid` (I/O timed at the lever,
+runs `F_ht_*`), `htp` = the same + `signoff.port_clock: tree` (runs `G_htp_*`), `off` = tree off (runs
+`F_off_*`, same code path). Sign-off period (raw STA x 1.10) in rt; every cell has the full bar (0 failed
+nets, 0 HARD, 0 router violations, 0 hold violations, lockstep / at-speed state clean, CHECK PASS,
+0 burnouts) unless marked. L = port latency (earliest clock arrival).
+
+| design | off s1 / s2 | ht s1 / s2 | **htp** s1 / s2 | htp every-pin | L |
+|---|---|---|---|---|---|
+| SERV | 358 / FAIL (3 nets unrouted) | 259 / 269 | **252 / 264** | 259 / 264 | 153 |
+| picorv32+macro | 404 / 391 | 459 / 481 | **411 / 371** | 436 / 460 | 139 / 143 |
+| pico_soc | 479 / 402 | FAIL (9 / 5 nets) | 543 / FAIL (4 nets); with `place.timing_weight: 2`: **488 / 444** | 666 / -; 558 / 535 | 220 / 210 |
+| pico_sa_rf | 383 / 465 | 405 / 483 | **381 / 371** | 483 / 595 | 242 / 249 |
+| SHA-256 | 528 / FAIL (2 burnouts) | 522 / 547 | **387 / 372** | 429 / 455 | 233 |
+| pico_tdma8n_rf | 514 / 579 | 447 / FAIL (1 net) | **460 / 474** | 460 / 514 | 260 |
+
+Other configurations (seed 1): pulsed latches (`synthesis.dff: pulse`) SERV htp **229 rt, full bar**
+(ht 258, off FAIL); picorv32+macro htp 338 rt, at-speed and every-pin PASS but FAIL on hold: 27 pairs into
+one macro capture pin (RA1/WD, a 1-gate path from flops on the same leaf, slack -17; macro pins get no
+in-cell pad and the launching flops share the whole tree path with the macro, so the schedule cannot open
+17 rt between them; ht had the same 33 pairs). rombank32b `place.macro_place: sa`: off 380, ht 395,
+**htp 278** (full bar).
+
+Findings: (1) with the I/O frame on the tree's clock the H-tree wins on period on 5 of 6 designs
+(SERV -30%, SHA-256 -27%, pico_tdma8n_rf -10 / -18%, pico_sa_rf -1 / -20%, picorv32+macro +2 / -5%),
+and the every-pin period drops by 20-45%; (2) the schedule is now bounded by the tree's capacity, not by
+the I/O ("tree capacity unlimited" = Fishburn bound on every htp run; picorv32 373 vs 336, SERV 229 = 229):
+3 rt per repeater on the unshared drop / leaf repeaters; (3) the price is the port latency L = 139-260 rt
+(the zero-skew insertion delay, reported, not hidden); (4) pico_soc: the H-tree now routes (feeder axis fix: arrival 361 -> 222) but the htree-mode gpl
+placement is the problem, not the tree: its HPWL is 2.1-2.5 M against 1.0-1.1 M for `off` (both with the
+uniform clock model and with `gpl_uniform_clock: false` / `clock_port: row`), the routed wire is 3.3 M against
+1.8-1.9 M, and the same placement routed with the tree **off** fails too (4 nets after 8576 s,
+`X_htpos_off_psoc_s1`). gpl's timing loss (default weight 8) blows up on this design under the htree
+settings (3000+ critical arcs against ~500); weight 2 gives HPWL 1.34 M and 488 / 444 rt (off 479 / 402):
+still 2-10% behind. Row port (`R_htp_psoc_*`): 510 / 510.
+Drops: every H-tree clock now routes on all six designs (pico_soc, SHA-256, pico_sa_rf included); a few
+drops (0-5 per design) still fall to sink repair, which recovered all but one on picorv32 with
+`gpl_uniform_clock: false` (`U_htp_pico_s1`, 1 net unrouted). Two extra drop passes (full-state from one
+seed at a time; rip-up of up to 6 nearby drops) recovered none of those on that placement and were taken out.
+
+Open: (a) `signoff.port_clock: tree` changes the I/O contract (docs/signoff.md section 1) and needs the
+user's approval before any default changes; (b) tree capacity: more delay range on unshared branches
+(extra drop repeaters) is worth up to the "unlimited" bound (picorv32 373 -> 336); (c) hold into macro
+capture pins under pulsed latches needs a data-path pad; (d) gpl's timing weight under htree on pico_soc.
+Defaults unchanged: `route.clock_tree: off`, `signoff.port_clock: pad`.
 
 ## Results (full flow, 2026-12-04; logs `tmp/ct/runs/<run>.log`, `python tmp/ct/table.py <runs>`)
 old = agni-base (8722ec8), htree = agni-ct2/ct3, fishbone = agni-ct3. Period in rt; "bar" = full bar.
