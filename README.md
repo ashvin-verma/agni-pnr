@@ -74,7 +74,7 @@ Design configs live in `farm/designs/`, and every key is documented in [docs/con
 
 ## Status
 
-This is a research project under active development, so interfaces and defaults change often. Results in `docs/` are dated.
+This is a hobby project under active development, so interfaces and defaults change often. Results in `docs/` are dated.
 
 ## License
 
