@@ -502,9 +502,9 @@ fn build_model(
         // input hold: a_j + hold - dmin + margin <= A
         add(A, lj.node, dmin - cp.hold - margin - lj.m, 0, 0);
     }
-    // A >= 2, A + 2 <= T, in2out: A + in2out + 1 <= T + P
+    // A >= 2, A + 2 <= T + P, in2out: A + in2out + 1 <= T + P
     add(A, Z, -2, 0, 0);
-    add(Z, A, -2, 1, 0);
+    add(p_node, A, -2, 1, 0);
     if out.0 > NEG / 2 {
         add(p_node, A, -out.0 - 1, 1, 0);
     }

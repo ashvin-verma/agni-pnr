@@ -133,11 +133,11 @@ fn run_once(
     launch: u32,
     port_lead: u32,
 ) -> Result<bool> {
-    anyhow::ensure!(apply + 1 < period, "period {} too short for input apply delay {}", period, apply);
+    anyhow::ensure!(apply + 1 < period + port_lead, "period {} too short for input apply delay {}", period, apply);
     let mut gate = cx.gate()?;
     let pins = cx.pins();
     let const_outs = clocked::const_output_bits(cx.nl);
-    ClockCfg { period, high, in_lead: period - apply }.validate(true)?;
+    ClockCfg { period, high, in_lead: period.saturating_sub(apply) }.validate(true)?;
     let p = period as u64;
     eng.set_clock(clk, period, high, p);
     let state = (check == Check::State).then(|| {

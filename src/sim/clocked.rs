@@ -786,7 +786,7 @@ impl StaReport {
     pub fn observe_period(&self, apply: u32) -> u32 {
         (self.settle_l() + 2 - self.port_lead)
             .max(apply as i32 + self.in_settle + 2 - self.port_lead)
-            .max(apply as i32 + 2)
+            .max(apply as i32 + 2 - self.port_lead)
             .max(0) as u32
     }
     /// Raw (no margin) minimum period for `run_clocked_vectors`.
@@ -811,7 +811,9 @@ impl StaReport {
             .max(self.in2out + apply_delay as i32 + 1 - self.port_lead)
             .max(self.pulse_floor())
             .max(6)
-            .max(apply_delay as i32 + 2) as u32
+            // the inputs change `apply` rt after the lever's rise, before the
+            // I/O frame's next edge (`port_lead` later than the lever's)
+            .max(apply_delay as i32 + 2 - self.port_lead) as u32
     }
 }
 
@@ -1084,8 +1086,8 @@ pub struct McCpuPort<'a> {
 }
 
 impl<'a> McCpuPort<'a> {
-    pub fn new(eng: &'a mut Engine, cfg: ClockCfg, apply_delay: u32, sample_lead: u32) -> Result<Self> {
-        if apply_delay as u64 + sample_lead as u64 >= cfg.period as u64 {
+    pub fn new(eng: &'a mut Engine, cfg: ClockCfg, apply_delay: u32, sample_lead: u32, port_lead: u32) -> Result<Self> {
+        if apply_delay as u64 + sample_lead as u64 >= cfg.period as u64 + port_lead as u64 {
             bail!("apply-delay + sample-lead must be < period");
         }
         cfg.validate(true)?;
@@ -1095,7 +1097,7 @@ impl<'a> McCpuPort<'a> {
             period: cfg.period as u64,
             apply_delay: apply_delay as u64,
             sample_lead: sample_lead as u64,
-            port_lead: 0,
+            port_lead: port_lead as u64,
             cycle: 0,
             resetn: false,
             const_outputs: HashMap::new(),

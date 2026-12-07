@@ -710,7 +710,9 @@ pub(super) fn build(
                     // straight-flat run): such a drop is taken back
                     let (s_bak, r_bak) = if pass == 2 { (Some(t.strength_at.clone()), Some(t.rep_dirs.clone())) } else { (None, None) };
                     commit_branch(grid, &mut routed, smin, ne.source_strength, &mut t.strength_at, &mut sc, &mut t.rep_dirs);
-                    if pass == 2 && !check_path_invariants(grid, net, &routed).is_empty() {
+                    let bad = if pass == 2 { check_path_invariants(grid, net, &routed) } else { Vec::new() };
+                    if !bad.is_empty() {
+                        println!("ctree: full-state drop to {:?} rejected: {}", sink, bad[..bad.len().min(3)].join("; "));
                         grid.unmark_net(net, &[&routed.cells[1..], routed.claims.as_slice()]);
                         t.strength_at = s_bak.unwrap();
                         t.rep_dirs = r_bak.unwrap();

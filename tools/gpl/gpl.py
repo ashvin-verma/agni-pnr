@@ -150,7 +150,7 @@ class Timing:
     """Placement-time STA (same model as src/sim/timing.rs with distance-based
     wire delay): per driver->sink arc criticality for --timing-w."""
 
-    def __init__(self, D, dev, tier=None, via_rt=VIA_RT, uniform_clock=False):
+    def __init__(self, D, dev, tier=None, via_rt=VIA_RT, uniform_clock=False, in_rt=IN_RT):
         P = D["P"]
         cells, ports, nets = P["cells"], P["ports"], P["nets"]
         self.n = len(cells)
@@ -195,7 +195,7 @@ class Timing:
         flop = np.append(flop, True)
         self.flop = flop
         self.delay = np.array([float(c["macro"]["delay"]) if "macro" in c else 4.0 if f else float(GATE_RT.get(c["type"], 2))
-                               for c, f in zip(cells, flop)] + [IN_RT])
+                               for c, f in zip(cells, flop)] + [in_rt])
         # levels: arcs into combinational cells, by longest-path level
         self.end = (self.dc < 0) | flop[np.maximum(self.dc, 0)]
         lev = np.zeros(self.n + 1, int)
@@ -289,6 +289,10 @@ def main():
     ap.add_argument("--macro-hold-w", type=float, default=0.0,
                     help="macro SA: weight of the clock-skew (hold) proxy, worst macro-to-flop skew beyond "
                          "16 rt within 6 comb levels (0 = off)")
+    ap.add_argument("--in-rt", type=float, default=None,
+                    help="placement-STA input arrival after the flops' clock (default %.0f: inputs at the lever's hold-planned "
+                         "delay, flops clocked by distance from the port). With a balanced tree the I/O frame follows the "
+                         "tree's clock (signoff.port_clock: tree) and inputs arrive a few rt after the flops' own edge" % IN_RT)
     ap.add_argument("--clock-model", choices=["port", "uniform"], default="port",
                     help="placement-STA clock arrival: Manhattan distance from the clock port / 13.5 "
                          "(port, the routed ordinary clock net) or the same at every flop (uniform, "
@@ -392,7 +396,8 @@ def main():
     opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
 
     pin_total_cap = None
-    timing = Timing(D, dev, part, a.via_rt, a.clock_model == "uniform") if a.timing_w > 0 else None
+    in_rt = a.in_rt if a.in_rt is not None else IN_RT
+    timing = Timing(D, dev, part, a.via_rt, a.clock_model == "uniform", in_rt) if a.timing_w > 0 else None
 
     def run_sta(update):
         with torch.no_grad():

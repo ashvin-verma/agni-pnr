@@ -842,10 +842,9 @@ fn run_wb_mc(
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let ok = drive_runs(plan, apply, &mut worlds, |run, mc| {
         let mut eng = bp.engine(run, mc)?;
-        let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period - apply };
+        let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
-        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
-        port.port_lead = plan.port_lead as u64;
+        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1, plan.port_lead)?;
         port.const_outputs = clocked::const_output_bits(&nl);
         let ((report, trace), ls_ok) = with_port!(cx, port, run, plan.launch, a.lockstep.unwrap_or(0), |p| wb::run(
             p,
@@ -1085,10 +1084,9 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
         let mut eng = bp.engine(run, mc)?;
-        let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period - apply };
+        let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
-        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
-        port.port_lead = cp.port_lead as u64;
+        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1, cp.port_lead)?;
         port.const_outputs = clocked::const_output_bits(&nl);
         let ((report, trace), ls_ok) = with_port!(cx, port, run, cp.launch, a.lockstep.unwrap_or(0), |p| {
             cpu_harness::run_port(p, a.reset_cycles, a.cycles)?
@@ -1212,8 +1210,7 @@ fn run_cpu_programs(
         let mut eng = bp.engine(run, mc)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
-        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
-        port.port_lead = cp.port_lead as u64;
+        let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1, cp.port_lead)?;
         port.const_outputs = clocked::const_output_bits(&nl);
         let mut ok = true;
         let reports = match run.check {
