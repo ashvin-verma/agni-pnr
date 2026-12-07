@@ -1000,6 +1000,13 @@ pub fn sta(
             }
         }
         r.port_lead = lead.max(0);
+        // inputs are applied in the I/O frame, `port_lead` or more after the
+        // lever, so an input path may need less than the apply delay: keep
+        // the true (possibly negative) requirement instead of the 0 floor
+        // (which would bound the period at `apply` by itself)
+        if r.port_lead > 0 {
+            r.in2reg = NEG;
+        }
     }
     let wd = &wire_delay;
     let pn = &pin;

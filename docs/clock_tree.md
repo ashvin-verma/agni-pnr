@@ -96,6 +96,59 @@ Code: `src/router/ctree.rs`, hook in `src/router/mod.rs` (`route_guarded`,
 * OpenROAD TritonCTS / `repair_timing` documentation (latency balancing, useful skew as delay
   insertion on clock branches after routing).
 
+## Results: one placement rule for the H-tree (full flow, 2026-12-06; logs `tmp/sk/runs/<run>.log`)
+**pico_soc HPWL blow-up, root cause.** gpl's placement STA, not the tree. Under `ht`/`htp`, gpl
+either times every flop with a uniform clock or uses the port model with the clock pad moved to
+the middle of the north edge (`clock_port: mid`). In both cases every input-port arc (applied at
+`IN_RT` 115 rt from the port row) looks long against the flop's clock. resetn fans out to ~1600
+flops, so 3000+ arcs become critical and the timing loss pulls the cells apart. Under `off`, inputs
+and clock both come from the port-row corner, and the distance model cancels them. Standalone gpl
+on pico_soc (`tmp/sk/gx/*.log`):
+
+| gpl run | HPWL |
+|---|---|
+| H-tree problem, uniform clock | 2.20-2.29 M |
+| same, `--in-rt 20` / `0` | 2.41 M / 1.54 M |
+| H-tree problem, port model with the mid clock pad | 3.25 M |
+| H-tree problem, timing off | 0.87 M |
+| `off` problem, port model | 0.98 M |
+
+Timing weight 0 in the full flow gives 539 rt on s1 and fails s2 (1 drop). Weight 2 gives 488 / 444.
+
+**Rule (`V`).** Set `route.tree.clock_port: row` and `route.tree.gpl_uniform_clock: false`. gpl then
+places exactly the `off` problem (clock from the port-row corner, distance model). The H-tree is
+built from the row-side root, and the useful-skew schedule supplies the skew the placement assumed.
+pico_soc HPWL is 0.998 M / 1.09 M, the same as `off`.
+
+**Apply floor in the I/O frame.** With V, pico_soc was bound by "inputs change at `apply`, before
+the next edge": 302 rt, against a Fishburn bound of 283 / 275. Under `signoff.port_clock: tree` the
+inputs are applied in the I/O frame. Two fixes, both active only when `port_lead` > 0:
+- The floor is `apply + 2 - port_lead` in STA, in the skew model (node P) and in both harnesses
+  (`McCpuPort::new` takes `port_lead`; commit 751bce7).
+- `in2reg` keeps its true, possibly negative, value instead of being floored at 0. The 0 floor
+  alone set `raw = apply` (b20 below).
+
+Results, `htp` + rule V, sign-off period in rt. Every cell meets the full bar unless marked. L = port
+latency (earliest clock arrival).
+- Run prefixes: `V_htp_*` (binary b16 = 5d30a0a), `Q_htp_*` (b20, re-signed on the same V/Y
+  placements with `place.init`). The `off` and earlier-`htp` columns are the 2026-12-05 table below.
+- pico_soc used the `Y_htp_psoc_*` placements: the same rule, new gpl runs. b19 gave 333 / 332.
+- picorv32+macro, SHA-256 and pico_tdma8n_rf are not apply-bound, so b20 cannot change them.
+
+| design | off s1 / s2 | earlier htp (mid port, uniform) | **htp + V** s1 / s2 | L |
+|---|---|---|---|---|
+| SERV | 358 / FAIL | 252 / 264 | **240** (V 244) / FAIL (2 signal nets; off FAILs this seed too) | 204 |
+| picorv32+macro | 404 / 391 | 411 / 371 | **371 / 354** | 199-201 |
+| pico_soc | 479 / 402 | 543 / FAIL | **315 / 302** (V 335 / 334) | 292 |
+| pico_sa_rf | 383 / 465 | 381 / 371 | **293 / 357** (V 382 / 383) | 334-335 |
+| SHA-256 | 528 / FAIL | 387 / 372 | **372 / 401** | 306 |
+| pico_tdma8n_rf | 514 / 579 | 460 / 474 | **438 / 505** | 344-347 |
+
+Verdict: one rule covers all six designs. htp + V beats `off` on every seed where `off` passes
+(-6% to -37%). On SHA-256 s2 and SERV s2 `off` fails; SERV s2 fails under V as well (2 signal nets
+after repair, not the tree). Against the earlier htp settings, V wins 9 of 12 seeds and loses SERV s2
+(FAIL vs 264), SHA-256 s2 (401 vs 372) and tdma s2 (505 vs 474). The price is the port latency L = 200-347 rt.
+
 ## Results: useful-skew H-tree (full flow, 2026-12-05; logs `tmp/sk/runs/<run>.log`, `python tmp/sk/table.py <runs>`)
 Branch ctree-skew. `ht` = htree + `route.tree.skew` + `gap 14` + `clock_port mid` (I/O timed at the lever,
 runs `F_ht_*`), `htp` = the same + `signoff.port_clock: tree` (runs `G_htp_*`), `off` = tree off (runs
@@ -139,7 +192,8 @@ seed at a time; rip-up of up to 6 nearby drops) recovered none of those on that 
 Open: (a) `signoff.port_clock: tree` changes the I/O contract (docs/signoff.md section 1) and needs the
 user's approval before any default changes; (b) tree capacity: more delay range on unshared branches
 (extra drop repeaters) is worth up to the "unlimited" bound (picorv32 373 -> 336); (c) hold into macro
-capture pins under pulsed latches needs a data-path pad; (d) gpl's timing weight under htree on pico_soc.
+capture pins under pulsed latches needs a data-path pad; (d) gpl's timing weight under htree on pico_soc
+(solved 2026-12-06: placement rule V above).
 Defaults unchanged: `route.clock_tree: off`, `signoff.port_clock: pad`.
 
 ## Results (full flow, 2026-12-04; logs `tmp/ct/runs/<run>.log`, `python tmp/ct/table.py <runs>`)
