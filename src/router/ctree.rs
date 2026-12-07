@@ -52,7 +52,10 @@ pub(super) const LAYERS_PER_TREE: i32 = 3;
 /// Repeater gap on tree lines: a repeater every <= 13 cells keeps >= 2 at the
 /// end of every line (15 at the repeater, -1 per cell). 14 (>= 1) cost 7% of
 /// the drops on SERV: they start from weaker leaf cells.
-const GAP: i32 = 13;
+/// `route.tree.gap` (default 13); at most 14 (a line end must keep >= 1).
+fn gap() -> i32 {
+    crate::config::get().route.tree.gap.clamp(4, 14)
+}
 
 /// A net built as a tree, and the layer its lines run on.
 #[derive(Clone, Copy, Debug)]
@@ -105,12 +108,21 @@ pub(super) struct Plan {
 
 /// The H-tree geometry for `sinks` (only x/z are used) on layer `y`.
 pub(super) fn plan(sinks: &[Pos3], y: i32, tile: i32) -> Plan {
+    let x0 = sinks.iter().map(|p| p.x).min().unwrap_or(0);
+    let x1 = sinks.iter().map(|p| p.x).max().unwrap_or(0);
+    let z0 = sinks.iter().map(|p| p.z).min().unwrap_or(0);
+    let z1 = sinks.iter().map(|p| p.z).max().unwrap_or(0);
+    plan_axis(sinks, y, tile, x1 - x0 >= z1 - z0)
+}
+
+/// `plan` with the first split's axis given (longer axis first is the
+/// default; the feeder decides between the two in `htree_skel`).
+pub(super) fn plan_axis(sinks: &[Pos3], y: i32, tile: i32, x_first: bool) -> Plan {
     let tile = tile.max(16);
     let x0 = sinks.iter().map(|p| p.x).min().unwrap_or(0);
     let x1 = sinks.iter().map(|p| p.x).max().unwrap_or(0);
     let z0 = sinks.iter().map(|p| p.z).min().unwrap_or(0);
     let z1 = sinks.iter().map(|p| p.z).max().unwrap_or(0);
-    let x_first = x1 - x0 >= z1 - z0;
     // leaf depth: the same for every region (sizes at a depth differ by <= 1)
     let (mut w, mut h, mut d, mut ax) = (x1 - x0 + 1, z1 - z0 + 1, 0usize, x_first);
     while d == 0 || w > tile || h > tile {
@@ -202,7 +214,7 @@ pub(super) fn rep_positions(n: i32, c: i32) -> Vec<i32> {
 
 /// Repeaters a line of `n` + 1 cells needs (first one right after the junction).
 pub(super) fn rep_count(n: i32) -> i32 {
-    ((n - 1 + GAP - 1) / GAP).max(1)
+    ((n - 1 + gap() - 1) / gap()).max(1)
 }
 
 fn facing_for(d: (i32, i32)) -> crate::celllib::Direction {
@@ -336,22 +348,48 @@ struct Skel {
 
 /// H-tree skeleton (see the module doc).
 fn htree_skel(sinks: &[Pos3], src: Pos3, y: i32, tile: i32, b: GridBounds) -> Result<Skel, String> {
-    let pl = plan(sinks, y, tile);
     // F: just outside the bounding box on the first split line, on the
     // source's side; E: the end of a straight run from F towards the source
-    let (bx0, bx1, bz0, bz1) = pl.bbox;
-    let root = pl.root;
-    let (f, e) = if pl.x_first {
-        let zf = if src.z <= root.z { bz0 - 2 } else { bz1 + 2 };
-        let zf = zf.clamp(b.z0 + 2, b.max_z() - 2);
-        let ex = src.x.clamp(b.x0 + 2, b.max_x() - 2);
-        (Pos3::new(root.x, y, zf), Pos3::new(ex, y, zf))
-    } else {
-        let xf = if src.x <= root.x { bx0 - 2 } else { bx1 + 2 };
-        let xf = xf.clamp(b.x0 + 2, b.max_x() - 2);
-        let ez = src.z.clamp(b.z0 + 2, b.max_z() - 2);
-        (Pos3::new(xf, y, root.z), Pos3::new(xf, y, ez))
+    let feed = |pl: &Plan| -> (Pos3, Pos3) {
+        let (bx0, bx1, bz0, bz1) = pl.bbox;
+        let root = pl.root;
+        if pl.x_first {
+            let zf = if src.z <= root.z { bz0 - 2 } else { bz1 + 2 };
+            let zf = zf.clamp(b.z0 + 2, b.max_z() - 2);
+            let ex = src.x.clamp(b.x0 + 2, b.max_x() - 2);
+            (Pos3::new(root.x, y, zf), Pos3::new(ex, y, zf))
+        } else {
+            let xf = if src.x <= root.x { bx0 - 2 } else { bx1 + 2 };
+            let xf = xf.clamp(b.x0 + 2, b.max_x() - 2);
+            let ez = src.z.clamp(b.z0 + 2, b.max_z() - 2);
+            (Pos3::new(xf, y, root.z), Pos3::new(xf, y, ez))
+        }
     };
+    // first split axis: the one with the shorter source -> leaf path (feeder
+    // + the longest segment per depth). Longer axis first gives the shorter
+    // tree, but on a near-square die a pad on the north edge reaches the root
+    // in half the die height only if the root segments run east-west.
+    let insertion = |pl: &Plan| -> u32 {
+        let (f, e) = feed(pl);
+        let mut per_depth: Vec<u32> = vec![0; pl.depth + 1];
+        for sg in &pl.segs {
+            per_depth[sg.depth] = per_depth[sg.depth].max(manhattan(&sg.from, &sg.to));
+        }
+        manhattan(&src, &e) + manhattan(&e, &f) + manhattan(&f, &pl.root) + per_depth.iter().sum::<u32>()
+    };
+    let pl = {
+        let a = plan(sinks, y, tile);
+        let bp = plan_axis(sinks, y, tile, !a.x_first);
+        let (ia, ib) = (insertion(&a), insertion(&bp));
+        if ib < ia {
+            println!("ctree: H-tree first split {} (source -> leaf {} blocks, {} the other way)", if bp.x_first { "x" } else { "z" }, ib, ia);
+            bp
+        } else {
+            a
+        }
+    };
+    let root = pl.root;
+    let (f, e) = feed(&pl);
     let mut lines: Vec<(Vec<Pos3>, Vec<i32>)> = Vec::new();
     for (a, z) in [(e, f), (f, root)] {
         if a != z {
@@ -645,7 +683,9 @@ pub(super) fn build(
     };
     let mut drop_path: Vec<Option<usize>> = vec![None; ne.sinks.len()];
     let mut failed: Vec<usize> = Vec::new();
-    for pass in 0..2 {
+    let mut pass_fail: Vec<usize> = Vec::new();
+    let mut rejected = 0usize;
+    for pass in 0..3 {
         let todo: Vec<usize> = if pass == 0 { order.clone() } else { std::mem::take(&mut failed) };
         for i in todo {
             let (sink, smin) = ne.sinks[i];
@@ -656,10 +696,28 @@ pub(super) fn build(
                 let reach = 2 * cfg.tile.max(16) as u32 + 12;
                 all_seeds.iter().copied().filter(|c| manhattan(c, &sink) <= reach).collect()
             };
-            match route_net_astar(grid, astar, net, &seeds, &t.strength_at, &t.rep_dirs, sink, smin, config, None, bounded_fallback) {
+            // third pass: one search state per (cell, strength, direction)
+            if pass == 2 {
+                FULL_STATE.with(|c| c.set(true));
+            }
+            let r = route_net_astar(grid, astar, net, &seeds, &t.strength_at, &t.rep_dirs, sink, smin, config, None, bounded_fallback);
+            FULL_STATE.with(|c| c.set(false));
+            match r {
                 Some((mut routed, _)) => {
                     let mut sc: Vec<Pos3> = Vec::new();
+                    // the repeater plan is made here; a full-state path can
+                    // admit none that obeys the rules (repeater off a
+                    // straight-flat run): such a drop is taken back
+                    let (s_bak, r_bak) = if pass == 2 { (Some(t.strength_at.clone()), Some(t.rep_dirs.clone())) } else { (None, None) };
                     commit_branch(grid, &mut routed, smin, ne.source_strength, &mut t.strength_at, &mut sc, &mut t.rep_dirs);
+                    if pass == 2 && !check_path_invariants(grid, net, &routed).is_empty() {
+                        grid.unmark_net(net, &[&routed.cells[1..], routed.claims.as_slice()]);
+                        t.strength_at = s_bak.unwrap();
+                        t.rep_dirs = r_bak.unwrap();
+                        rejected += 1;
+                        failed.push(i);
+                        continue;
+                    }
                     rep.drop_cells += routed.cells.len() - 1;
                     rep.drop_reps += routed.repeaters.len();
                     let v = routes.entry(net).or_default();
@@ -669,10 +727,15 @@ pub(super) fn build(
                 None => failed.push(i),
             }
         }
+        pass_fail.push(failed.len());
         if failed.is_empty() {
             break;
         }
     }
+    println!(
+        "ctree: {} net {} drops failed after each pass: {:?} ({} full-state drops rejected by the rule check)",
+        tn.kind, net, pass_fail, rejected
+    );
     rep.unrouted = failed.len();
     if rep.unrouted > 0 {
         let ex: Vec<String> = failed
@@ -797,9 +860,9 @@ mod tests {
                 assert_eq!(r[0], 1);
                 assert!(*r.last().unwrap() < m, "n {n} m {m} {r:?}");
                 for w in r.windows(2) {
-                    assert!(w[1] > w[0] && w[1] - w[0] <= GAP, "n {n} m {m} {r:?}");
+                    assert!(w[1] > w[0] && w[1] - w[0] <= gap(), "n {n} m {m} {r:?}");
                 }
-                assert!(m - r.last().unwrap() <= GAP, "n {n} m {m} {r:?}");
+                assert!(m - r.last().unwrap() <= gap(), "n {n} m {m} {r:?}");
             }
         }
     }
@@ -828,7 +891,7 @@ mod tests {
         for sg in &p.segs {
             let n = manhattan(&sg.from, &sg.to) as i32;
             assert!(n - 1 >= cnt[sg.depth], "depth {} n {}", sg.depth, n);
-            assert!((n - 1) <= GAP * cnt[sg.depth] , "depth {} n {} c {}", sg.depth, n, cnt[sg.depth]);
+            assert!((n - 1) <= gap() * cnt[sg.depth] , "depth {} n {} c {}", sg.depth, n, cnt[sg.depth]);
         }
         // every leaf is at the full depth: same repeater total on every path
         let leaves: Vec<&HalfSeg> = p.segs.iter().filter(|s| s.leaf.is_some()).collect();

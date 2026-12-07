@@ -309,6 +309,15 @@ section!(Tree {
     reset_min_sinks: usize = 64,
     /// raise drop repeater delays so every sink of a tree has the same arrival
     balance: bool = true,
+    /// useful skew (src/sim/skew.rs): after routing, set the clock net's repeater
+    /// delays (1..4 rt) to the schedule that minimises the raw sign-off period
+    skew: bool = false,
+    /// clock pad position with a tree: row (netlist order on the port row) or mid
+    /// (middle of the north edge, swapping with the port bit there)
+    clock_port: ClockPort = ClockPort::Row,
+    /// H-tree repeater gap (blocks between repeaters on tree lines, at most 14):
+    /// insertion delay ~ path length / gap
+    gap: i32 = 13,
     /// gpl's placement-STA clock model with clock_tree htree: uniform arrival (no skew)
     /// instead of Manhattan distance from the clock port (`flow`; fishbone keeps the
     /// distance model, which it implements)
@@ -346,6 +355,13 @@ section!(
         /// slower settled period; lockstep = every pin at one period,
         /// max(STA x margin, settled) (the rule before 2026-12-03). `--signoff`
         contract: Contract = Contract::TwoSpeed,
+        /// port timing reference (docs/clock_tree.md): pad = the clock lever
+        /// (inputs `apply` rt after its rise, outputs sampled 1 rt before the
+        /// next rise); tree = the clock as it reaches the design (source-
+        /// synchronous: the I/O frame lags the lever by the earliest clock
+        /// arrival at any sink, so a clock tree's insertion delay is not paid
+        /// on the I/O paths; the lag is reported as the port latency)
+        port_clock: PortClock = PortClock::Pad,
         period: Period = Period::default(),
         lockstep: Lockstep = Lockstep::default(),
         /// torch-burnout sign-off (VAN.BURN.2, docs/vanilla_compat.md section 3):
@@ -490,6 +506,9 @@ section!(
         stack_audit: bool = false,
         /// AGNI_MC_PULSE
         mc_pulse: bool = false,
+        /// stop the process right after the clock/reset trees are built (route.clock_tree
+        /// experiments: drop statistics without the rest of the flow)
+        tree_only: bool = false,
         /// AGNI_LATTICE_DIAG / AGNI_LATTICE_VERBOSE / AGNI_LATTICE_FUZZ_TRIALS
         lattice_diag: bool = false,
         lattice_verbose: bool = false,
@@ -523,6 +542,8 @@ enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
 enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
+enum_kebab!(ClockPort { Row = "row", Mid = "mid" });
+enum_kebab!(PortClock { Pad = "pad", Tree = "tree" });
 enum_kebab!(CapMode { Window = "window", Fixed = "fixed" });
 enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });

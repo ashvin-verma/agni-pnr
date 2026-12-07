@@ -1,4 +1,4 @@
-# Clock tree (`route.clock_tree`) — status: experimental, default off
+# Clock tree (`route.clock_tree`) — status: experimental, default off (see the 2026-12-05 results)
 
 `route.clock_tree: off | htree | fishbone` (keys under `route.tree`: `tile`, `rib`,
 `min_sinks`, `reset`, `reset_min_sinks`, `balance`, `gpl_uniform_clock`).
@@ -21,6 +21,63 @@ Code: `src/router/ctree.rs`, hook in `src/router/mod.rs` (`route_guarded`,
   distance model already exploits as useful skew), no insertion delay near the port.
 * STA / hold / burnout / timing graph all read `net_cell_arrivals`, so the real tree
   arrivals reach the at-speed contract and hold plan with no extra code.
+* **Drops** (branch ctree-skew): three passes, all before the hard pass on an otherwise empty
+  grid: own leaf seeds; any leaf seed within reach; then a full-state A* (one search state per
+  cell, strength and direction, as sink repair's tier 1). The ordinary search keeps one state per
+  cell and prunes the only legal descent (9 staircase steps + a flat repeater landing + the 2-deep
+  pin stub, strength >= 5 at the C pin). A full-state path whose repeater plan breaks a rule
+  (repeater off a straight-flat run: 3 of 568 on picorv32) is taken back and left to sink repair.
+  Tree-only counts (`diag.tree_only`, saved placements): SHA-256 195 -> 168 -> **0**, pico_soc
+  93 -> 87 -> **0**, pico_sa_rf 151 -> 142 -> **0**. The earlier failures were search pruning, not
+  blockage, and sink repair could not recover them only because the generic nets had filled the
+  space by then.
+* **Useful skew** (`route.tree.skew: true`, `src/sim/skew.rs`): after routing, every clock
+  repeater may run at 1..4 rt without moving a block, so the repeater delays are the clock
+  schedule. The scheduler builds, from the routed design and the sign-off timing model:
+  per launch/capture pair a setup constraint (max path, library gate delays) and a hold constraint
+  (min path, 1 rt per gate, margin 16, + H for falling-edge launches); per flop clk->out; per
+  capture pin the input paths (in2reg after the input delay, the input delay from the input hold
+  bound). For fixed clock high H and period T these are difference constraints on the arrivals
+  (Fishburn 1990). The tree is encoded in the same system: x_r = extra delay summed from the port
+  to repeater r, a flop's arrival = (repeaters on its path) + x_last, and 0 <= x_r - x_parent <= 3
+  per repeater. Feasibility = no negative cycle (queue Bellman-Ford with walk-to-root cycle checks);
+  the earliest solution gives each repeater's delay as 1 + x_r - x_parent, exactly. T is
+  binary-searched for every H from the macro/pulse minimum up to the planned high + 64. The model
+  equals the sign-off STA to the rt on every run (e.g. SERV 303 = 303, pico_soc 309 = 309) and
+  takes 0.2-1.1 s. Pulsed latches: hold of a flop capture pin may be short by up to
+  PULSE_PAD_MAX - PAD_TARGET (the in-cell pads fix it after). Delays only go up: the tree's own
+  arrivals are the floor. The log prints two bounds: unlimited delay per repeater, and no floor
+  at all (Fishburn's bound).
+* **Insertion delay** (`route.tree.clock_port: mid`, `route.tree.gap`): the clock pad moves to the
+  middle of the north edge (swapping with the port bit there; a pad position, port timing
+  unchanged) so the feeder runs half the die height, not half the perimeter, and the tree's
+  repeater gap goes 13 -> 14 (the full-state drop pass absorbs the weaker leaf cells). SHA-256
+  tree arrival 329 -> 307 (gap 14) -> **234 rt** (+ mid port); pico_soc 317 -> 294 -> 222.
+  Zero skew cannot go lower than (farthest sink from the pad) / 14-16: the H-tree is already
+  within ~10% of that bound, so the I/O cost of an H-tree is physics, not construction.
+  The first split's axis is now chosen by the shorter source -> leaf path (feeder + longest
+  segment per depth), not always the longer die axis: on the near-square pico_soc die the feeder
+  had run down the west side to the root's row (x 25, 2000 blocks); split along x instead, it
+  drops straight from the mid pad: tree arrival **361 -> 222 rt**.
+* **Port clock** (`signoff.port_clock: tree`, default `pad`): the I/O interface is timed against
+  the clock as it reaches the design, not against the lever. The I/O frame lags the lever by
+  L = the earliest clock arrival at any sink of the clock net (`StaReport::port_lead`); inputs
+  are applied at max(hold plan, L + 2) rt after each lever rise and outputs are sampled at
+  P + L - 1, i.e. after the lever's next rise but before any sink has seen it (every sink's
+  arrival >= L, every output change after the edge is later still, so the sample sees the
+  previous cycle's outputs). STA: clk2out and in2out pay `- L`; in2reg + apply and apply + 2
+  <= P are unchanged; the every-pin period is `settle + 2 - L`. The skew model gets a node P
+  for the frame (0 <= P <= every element's arrival, A >= P + 2; clk2out and in2out relative to
+  P). Both harnesses (vectors: `sim-mc-lockstep`; CPU bus: `McCpuPort::sample_time`) sample at
+  the shifted instant in the MCHPRS at-speed and every-pin runs, so the check is physical, not
+  a re-labelling. This is a source-synchronous interface (the environment receives the clock
+  the design uses, as with a forwarded clock or a deskew PLL/DLL on a real chip); the insertion
+  delay is not removed, it moves to the port latency, which every run prints (`PORT clock:` line,
+  metric `port_lead`). It changes the contract of docs/signoff.md section 1 ("ports compared 1 rt
+  before the edge") for runs that set it, so it stays opt-in until the user approves it.
+* **Hold relax**: a hold constraint the routed delays already break (pulsed-latch launch into a
+  macro capture pin, which has no in-cell pad) made every schedule infeasible ("no feasible
+  schedule"); it is now held at its current slack (never worse; hold sign-off still reports it).
 
 ## Sources
 * H. B. Bakoglu, *Circuits, Interconnections and Packaging for VLSI*, 1990 (H-tree).
@@ -30,7 +87,60 @@ Code: `src/router/ctree.rs`, hook in `src/router/mod.rs` (`route_guarded`,
 * K. Han, A. B. Kahng, J. Li, "Optimal generalized H-tree topology and buffering for
   high-performance and low-power clock distribution", IEEE TCAD 2020 (TritonCTS 2.0 GH-tree);
   OpenROAD `src/cts/README.md`.
-* J. P. Fishburn, "Clock skew optimization", IEEE Trans. Computers 1990 (useful skew).
+* J. P. Fishburn, "Clock skew optimization", IEEE Trans. Computers 1990 (useful skew, LP over
+  setup/hold difference constraints).
+* R. B. Deokar, S. S. Sapatnekar, "A graph-theoretic approach to clock skew optimization",
+  ISCAS 1994 (the same constraints as a constraint graph / Bellman-Ford).
+* B. V. Cherkassky, A. V. Goldberg, "Negative-cycle detection algorithms", Math. Programming 1999
+  (walk-to-root cycle detection inside Bellman-Ford).
+* OpenROAD TritonCTS / `repair_timing` documentation (latency balancing, useful skew as delay
+  insertion on clock branches after routing).
+
+## Results: useful-skew H-tree (full flow, 2026-12-05; logs `tmp/sk/runs/<run>.log`, `python tmp/sk/table.py <runs>`)
+Branch ctree-skew. `ht` = htree + `route.tree.skew` + `gap 14` + `clock_port mid` (I/O timed at the lever,
+runs `F_ht_*`), `htp` = the same + `signoff.port_clock: tree` (runs `G_htp_*`), `off` = tree off (runs
+`F_off_*`, same code path). Sign-off period (raw STA x 1.10) in rt; every cell has the full bar (0 failed
+nets, 0 HARD, 0 router violations, 0 hold violations, lockstep / at-speed state clean, CHECK PASS,
+0 burnouts) unless marked. L = port latency (earliest clock arrival).
+
+| design | off s1 / s2 | ht s1 / s2 | **htp** s1 / s2 | htp every-pin | L |
+|---|---|---|---|---|---|
+| SERV | 358 / FAIL (3 nets unrouted) | 259 / 269 | **252 / 264** | 259 / 264 | 153 |
+| picorv32+macro | 404 / 391 | 459 / 481 | **411 / 371** | 436 / 460 | 139 / 143 |
+| pico_soc | 479 / 402 | FAIL (9 / 5 nets) | 543 / FAIL (4 nets); with `place.timing_weight: 2`: **488 / 444** | 666 / -; 558 / 535 | 220 / 210 |
+| pico_sa_rf | 383 / 465 | 405 / 483 | **381 / 371** | 483 / 595 | 242 / 249 |
+| SHA-256 | 528 / FAIL (2 burnouts) | 522 / 547 | **387 / 372** | 429 / 455 | 233 |
+| pico_tdma8n_rf | 514 / 579 | 447 / FAIL (1 net) | **460 / 474** | 460 / 514 | 260 |
+
+Other configurations (seed 1): pulsed latches (`synthesis.dff: pulse`) SERV htp **229 rt, full bar**
+(ht 258, off FAIL); picorv32+macro htp 338 rt, at-speed and every-pin PASS but FAIL on hold: 27 pairs into
+one macro capture pin (RA1/WD, a 1-gate path from flops on the same leaf, slack -17; macro pins get no
+in-cell pad and the launching flops share the whole tree path with the macro, so the schedule cannot open
+17 rt between them; ht had the same 33 pairs). rombank32b `place.macro_place: sa`: off 380, ht 395,
+**htp 278** (full bar).
+
+Findings: (1) with the I/O frame on the tree's clock the H-tree wins on period on 5 of 6 designs
+(SERV -30%, SHA-256 -27%, pico_tdma8n_rf -10 / -18%, pico_sa_rf -1 / -20%, picorv32+macro +2 / -5%),
+and the every-pin period drops by 20-45%; (2) the schedule is now bounded by the tree's capacity, not by
+the I/O ("tree capacity unlimited" = Fishburn bound on every htp run; picorv32 373 vs 336, SERV 229 = 229):
+3 rt per repeater on the unshared drop / leaf repeaters; (3) the price is the port latency L = 139-260 rt
+(the zero-skew insertion delay, reported, not hidden); (4) pico_soc: the H-tree now routes (feeder axis fix: arrival 361 -> 222) but the htree-mode gpl
+placement is the problem, not the tree: its HPWL is 2.1-2.5 M against 1.0-1.1 M for `off` (both with the
+uniform clock model and with `gpl_uniform_clock: false` / `clock_port: row`), the routed wire is 3.3 M against
+1.8-1.9 M, and the same placement routed with the tree **off** fails too (4 nets after 8576 s,
+`X_htpos_off_psoc_s1`). gpl's timing loss (default weight 8) blows up on this design under the htree
+settings (3000+ critical arcs against ~500); weight 2 gives HPWL 1.34 M and 488 / 444 rt (off 479 / 402):
+still 2-10% behind. Row port (`R_htp_psoc_*`): 510 / 510.
+Drops: every H-tree clock now routes on all six designs (pico_soc, SHA-256, pico_sa_rf included); a few
+drops (0-5 per design) still fall to sink repair, which recovered all but one on picorv32 with
+`gpl_uniform_clock: false` (`U_htp_pico_s1`, 1 net unrouted). Two extra drop passes (full-state from one
+seed at a time; rip-up of up to 6 nearby drops) recovered none of those on that placement and were taken out.
+
+Open: (a) `signoff.port_clock: tree` changes the I/O contract (docs/signoff.md section 1) and needs the
+user's approval before any default changes; (b) tree capacity: more delay range on unshared branches
+(extra drop repeaters) is worth up to the "unlimited" bound (picorv32 373 -> 336); (c) hold into macro
+capture pins under pulsed latches needs a data-path pad; (d) gpl's timing weight under htree on pico_soc.
+Defaults unchanged: `route.clock_tree: off`, `signoff.port_clock: pad`.
 
 ## Results (full flow, 2026-12-04; logs `tmp/ct/runs/<run>.log`, `python tmp/ct/table.py <runs>`)
 old = agni-base (8722ec8), htree = agni-ct2/ct3, fishbone = agni-ct3. Period in rt; "bar" = full bar.

@@ -521,6 +521,19 @@ pub(crate) struct ClockPlan {
     pub sweeps: Vec<Run>,
     launch: u32,
     high_rt: Option<u32>,
+    /// I/O frame lag behind the clock lever (`StaReport::port_lead`)
+    pub port_lead: u32,
+}
+
+/// Input apply delay (rt after the lever's rise): the hold plan's, and with
+/// `signoff.port_clock: tree` never before the I/O frame's own edge (+2, as
+/// the lever-referenced rule's minimum).
+pub(crate) fn io_apply(st: &clocked::StaReport, apply: u32) -> u32 {
+    if st.port_lead > 0 {
+        apply.max(st.port_lead as u32 + 2)
+    } else {
+        apply
+    }
 }
 
 impl ClockPlan {
@@ -601,7 +614,16 @@ pub(crate) fn clock_plan(
         if lockstep_gate && two && structural > period { format!(", checked at {} rt", structural) } else { String::new() },
         classic
     );
-    Ok(ClockPlan { raw, period, runs, sweeps, launch: st.launch, high_rt: clk.high_rt })
+    if st.port_lead > 0 {
+        println!(
+            "PORT clock: tree (source-synchronous I/O): inputs apply {} rt and outputs are sampled at {} rt after each lever rise (the I/O frame lags the lever by the earliest clock arrival, {} rt = the port latency)",
+            apply,
+            period as i32 + st.port_lead - 1,
+            st.port_lead
+        );
+        crate::run::metric("port_lead", st.port_lead);
+    }
+    Ok(ClockPlan { raw, period, runs, sweeps, launch: st.launch, high_rt: clk.high_rt, port_lead: st.port_lead.max(0) as u32 })
 }
 
 /// Fresh worlds for successive runs (the first is the one already loaded),
@@ -823,6 +845,7 @@ fn run_wb_mc(
         let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period - apply };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
+        port.port_lead = plan.port_lead as u64;
         port.const_outputs = clocked::const_output_bits(&nl);
         let ((report, trace), ls_ok) = with_port!(cx, port, run, plan.launch, a.lockstep.unwrap_or(0), |p| wb::run(
             p,
@@ -1016,7 +1039,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         println!("{}", l);
     }
     let hold = plan.report;
-    let apply = a.apply_delay_rt.unwrap_or(plan.apply);
+    let apply = io_apply(&st, a.apply_delay_rt.unwrap_or(plan.apply));
     println!(
         "STA: reg2reg={} in2reg={} clk2out={} clk_arrival={}..{} ({} flops) -> raw cpu period {} rt (apply-delay {})",
         st.reg2reg,
@@ -1065,6 +1088,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period - apply };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
+        port.port_lead = cp.port_lead as u64;
         port.const_outputs = clocked::const_output_bits(&nl);
         let ((report, trace), ls_ok) = with_port!(cx, port, run, cp.launch, a.lockstep.unwrap_or(0), |p| {
             cpu_harness::run_port(p, a.reset_cycles, a.cycles)?
@@ -1180,6 +1204,7 @@ fn run_cpu_programs(
             sweeps: Vec::new(),
             launch: cp.launch,
             high_rt: cp.high_rt,
+            port_lead: cp.port_lead,
         };
         &swept
     };
@@ -1188,6 +1213,7 @@ fn run_cpu_programs(
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1)?;
+        port.port_lead = cp.port_lead as u64;
         port.const_outputs = clocked::const_output_bits(&nl);
         let mut ok = true;
         let reports = match run.check {
