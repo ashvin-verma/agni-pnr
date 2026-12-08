@@ -150,7 +150,7 @@ class Timing:
     """Placement-time STA (same model as src/sim/timing.rs with distance-based
     wire delay): per driver->sink arc criticality for --timing-w."""
 
-    def __init__(self, D, dev, tier=None, via_rt=VIA_RT, uniform_clock=False, in_rt=IN_RT):
+    def __init__(self, D, dev, tier=None, via_rt=VIA_RT, uniform_clock=False, in_rt=IN_RT, io_timing=True, out_slack=0.0):
         P = D["P"]
         cells, ports, nets = P["cells"], P["ports"], P["nets"]
         self.n = len(cells)
@@ -191,6 +191,13 @@ class Timing:
         self.clk_port = clk_port
         # balanced clock tree (route.clock_tree): every flop sees the same arrival
         self.uniform_clock = uniform_clock
+        # io_timing False: input arcs never critical, output ports not endpoints
+        # (signoff.port_clock: tree times the I/O in the tree's own frame and the
+        # skew schedule places that frame; only register paths are left to placement)
+        self.io_timing = io_timing
+        # rt of extra time before an output port is sampled (the I/O frame's edge
+        # after the launching flops' own)
+        self.out_slack = out_slack
         # virtual cell n drives the input ports
         flop = np.append(flop, True)
         self.flop = flop
@@ -221,10 +228,12 @@ class Timing:
             clk[: self.n] = (np.abs(cell_x - px[self.clk_port]) + np.abs(cell_z - pz[self.clk_port])) / BLOCKS_PER_RT
             clk[: self.n] += self.via_rt * (self.lt[: self.n] != 0)
         at = np.where(self.flop, clk + self.delay, -1e9)
+        if not self.io_timing:
+            at[self.n] = -1e9
         for a in self.levels:
             np.maximum.at(at, self.dc[a], at[self.sc[a]] + wd[a] + self.delay[self.dc[a]])
-        e = np.nonzero(self.end)[0]
-        cap = np.where(self.dc[e] >= 0, clk[np.maximum(self.dc[e], 0)], 0.0)
+        e = np.nonzero(self.end if self.io_timing else self.end & (self.dc >= 0))[0]
+        cap = np.where(self.dc[e] >= 0, clk[np.maximum(self.dc[e], 0)], self.out_slack)
         T = float((at[self.sc[e]] + wd[e] - cap).max()) + 2
         rt = np.full(self.n + 1, 1e9)  # required at the cell OUTPUT
         np.minimum.at(rt, self.sc[e], T - 2 + cap - wd[e])
@@ -232,6 +241,8 @@ class Timing:
             np.minimum.at(rt, self.sc[a], rt[self.dc[a]] - self.delay[self.dc[a]] - wd[a])
         req = np.where(self.end, 0.0, rt[np.maximum(self.dc, 0)] - self.delay[np.maximum(self.dc, 0)])
         req[e] = T - 2 + cap
+        if not self.io_timing:
+            req[self.dc < 0] = 1e9
         slack = req - at[self.sc] - wd
         return T, slack
 
@@ -293,6 +304,12 @@ def main():
                     help="placement-STA input arrival after the flops' clock (default %.0f: inputs at the lever's hold-planned "
                          "delay, flops clocked by distance from the port). With a balanced tree the I/O frame follows the "
                          "tree's clock (signoff.port_clock: tree) and inputs arrive a few rt after the flops' own edge" % IN_RT)
+    ap.add_argument("--out-slack", type=float, default=0.0,
+                    help="placement-STA: extra rt before output ports are sampled (default 0)")
+    ap.add_argument("--io-untimed", action="store_true",
+                    help="placement STA times register paths only: input ports never critical, output ports "
+                         "not endpoints (route.tree.gpl_io_timing false: with signoff.port_clock tree the I/O is "
+                         "timed in the tree's own frame, which the skew schedule places)")
     ap.add_argument("--clock-model", choices=["port", "uniform"], default="port",
                     help="placement-STA clock arrival: Manhattan distance from the clock port / 13.5 "
                          "(port, the routed ordinary clock net) or the same at every flop (uniform, "
@@ -397,7 +414,7 @@ def main():
 
     pin_total_cap = None
     in_rt = a.in_rt if a.in_rt is not None else IN_RT
-    timing = Timing(D, dev, part, a.via_rt, a.clock_model == "uniform", in_rt) if a.timing_w > 0 else None
+    timing = Timing(D, dev, part, a.via_rt, a.clock_model == "uniform", in_rt, not a.io_untimed, a.out_slack) if a.timing_w > 0 else None
 
     def run_sta(update):
         with torch.no_grad():

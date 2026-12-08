@@ -86,6 +86,9 @@ struct Model {
     p: usize,
     /// (node, offset) per element: x_P - x_node <= offset (tree port clock)
     lead_caps: Vec<(usize, i32)>,
+    /// output hold of the I/O frame (diagnostic): x_P - x_node <= c + kh H
+    /// for every element that reaches an output port
+    out_caps: Vec<(usize, i32, i8)>,
     /// tree constraints
     fixed: Vec<Con>,
     /// x_v - x_u <= c0 + kt * T + kh * H
@@ -237,6 +240,26 @@ pub fn schedule(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &mut Routin
         unc,
         fish,
         model.classes(&x_now, h_now)
+    );
+    // which cycle class sets Fishburn's bound: drop the I/O constraints
+    // (input / output / apply), the element-to-element hold constraints, or both
+    let io = |u: usize, v: usize| [u, v].iter().any(|&n| n == A || n == model.p);
+    let keep = |f: &dyn Fn(&(usize, usize, i32, i8, i8)) -> bool| Model {
+        fixed: Vec::new(),
+        var: model.var.iter().copied().filter(|e| f(e)).collect(),
+        ..model.clone()
+    };
+    let no_io = search(&keep(&|e| !io(e.0, e.1)), before, h_hi).0.map(|b| b.0);
+    let no_hold = search(&keep(&|e| io(e.0, e.1) || e.3 != 0), before, h_hi).0.map(|b| b.0);
+    let setup_only = search(&keep(&|e| !io(e.0, e.1) && e.3 != 0), before, h_hi).0.map(|b| b.0);
+    // the I/O frame capped by output hold only, instead of by every element's arrival
+    let p = model.p;
+    let mut oh = keep(&|e| !(e.1 == p && e.3 == 0 && e.0 != A && e.0 != Z));
+    oh.var.extend(model.out_caps.iter().map(|&(u, c, kh)| (u, p, c, 0i8, kh)));
+    let out_hold = search(&oh, before, h_hi).0.map(|b| b.0);
+    println!(
+        "SKEW Fishburn without I/O -> {:?} rt, without element hold -> {:?} rt, setup cycles only -> {:?} rt, frame capped by output hold only -> {:?} rt",
+        no_io, no_hold, setup_only, out_hold
     );
     let Some((t_best, h_best, x)) = best else {
         println!("SKEW: no feasible schedule found (model period {}, {:.1}s)", before, t0.elapsed().as_secs_f64());
@@ -459,6 +482,7 @@ fn build_model(
         *e = (*e).min(c);
     };
     let mut pairs = 0usize;
+    let mut out_caps: Vec<(usize, i32, i8)> = Vec::new();
     let mut srcs_by_elem: HashMap<usize, Vec<NetId>> = HashMap::new();
     for &(q, e, _) in &launch {
         srcs_by_elem.entry(e).or_default().push(q);
@@ -488,6 +512,9 @@ fn build_model(
             add(li.node, lj.node, li.c2q_min + dmin - cp.hold - hm + li.m - lj.m, 0, kh);
         }
         if out.0 > NEG / 2 {
+            // output hold: the sample at P - 1 comes before the earliest
+            // output change, a_i + L_i + [H] + c2q_min + dout_min, with margin
+            out_caps.push((li.node, li.c2q_min + out.1 + li.m - margin + 1, kh));
             // clk2out: a_i + L_i + c2q + dout + 1 <= T + P (sampled 1 rt
             // before the I/O frame's next edge)
             add(p_node, li.node, -li.c2q - out.0 - 1 - li.m, 1, -kh);
@@ -528,6 +555,7 @@ fn build_model(
         n_nodes,
         p: p_node,
         lead_caps,
+        out_caps,
         fixed,
         var: var.into_iter().map(|((u, v, kt, kh), c)| (u, v, c, kt, kh)).collect(),
         floor_h: if fall_any { MIN_LOW.max(macro_access) } else { NEG },
@@ -769,7 +797,7 @@ mod tests {
         // a_i = 2 + x3, a_j = 2 + x4; setup: a_i + H + 1 + 10 + 2 - a_j <= T
         // hold: a_j - a_i <= H + 1 + 1 - (-1) - 16
         let var = vec![(4, 3, -13, 1, -1), (3, 4, 3 - 16, 0, 1), (A, Z, -2, 0, 0), (Z, A, -2, 1, 0)];
-        let m = Model { n_nodes: 5, p: Z, lead_caps: Vec::new(), fixed, var, floor_h: 12, floor: 6, h_min: 5 };
+        let m = Model { n_nodes: 5, p: Z, lead_caps: Vec::new(), out_caps: Vec::new(), fixed, var, floor_h: 12, floor: 6, h_min: 5 };
         let mut s = Solver::new(5);
         // H = 16: hold allows a_j - a_i <= 3; best T = 13 + 16 - 3 = 26
         assert!(s.solve(&m, 16, 25).is_none());

@@ -149,6 +149,54 @@ Verdict: one rule covers all six designs. htp + V beats `off` on every seed wher
 after repair, not the tree). Against the earlier htp settings, V wins 9 of 12 seeds and loses SERV s2
 (FAIL vs 264), SHA-256 s2 (401 vs 372) and tdma s2 (505 vs 474). The price is the port latency L = 200-347 rt.
 
+### The three seed-2 regressions under V, and two placement rules tried (2026-12-08)
+New diagnostics on the `SKEW Fishburn` line split the useful-skew bound:
+- the bound without the I/O constraints;
+- the bound without element-to-element hold;
+- setup cycles only (independent of skew and I/O);
+- the I/O frame capped by output hold only. This one is a diagnostic only: the frame stays at
+  "P <= every element's arrival". A looser cap would change the I/O contract.
+
+Root causes (runs `D_*` on the V placements, `DG_*` on the earlier-htp placements, same binary):
+- **pico_tdma8n_rf s2: placement.** The setup-cycles-only bound is 459 under V against 430 on the
+  earlier placement. The V bound is 459 in every variant, so neither I/O nor hold costs anything:
+  the longest register cycle is simply longer.
+- **SHA-256 s2: placement + I/O.** Setup cycles only: 337 (V) vs 314. The full bound is 364:
+  dropping either the I/O constraints or the element hold gives 337, so a cycle through both costs
+  the other 27 rt.
+- **SERV s2: routing, not the tree.** The tree routes all 1336 sinks, but 40 signal nets fail the
+  hard pass, mostly long nets (half-perimeter ~500-900 blocks) with output-port sinks; repair
+  leaves 2. Tree off fails the same seed (3 nets).
+- **Mechanism:** under V, gpl's port clock model gives paths from flops near the port to far flops
+  skew slack that does not exist once the skew schedule is free. Register cycles stay long, and
+  skew cannot shorten a cycle. The uniform model times cycles correctly but spreads pico_soc
+  through the I/O arcs (see above).
+
+Two placement rules on htp + `clock_port: row`, both with gpl's uniform clock:
+- **U** (`route.tree.gpl_io_timing: false`, gpl `--io-untimed`): register paths only, I/O untimed.
+- **M** (`route.tree.gpl_io_slack: 200`, gpl `--in-rt=-198`): I/O timed, inputs 198 rt before the
+  flops' clock. S = 200 is the smallest of 2 / -100 / -200 at which standalone gpl on pico_soc stays
+  near `off`'s HPWL (2.23 M / 1.42 M / 1.09 M); it matches the clock spans under V (150-250 rt).
+
+Sign-off period, rt. Every number meets the full bar unless marked. The bound is the useful-skew
+Fishburn bound.
+
+| run | V | U | M |
+|---|---|---|---|
+| SHA-256 s2 | 401 (bound 364) | 745 (bound 677: I/O; setup cycles 353) | 581 (bound 528: in2out; setup cycles 353) |
+| pico_tdma8n_rf s2 | 505 (459) | FAIL (1 net) | **439** (399) |
+| SERV s2 | FAIL (2 nets) | **224** (203) | **226** (205) |
+| pico_soc s1 | **315** (b20) | 431 (bound 282, tree range binds at 391) | 454 (bound 292, tree 412) |
+| pico_soc s2 | **302** (b20) | - | 397 (bound 293, tree 360) |
+
+Verdict: neither U nor M beats or matches V on all five, so V stays the opt-in rule. Both keys
+default to the old behaviour and stay in for experiments. U and M fix SERV s2's routing and M fixes
+tdma s2. Both lose on SHA-256 s2: once the I/O is untimed or given slack in placement, its I/O paths
+(U) or input -> output paths (M) bind. Both lose on pico_soc: the bound moves to 282-293, but the
+tree's repeater range (1-4 rt per repeater) cannot reach it. A rule that wins everywhere would need
+gpl to see the skew schedule's actual freedom (cycle delay plus I/O), which no fixed clock model
+gives. Open.
+
 ## Results: useful-skew H-tree (full flow, 2026-12-05; logs `tmp/sk/runs/<run>.log`, `python tmp/sk/table.py <runs>`)
 Branch ctree-skew. `ht` = htree + `route.tree.skew` + `gap 14` + `clock_port mid` (I/O timed at the lever,
 runs `F_ht_*`), `htp` = the same + `signoff.port_clock: tree` (runs `G_htp_*`), `off` = tree off (runs

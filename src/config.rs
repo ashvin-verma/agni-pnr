@@ -322,6 +322,14 @@ section!(Tree {
     /// instead of Manhattan distance from the clock port (`flow`; fishbone keeps the
     /// distance model, which it implements)
     gpl_uniform_clock: bool = true,
+    /// gpl's placement STA times the I/O arcs (input ports, output ports) with
+    /// clock_tree htree; false: register paths only (`--io-untimed`; with
+    /// signoff.port_clock tree the skew schedule places the I/O frame)
+    gpl_io_timing: bool = true,
+    /// with clock_tree htree and S > 0: gpl's input ports arrive S - 2 rt before the
+    /// flops' clock (`--in-rt`), the skew range the schedule can put between the I/O
+    /// frame and late-clocked capture flops (signoff.port_clock tree); 0 = off
+    gpl_io_slack: i32 = 0,
 });
 
 section!(Lattice {

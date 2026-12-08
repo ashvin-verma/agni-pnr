@@ -201,6 +201,12 @@ fn gpl(c: &config::Config, netlist: &str, dir: &Path, cli: &Cli) -> Result<PathB
         // a balanced clock tree arrives at every flop at the same time
         cmd.arg("--clock-model").arg("uniform");
     }
+    if c.route.clock_tree == config::ClockTree::Htree && !c.route.tree.gpl_io_timing {
+        cmd.arg("--io-untimed");
+    }
+    if c.route.clock_tree == config::ClockTree::Htree && c.route.tree.gpl_io_slack > 0 {
+        cmd.arg(format!("--in-rt={}", 2 - c.route.tree.gpl_io_slack));
+    }
     cmd.args(&c.place.gpl_args).arg(&prob).arg(&pos);
     let log = std::fs::File::create(dir.join("gpl.log"))?;
     cmd.stdout(log.try_clone()?).stderr(log);
