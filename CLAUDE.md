@@ -897,10 +897,15 @@ SERV s1/s3 and SHA-256 s1/s3 (hashes and periods equal to master).
   (+25 min on a loaded machine). New repeaters are rare on real routes (nearly every branch has a repeater
   near its pin); `burn_repair::tests` put one on every branch of adder4 and counter4 (74 repeaters): deck,
   LVS and vectors pass.
+- Same route with `signoff.burnout: full`: all 297 cycles measure the same 2 burnouts and no other, 0 after
+  the 3 filters (most 7, on 120 torches). With `signoff.burnout.limit: 7` (experiment): 114 burnouts on 89
+  torches -> 93 filters (1 new repeater) -> 15 on 12 other torches -> 13 filters -> 0 (most 6), full bar,
+  period 527 rt, settled period 756 -> 781 rt.
 - `signoff.burnout.limit` (8 = vanilla) lowers the limit for experiments. Diagnostics added on the way:
   `diag.burn_cycles` (measure given cycles only), `diag.burn_probe` (trace a cell's redstone around its
   hottest window), and the VAN.BURN.2 report lists the hottest torches with cell, nets and turn-off times.
 - Metrics: `strip_evacuated`, `burn_repair` {rounds, filters, new_repeaters, burnouts_before}.
 - Open: the evacuation starts only after all tiers have failed (19 min on SERV s2 before a 25 s fix);
-  `window` mode measures 200 of SHA-256's 297 cycles (`signoff.burnout: full` for a release); 87 SHA-256
-  torches sit at 7 of 8 on seed 2.
+  `window` mode measures 200 of SHA-256's 297 cycles (`signoff.burnout: full` for a release); 120 SHA-256
+  torches sit at 7 of 8 on seed 2 (limit 7 would clear them at +2 sign-off rounds and a longer settled
+  period); on a design under 500 nets the repair round runs the deck only with `signoff.drc: on`.

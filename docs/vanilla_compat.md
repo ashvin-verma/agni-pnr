@@ -281,7 +281,8 @@ route before the filters.
 **`signoff.burnout.limit`** (default 8, 2..8): turn-offs in 30 rt that count as a burnout. 8 is
 vanilla's rule. A lower limit is a stricter measurement, for experiments: every SHA-256 run
 measured so far has torches at 7, and the filter's own bound for a two-pin torch is 7, so at 7 the
-repair would run on every SHA-256 seed and need not converge. The default stays at the rule itself.
+repair runs on every SHA-256 seed and has no guarantee to converge (on seed 2 it does, in the two
+rounds allowed: Results). The default stays at the rule itself.
 
 Limits. The repair treats torches of standard cells fed by data pins. A torch inside a macro, or
 one only the clock reaches (a flop's own torches), fails sign-off as before. On designs under the
@@ -306,15 +307,28 @@ seeds 1 / 3 on the same machine, nearly all of it the 200 interpreted cycles (1,
 Seeds 1 and 3 of SHA-256 (most 7 turn-offs, 0 burnouts), SERV seeds 1-3 and picorv32 + macro p11
 (most 3) never enter the loop: route hashes, periods and verdicts equal master's.
 
-More torches at once. With `signoff.burnout.limit: 7` and `diag.burn_cycles: 150-158` (the 8
-cycles around the burnout) 12 torches are over the limit, 15 burnouts. One round: 13 filters, again
-all repeaters of the route; the next round measures at most 6 turn-offs (230 torches at 6), 0
-burnouts at limit 7, both runs clean, CHECK PASS. The settled period goes from 756 to 763 rt (one
-filter on the slowest-settling path, counted at 7 rt); raw STA stays 479 rt.
+Every cycle (`signoff.burnout: full`, same route, route loaded from a checkpoint, 2,723 s). All 297
+cycles interpreted measure the same 2 burnouts and no other (at 8: 2, at 7: 120, at 6: 872): the
+97 cycles outside the default windows hid nothing. After the same 3 filters: 0 burnouts over the
+297 cycles (at 7: 120, at 6: 866), period 527 rt, both runs clean, CHECK PASS.
+
+More torches at once (`signoff.burnout.limit: 7`, same route, default windows, 3,442 s). An
+experiment on how far the repair carries, not a setting:
+
+| round | measured | repair |
+|---|---|---|
+| 1 | 114 burnouts on 89 torches (at 8: 2, at 7: 87) | 93 filters: 92 repeaters of the route raised, 1 new repeater ((1319,2,1714) on net 5909 into 4314.B) |
+| 2 | 15 burnouts on 12 torches, all at 7 and none of them among the 89 (their glitch trains changed behind the new filters) | 13 filters, all raised |
+| 3 | 0 burnouts, at most 6 turn-offs (at 6: 704) | |
+
+Every edited design: 0 HARD, LVS PASS. The last: 0 hold violations, state run at 527 rt, every-pin
+run at 781 rt, lockstep clean, CHECK PASS. Raw STA stays 479 rt (period 527); the settled period
+goes 756 -> 775 -> 781 rt as filters land on slow-settling paths. The same limit on cycles 150-158
+only (`diag.burn_cycles`): 15 burnouts on 12 torches, 13 filters, then at most 6 (settled 763 rt).
 
 New repeaters. On these routes nearly every branch already has a repeater near its pin, so the
-new-repeater path is rare (adder4: 1 of 24 pins; counter4 and SHA-256 seed 2: none). It is tested
-on its own (`burn_repair::tests`): `filters_on_every_pin_keep_small_designs_correct` filters every
+new-repeater path is rare (adder4: 1 of 24 pins; counter4: none; SHA-256 seed 2: none at limit 8,
+1 of 106 at limit 7). It is tested on its own (`burn_repair::tests`): `filters_on_every_pin_keep_small_designs_correct` filters every
 data pin into every torch of adder4 and counter4 (24 and 18 filters), and
 `a_new_filter_on_every_branch_keeps_small_designs_correct` puts a new delay-4 repeater on every
 branch of every data net, at the site the repair would choose (45 of 45 and 29 of 30 branches).
