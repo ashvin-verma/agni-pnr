@@ -115,7 +115,7 @@ section!(
         init: Option<String> = None,
         /// slot-anneal temperature when refining `init` (`flow`)
         refine_temp: f64 = 0.0,
-        /// stacked logic layers, 1 or 2. AGNI_3D
+        /// stacked logic layers: 1, 2, or (experimental, docs/routing_3d.md) 4 / 8. AGNI_3D
         layers: u32 = 1,
         /// padded utilisation per layer for large designs; 0 = old 10/3 rule. AGNI_TARGET_UTIL
         target_util: f64 = 0.8,
@@ -153,6 +153,9 @@ section!(
         /// A* staircase / bend cost. AGNI_VIA_PENALTY / AGNI_BEND_PENALTY
         via_penalty: Option<u32> = None,
         bend_penalty: Option<u32> = None,
+        /// stacked layers: a search window keeps to the layers of the connection's two ends
+        /// plus this many layers each side; unset = every level (docs/routing_3d.md)
+        y_confine: Option<u32> = None,
         /// strict own-cell contact rule; auto = large designs. AGNI_STRICT_HAZARD
         strict_hazard: Option<bool> = None,
         /// pin / source stub depth; auto = 2 large, 1 small. AGNI_PIN_STUB_DEPTH / AGNI_SRC_STUB_DEPTH
@@ -863,8 +866,10 @@ pub fn resolve(files: &[std::path::PathBuf], sets: &[String], env: &dyn Fn(&str)
 impl Config {
     /// Combinations that cannot work: an error, never a silent fallback.
     pub fn validate(&self) -> Result<()> {
-        if !(1..=2).contains(&self.place.layers) {
-            bail!("place.layers = {}: 1 or 2", self.place.layers);
+        // 1 = 2D, 2 = two layers (docs/3d_two_layers.md); 4 and 8 are the
+        // experimental stack of docs/routing_3d.md (gpl splits by recursive bisection)
+        if ![1, 2, 4, 8].contains(&self.place.layers) {
+            bail!("place.layers = {}: 1, 2, 4 or 8", self.place.layers);
         }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {

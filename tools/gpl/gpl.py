@@ -13,11 +13,12 @@ Objective:  WA-wirelength(pin positions)
                        the pin-count OVERFLOW above a per-bin cap) ]
 Optimizer: Adam on cell centers, lambda grows until overflow < target.
 
-Stacked logic layers (problem "tiers": 2, from `place-export` with AGNI_3D=1):
-cells are first split between the layers by an area-balanced FM min-cut
-(tools/gpl/fm.py), then placed in one (x, z) die with one density map per
-layer; a driver->sink arc between layers costs VIA_RT in placement STA. The
-output gets "tiers": {cell name: layer}.
+Stacked logic layers (problem "tiers": N, from `place-export` with
+`place.layers: N`): cells are first split between the layers by an
+area-balanced FM min-cut (tools/gpl/fm.py; N = 2, or a power of two up to 8 by
+recursive bisection: docs/routing_3d.md), then placed in one (x, z) die with
+one density map per layer; a driver->sink arc costs VIA_RT per layer crossed
+in placement STA. The output gets "tiers": {cell name: layer}.
 """
 import argparse
 import json
@@ -187,7 +188,8 @@ class Timing:
         lt = np.zeros(self.n + 1, int) if tier is None else np.append(np.asarray(tier, int), 0)
         self.lt = lt
         self.via_rt = via_rt
-        self.via = via_rt * (lt[self.sc] != lt[np.maximum(self.dc, 0)]) * (self.dc >= 0)
+        # one via per layer crossed (0 / 1 with two layers)
+        self.via = via_rt * np.abs(lt[self.sc] - lt[np.maximum(self.dc, 0)]) * (self.dc >= 0)
         self.clk_port = clk_port
         # balanced clock tree (route.clock_tree): every flop sees the same arrival
         self.uniform_clock = uniform_clock
@@ -226,7 +228,7 @@ class Timing:
         clk = np.zeros(self.n + 1)
         if self.clk_port is not None and not self.uniform_clock:
             clk[: self.n] = (np.abs(cell_x - px[self.clk_port]) + np.abs(cell_z - pz[self.clk_port])) / BLOCKS_PER_RT
-            clk[: self.n] += self.via_rt * (self.lt[: self.n] != 0)
+            clk[: self.n] += self.via_rt * self.lt[: self.n]
         at = np.where(self.flop, clk + self.delay, -1e9)
         if not self.io_timing:
             at[self.n] = -1e9
@@ -345,13 +347,17 @@ def main():
     for i, ko in tier_keep.items():
         mass[i] = float(sum((r[2] - r[0] + 1 + sx) * (r[3] - r[1] + 1 + sz) for r in ko))
     tiers = int(P.get("tiers", 1))
-    if tiers > 2:
-        raise SystemExit("gpl: at most 2 layers")
-    if tiers == 2:
+    if tiers > 2 and tiers & (tiers - 1):
+        raise SystemExit(f"gpl: {tiers} layers: 2 or a power of two (recursive bisection)")
+    if tiers >= 2:
         nets_c = [[ci for ci, _ in net["eps"] if ci >= 0] for net in P["nets"]]
         fixed_t = {i: 0 for i, c in enumerate(P["cells"]) if "macro" in c}
-        part = fm.partition(n, nets_c, mass.cpu().tolist(), fixed_t, tol=a.fm_tol, seed=a.seed,
-                            log=lambda m: print(m, flush=True))
+        if tiers == 2:
+            part = fm.partition(n, nets_c, mass.cpu().tolist(), fixed_t, tol=a.fm_tol, seed=a.seed,
+                                log=lambda m: print(m, flush=True))
+        else:
+            part = fm.partition_k(n, nets_c, mass.cpu().tolist(), fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
+                                  log=lambda m: print(m, flush=True))
     else:
         part = [0] * n
     cell_tier = torch.tensor(part, dtype=torch.long, device=dev)

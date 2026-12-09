@@ -1,5 +1,9 @@
 """Area-balanced Fiduccia-Mattheyses bipartition for stacked logic layers.
 
+partition_k(n, nets, mass, fixed, k, ...) -> list of 0..k-1 per cell, k a power
+of two: recursive bisection, each pair of halves ordered so that the half with
+more nets to the layers above ends up on top (docs/routing_3d.md, phase 1).
+
 partition(n, nets, mass, fixed, tol, seed) -> list of 0/1 per cell
   nets  : list of lists of cell indices (ports already dropped)
   mass  : padded footprint per cell (what the legalizer reserves)
@@ -167,3 +171,61 @@ def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log
         if best <= 0:
             break
     return part
+
+
+def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print):
+    """k layers (a power of two) by recursive bisection. `fixed` cells (hard
+    macros) stay on layer 0. Layer order: a group's two halves are swapped when
+    that puts more of their nets next to the groups already above / below."""
+    if k < 2 or k & (k - 1):
+        raise ValueError(f"layers = {k}: a power of two")
+    nets = [list(dict.fromkeys(c)) for c in nets]
+    cell_nets = [[] for _ in range(n)]
+    for ni, cs in enumerate(nets):
+        if 2 <= len(cs) <= 64:
+            for c in cs:
+                cell_nets[c].append(ni)
+    lo = [0] * n  # lowest layer of the cell's group so far
+    layer = [0] * n
+
+    def split(cells, base, kk):
+        if kk == 1:
+            for c in cells:
+                layer[c] = base
+            return
+        idx = {c: i for i, c in enumerate(cells)}
+        sub = []
+        for ni in sorted({ni for c in cells for ni in cell_nets[c]}):
+            cs = [idx[c] for c in nets[ni] if c in idx]
+            if len(cs) >= 2:
+                sub.append(cs)
+        fx = {idx[c]: 0 for c in fixed if c in idx}
+        part = partition(len(cells), sub, [mass[c] for c in cells], fx, tol=tol, seed=seed + base, log=log)
+        # nets of each half to cells of groups above (lo >= base + kk) and below (lo < base)
+        up, down = [0, 0], [0, 0]
+        for c in cells:
+            for ni in cell_nets[c]:
+                for d in nets[ni]:
+                    if d not in idx:
+                        if lo[d] >= base + kk:
+                            up[part[idx[c]]] += 1
+                        elif lo[d] < base:
+                            down[part[idx[c]]] += 1
+        if not fx and up[0] + down[1] > up[1] + down[0]:
+            part = [1 - p for p in part]
+            log(f"[fm] layers {base}..{base + kk - 1}: halves swapped (up {up}, down {down})")
+        h = kk // 2
+        halves = ([c for c in cells if part[idx[c]] == 0], [c for c in cells if part[idx[c]] == 1])
+        for c in halves[1]:
+            lo[c] = base + h
+        split(halves[0], base, h)
+        split(halves[1], base + h, h)
+
+    split(list(range(n)), 0, k)
+    cut = sum(1 for cs in nets if 2 <= len(cs) <= 64 and len({layer[c] for c in cs}) > 1)
+    span = sum(max(layer[c] for c in cs) - min(layer[c] for c in cs) for cs in nets if 2 <= len(cs) <= 64)
+    m = [0.0] * k
+    for c in range(n):
+        m[layer[c]] += mass[c]
+    log(f"[fm] {k} layers: {cut} nets cross layers, total layer span {span}, mass " + "/".join(f"{x:.0f}" for x in m))
+    return layer

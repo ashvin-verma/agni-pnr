@@ -532,11 +532,12 @@ fn soft_route(
             z0 = z0.min(p.z);
             z1 = z1.max(p.z);
         }
+        let (min_y, max_y) = super::confine_y(gpath[0].y, sink.y, bounds.y0, bounds.max_y());
         let window = SearchWindow {
             min_x: (x0 - pad).max(bounds.x0),
             max_x: (x1 + pad).min(bounds.max_x()),
-            min_y: bounds.y0,
-            max_y: bounds.max_y(),
+            min_y,
+            max_y,
             min_z: (z0 - pad).max(bounds.z0),
             max_z: (z1 + pad).min(bounds.max_z()),
         };

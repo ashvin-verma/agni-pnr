@@ -11,6 +11,8 @@ pub mod mc;
 #[cfg(test)]
 mod prim_tests;
 #[cfg(test)]
+mod route3d_tests;
+#[cfg(test)]
 mod vanilla_tests;
 pub mod rcon;
 pub mod redstone;

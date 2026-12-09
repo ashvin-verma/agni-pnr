@@ -1045,6 +1045,21 @@ impl GridBounds {
     }
 }
 
+/// Stacked layers (`route.y_confine`: n): the levels a connection whose ends are at
+/// `a` and `b` may search, inside `lo..=hi`: the layers of the two ends plus n layers
+/// each side (a layer = `TIER_PITCH` levels from 4 under its pin level). Unset: `lo..=hi`.
+fn confine_y(a: i32, b: i32, lo: i32, hi: i32) -> (i32, i32) {
+    match crate::config::get().route.y_confine {
+        Some(n) => {
+            let p = crate::placer::TIER_PITCH;
+            let layer = |y: i32| (y + 4).div_euclid(p);
+            let (t0, t1) = (layer(a.min(b)) - n as i32, layer(a.max(b)) + n as i32);
+            (lo.max(t0 * p - 4), hi.min(t1 * p + p - 5))
+        }
+        None => (lo, hi),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SearchWindow {
     min_x: i32,
@@ -1068,11 +1083,17 @@ impl SearchWindow {
     }
 
     fn between(source: Pos3, sink: Pos3, margin: i32, bounds: GridBounds) -> Self {
+        let (min_y, max_y) = confine_y(
+            source.y,
+            sink.y,
+            (source.y.min(sink.y) - margin).max(bounds.y0),
+            (source.y.max(sink.y) + margin).min(bounds.max_y()),
+        );
         Self {
             min_x: (source.x.min(sink.x) - margin).max(bounds.x0),
             max_x: (source.x.max(sink.x) + margin).min(bounds.max_x()),
-            min_y: (source.y.min(sink.y) - margin).max(bounds.y0),
-            max_y: (source.y.max(sink.y) + margin).min(bounds.max_y()),
+            min_y,
+            max_y,
             min_z: (source.z.min(sink.z) - margin).max(bounds.z0),
             max_z: (source.z.max(sink.z) + margin).min(bounds.max_z()),
         }
@@ -5188,11 +5209,12 @@ fn route_net_astar<G: GridView>(
                     z1 = z1.max(p.z);
                 }
                 let pad = tc.tile * (3 * tc.dilate + 1);
+                let (min_y, max_y) = confine_y(start.y, sink.y, bounds.y0, bounds.max_y());
                 let window = SearchWindow {
                     min_x: (x0 - pad).max(bounds.x0),
                     max_x: (x1 + pad).min(bounds.max_x()),
-                    min_y: bounds.y0,
-                    max_y: bounds.max_y(),
+                    min_y,
+                    max_y,
                     min_z: (z0 - pad).max(bounds.z0),
                     max_z: (z1 + pad).min(bounds.max_z()),
                 };
