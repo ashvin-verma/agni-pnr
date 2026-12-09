@@ -874,3 +874,15 @@ layers measured on seeds 1-3; macros are ordinary members of the stack).
    left 3 nets unrouted near the port row, SHA-256 seed 2 had 2 torch burnouts (section 5.3). They
    are not stack questions, but the stacked runs of the same seeds passed, and the 2D flow's
    seed-to-seed reliability is the baseline every ratio here is measured against.
+
+## 7. Decisions (2026-12-09)
+
+- **Recommended use (question 1, answer b):** `place.layers: 4` for wire-bound and macro-floored designs
+  (SERV, SHA-256, pico_tdma8n_rf and the rest of the systolic-array line), with `macros.stack: auto`.
+  Logic-deep CPUs (picorv32, pico_soc) stay at 1 layer until phase 3 shortens their local wire.
+  The default stays 1 layer; the stack is opt-in.
+- **Next for logic-deep designs (question 2, answer b):** phase 3, denser rows, before the
+  timing-aware tier partition. The partition can follow if 8 layers is still slower than 4 afterwards.
+- **Macro walls (question 3, answer b):** gpl gets a cost for nets that cross a macro body's layer
+  inside its footprint. Then revisit the `auto` thresholds.
+- **The two failing 2D farm seeds (question 6):** these are fixed on master as a separate task.
