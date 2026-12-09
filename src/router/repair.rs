@@ -501,7 +501,11 @@ fn soft_route(
         .map(|r| r.0)
     };
     let dist = manhattan(&nearest, &sink);
-    if dist < tc.min_dist {
+    // a macro body inside the stack in the way: guide + tube in a window that
+    // goes round it, whatever the distance (as in the hard pass)
+    let round_body =
+        !g.bodies.is_empty() && SearchWindow::between(nearest, sink, WINDOW_MARGIN_SMALL, bounds).meets_body(&g.bodies);
+    if dist < tc.min_dist && !round_body {
         for m in [WINDOW_MARGIN_SMALL, WINDOW_MARGIN_LARGE] {
             let w = SearchWindow::between(nearest, sink, m, bounds);
             if let Some(p) = search(&mut sg, astar, nearest, w, None) {
@@ -516,7 +520,8 @@ fn soft_route(
     }
     // long connection: soft guide, then a tube around it (as in the hard pass)
     let limit = SearchWindow::between(nearest, sink, WINDOW_MARGIN_LARGE, bounds);
-    let budget = tier.guide.0 * dist as usize + tier.guide.1;
+    let budget = tier.guide.0 * dist as usize + tier.guide.1 + limit.body_budget(&g.bodies);
+    let limit = limit.around_bodies(&g.bodies, bounds);
     let guide = guide_path(
         &mut sg, astar, net_id, sink, nearest, &tree.strength_at, &tree.reps, limit, budget,
         cx.config.via_penalty, SOFT,

@@ -217,6 +217,8 @@ pub struct Report {
     pub max_examples: usize,
     pub cells: usize,
     pub blocks: usize,
+    /// bounding box of the blocks (x, y, z sizes)
+    pub extent: [i32; 3],
     pub elements: usize,
     pub edges: usize,
     pub drivers: usize,
@@ -926,6 +928,16 @@ pub fn check_file(nl: &Netlist, lib: &CellLibrary, schem: &Path, opts: &Opts) ->
         world.set(*p, b);
     }
     let mut rep = check(nl, lib, &world, &sidecar, opts);
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for p in world.blocks.keys() {
+        for (i, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+            lo[i] = lo[i].min(v);
+            hi[i] = hi[i].max(v);
+        }
+    }
+    if lo[0] <= hi[0] {
+        rep.extent = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
+    }
     rep.secs = t0.elapsed().as_secs_f64();
     Ok(rep)
 }
@@ -942,6 +954,9 @@ pub fn signoff(nl: &Netlist, lib: &CellLibrary, schem: &Path) -> Result<()> {
     crate::run::metric("lvs", if rep.pass() { "PASS" } else { "FAIL" });
     crate::run::metric("lvs_errors", rep.errors());
     crate::run::metric("lvs_s", (rep.secs * 100.0).round() / 100.0);
+    // the deliverable's size, from the file itself
+    crate::run::metric("blocks", rep.blocks);
+    crate::run::metric("box", format!("{}x{}x{}", rep.extent[0], rep.extent[1], rep.extent[2]));
     anyhow::ensure!(rep.pass(), "SIGN-OFF FAIL: LVS: {} errors on {}", rep.errors(), schem.display());
     Ok(())
 }

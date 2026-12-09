@@ -200,6 +200,129 @@ fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
     max_depth + sz
 }
 
+/// `macros.stack: auto` wants a real gain, because a body inside the stack is
+/// a wall in its layer (routes between the cells over it and under it go
+/// round it): a macro moves inside only for a die this much smaller, and none
+/// moves unless the die ends `STACK_MIN_GAIN` smaller. pico_soc_rf at 4 layers
+/// with one of its two macros inside for a 0.7% smaller die: period 347-412 rt
+/// on three seeds against 335-350 with none inside.
+const STACK_STEP_GAIN: f64 = 0.02;
+const STACK_MIN_GAIN: f64 = 0.10;
+
+/// Macros in the stack (docs/routing_3d.md, `macros.stack`): the pin layer of
+/// every macro cell. Layer 0 = today's tier macro, body under the stack. A
+/// macro on layer t >= 2 is the same cell 12 t higher: its body and risers
+/// fill layer t - 1 over its whole footprint (closed to cells and routes
+/// there), its riser strips close layer t as before. Layer 1 is not used:
+/// such a body would sit in layer 0 among the riser strips of the macros
+/// under the stack.
+///
+/// Two planes, each with disjoint footprints at `place.macro_pack`: the macros
+/// under the stack and the macros inside it. `auto` moves a macro inside (the
+/// largest first) while that makes the die smaller (`STACK_STEP_GAIN`,
+/// `STACK_MIN_GAIN`): under the stack a body is free but floors the die at
+/// footprints / macro_pack; inside it costs its footprint of one layer. Needs
+/// 3 layers, tier macros and the utilisation die.
+pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> HashMap<CellId, u8> {
+    use crate::config::MacroStack;
+    let cfg = crate::config::get();
+    let n = tiers() as i64;
+    let mut layer: HashMap<CellId, u8> = HashMap::new();
+    let mut macros: Vec<(i64, usize)> = Vec::new();
+    let mut flat = false;
+    for (i, c) in netlist.cells.iter().enumerate() {
+        if let Some(m) = celllib.macros.get(&c.cell_type) {
+            layer.insert(c.id, 0);
+            flat |= m.tier == 0;
+            let d = cell_def_for(celllib, &c.cell_type);
+            macros.push((i64::from(d.width + sx) * i64::from(d.depth + sz), i));
+        }
+    }
+    let util = target_util()
+        .filter(|_| cfg.place.die_scale.filter(|f| *f > 0.0).is_none() && crate::celllib::is_large(netlist.nets.len()));
+    let Some(util) = util else { return layer };
+    // flat (edge) macros stay where they are
+    if flat || n < 3 || macros.is_empty() || cfg.macros.stack == MacroStack::Off {
+        return layer;
+    }
+    macros.sort_by_key(|&(a, i)| (std::cmp::Reverse(a), i));
+    let pack = cfg.place.macro_pack;
+    let mass = padded_mass(netlist, celllib, sx, sz) as f64;
+    // die area per layer with the macros `inside` (a flag per sorted macro)
+    let die = |inside: &[bool]| -> f64 {
+        let (mut under, mut ins, mut n_under) = (0f64, 0f64, 0);
+        for (k, &(a, _)) in macros.iter().enumerate() {
+            if inside[k] {
+                ins += a as f64;
+            } else {
+                under += a as f64;
+                n_under += 1;
+            }
+        }
+        // one macro under the stack: no floor (the single-macro rule)
+        let floor_under = if n_under >= 2 { under / pack } else { 0.0 };
+        ((mass + ins) / util / n as f64).max(floor_under).max(ins / pack)
+    };
+    let mut inside = vec![cfg.macros.stack == MacroStack::All; macros.len()];
+    if cfg.macros.stack == MacroStack::Auto {
+        if macros.len() < 2 {
+            return layer;
+        }
+        let all_under = die(&inside);
+        let mut best = all_under;
+        for k in 0..macros.len() {
+            inside[k] = true;
+            let d = die(&inside);
+            if d <= best * (1.0 - STACK_STEP_GAIN) {
+                best = d;
+            } else {
+                inside[k] = false;
+            }
+        }
+        if best > all_under * (1.0 - STACK_MIN_GAIN) {
+            return layer;
+        }
+    }
+    // inside: layers n - 1 down to 2 in turn, the largest first
+    let span = (n - 2) as usize;
+    let mut j = 0usize;
+    for (k, &(_, i)) in macros.iter().enumerate() {
+        if inside[k] {
+            layer.insert(netlist.cells[i].id, (n as usize - 1 - j % span) as u8);
+            j += 1;
+        }
+    }
+    if j > 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            log::info!(
+                "macros in the stack: {} of {} (die per layer {:.0} -> {:.0} blocks^2)",
+                j,
+                macros.len(),
+                die(&vec![false; macros.len()]),
+                die(&inside)
+            );
+        });
+    }
+    layer
+}
+
+/// Padded footprint of the macros inside the stack (`macro_layers` >= 1):
+/// what their bodies take from the layers, and the die floor of that plane.
+fn stacked_macro_area(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> (i64, usize) {
+    let layers = macro_layers(netlist, celllib, sx, sz);
+    let mut area = 0i64;
+    let mut count = 0usize;
+    for c in &netlist.cells {
+        if layers.get(&c.id).copied().unwrap_or(0) >= 1 {
+            let d = cell_def_for(celllib, &c.cell_type);
+            area += i64::from(d.width + sx) * i64::from(d.depth + sz);
+            count += 1;
+        }
+    }
+    (area, count)
+}
+
 /// Padded mass the legalizer reserves, counted as gpl counts it (its
 /// `padded util`): a standard cell takes (width + spacing_x) x row pitch, a
 /// flat macro its body plus spacing, a tier macro only its riser strips.
@@ -265,7 +388,9 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     } else {
         None
     };
-    let mass = padded_mass(netlist, celllib, spacing_x, spacing_z);
+    // macros inside the stack: their footprints are mass of the layers
+    let (stacked_area, stacked_n) = stacked_macro_area(netlist, celllib, spacing_x, spacing_z);
+    let mass = padded_mass(netlist, celllib, spacing_x, spacing_z) + stacked_area;
     let target = match util {
         // padded mass at the target utilisation, per layer
         Some(u) => (mass as f64 / u / tiers() as f64).ceil() as i64,
@@ -288,8 +413,13 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
             .map(|d| i64::from(d.width + spacing_x) * i64::from(d.depth + spacing_z))
             .sum();
         let pitch = std_row_pitch(netlist, celllib, spacing_z);
+        // two planes with disjoint footprints: under the stack and inside it
+        let pack = crate::config::get().place.macro_pack;
+        let under = area - stacked_area;
+        let floor_under = if macro_defs.len() - stacked_n >= 2 { (under as f64 / pack).ceil() as i64 } else { 0 };
+        let floor_inside = if stacked_n > 0 { (stacked_area as f64 / pack).ceil() as i64 } else { 0 };
         (
-            target.max((area as f64 / crate::config::get().place.macro_pack).ceil() as i64),
+            target.max(floor_under).max(floor_inside),
             macro_defs.iter().map(|d| d.width + 2 * spacing_x).max().unwrap_or(0),
             macro_defs.iter().map(|d| d.depth + pitch + spacing_z).max().unwrap_or(0),
         )

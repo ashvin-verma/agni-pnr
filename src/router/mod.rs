@@ -35,6 +35,9 @@ const WINDOW_MARGIN_LARGE: i32 = 48;
 /// realistic detour at a bounded, window-proportional cost. Small designs
 /// keep the true full-grid fallback, so the routed suite is bit-identical.
 const WINDOW_MARGIN_XL: i32 = 160;
+/// Room kept round a macro body inside the stack when a search window is
+/// widened to go round it (`SearchWindow::around_bodies`).
+const BODY_ROUND: i32 = 24;
 /// How far back along the in-flight path to look for the intra-path
 /// staircase headroom conflict. The conflict is a wire cell landing two
 /// levels directly above/below one of its own path's earlier y-step
@@ -343,6 +346,11 @@ struct OccupancyGrid {
     /// Lever strong-power guard (see `passability`): when set, no wire may
     /// sit directly under a FOREIGN input lever's support (lever.y - 2).
     lever_guard: bool,
+    /// Macro bodies inside the stack (`placer::macro_layers`): the closed box
+    /// of each, (x0, x1, y0, y1, z0, z1) inclusive. A connection whose window
+    /// meets one is routed through a guide whose window goes round the box
+    /// (`SearchWindow::around_bodies`).
+    bodies: Vec<[i32; 6]>,
     /// analog nets (`Netlist::analog_nets`): A* never places a repeater on
     /// them and prunes any state whose strength reaches 0
     analog_nets: HashSet<NetId>,
@@ -369,6 +377,7 @@ impl OccupancyGrid {
             corridor_owned: crate::config::get().route.corridor_owned,
             lever_cells: HashSet::new(),
             lever_guard: true,
+            bodies: Vec::new(),
             analog_nets: HashSet::new(),
             cell_top_guard: crate::config::get().route.cell_top_guard,
         }
@@ -1047,9 +1056,12 @@ impl GridBounds {
 
 /// Stacked layers (`route.y_confine`: n): the levels a connection whose ends are at
 /// `a` and `b` may search, inside `lo..=hi`: the layers of the two ends plus n layers
-/// each side (a layer = `TIER_PITCH` levels from 4 under its pin level). Unset: `lo..=hi`.
+/// each side (a layer = `TIER_PITCH` levels from 4 under its pin level). Unset: n = 0
+/// above 2 layers (a connection inside one layer is routed as in 2D, one between
+/// layers in the layers from one end to the other), else `lo..=hi`.
 fn confine_y(a: i32, b: i32, lo: i32, hi: i32) -> (i32, i32) {
-    match crate::config::get().route.y_confine {
+    let c = crate::config::get();
+    match c.route.y_confine.or((c.place.layers > 2).then_some(0)) {
         Some(n) => {
             let p = crate::placer::TIER_PITCH;
             let layer = |y: i32| (y + 4).div_euclid(p);
@@ -1097,6 +1109,41 @@ impl SearchWindow {
             min_z: (source.z.min(sink.z) - margin).max(bounds.z0),
             max_z: (source.z.max(sink.z) + margin).min(bounds.max_z()),
         }
+    }
+
+    /// Does the window meet a macro body inside the stack?
+    fn meets_body(&self, bodies: &[[i32; 6]]) -> bool {
+        bodies.iter().any(|b| self.meets(b))
+    }
+
+    fn meets(&self, b: &[i32; 6]) -> bool {
+        b[0] <= self.max_x && self.min_x <= b[1] && b[2] <= self.max_y && self.min_y <= b[3] && b[4] <= self.max_z && self.min_z <= b[5]
+    }
+
+    /// The window widened in x and z to go round every macro body it meets
+    /// (the body's footprint plus `BODY_ROUND` on each side): a connection
+    /// from above a body to below it has to leave the body's footprint.
+    fn around_bodies(mut self, bodies: &[[i32; 6]], bounds: GridBounds) -> Self {
+        for b in bodies {
+            if self.meets(b) {
+                self.min_x = self.min_x.min(b[0] - BODY_ROUND).max(bounds.x0);
+                self.max_x = self.max_x.max(b[1] + BODY_ROUND).min(bounds.max_x());
+                self.min_z = self.min_z.min(b[4] - BODY_ROUND).max(bounds.z0);
+                self.max_z = self.max_z.max(b[5] + BODY_ROUND).min(bounds.max_z());
+            }
+        }
+        self
+    }
+
+    /// Guide pops allowed on top of the ordinary budget when the window goes
+    /// round bodies: the guide may flood the faces of the bodies it meets.
+    fn body_budget(&self, bodies: &[[i32; 6]]) -> usize {
+        bodies
+            .iter()
+            .filter(|b| self.meets(b))
+            .map(|b| 8 * (b[1] - b[0] + 1) as usize * (b[5] - b[4] + 1) as usize)
+            .sum::<usize>()
+            .min(8_000_000)
     }
 
     fn contains(&self, pos: Pos3) -> bool {
@@ -1755,6 +1802,18 @@ fn guide_path<G: GridView>(
 ) -> Guide {
     let epoch = astar.begin_epoch();
     let mut open: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::new(); // (f, g, idx)
+    // 2 x Manhattan; a connection between stacked layers (`route.climb_h`): a
+    // level is a staircase step
+    let climb = climbs(&sink, &target);
+    let gh = |a: &Pos3| -> u32 {
+        if climb {
+            let h = ((a.x - target.x).abs() + (a.z - target.z).abs()) as u32;
+            let v = (a.y - target.y).unsigned_abs();
+            2 * h.max(v) + via_cost * v
+        } else {
+            2 * manhattan(a, &target)
+        }
+    };
     let (mut bx0, mut bx1, mut bz0, mut bz1) = (sink.x, sink.x, sink.z, sink.z);
     let Some(sink_idx) = grid.index(sink) else {
         return Guide::Sealed;
@@ -1767,7 +1826,7 @@ fn guide_path<G: GridView>(
         if let Some(idx) = grid.index(n) {
             if astar.cost_at(idx, epoch) == u32::MAX {
                 astar.set(idx, epoch, 1, sink_idx as u32);
-                open.push(Reverse((1 + 2 * manhattan(&n, &target), 1, idx as u32)));
+                open.push(Reverse((1 + gh(&n), 1, idx as u32)));
             }
         }
     }
@@ -1867,7 +1926,7 @@ fn guide_path<G: GridView>(
                 }
             }
             astar.set(nidx, epoch, ng, idx as u32);
-            open.push(Reverse((ng + 2 * manhattan(&next, &target), ng, nidx as u32)));
+            open.push(Reverse((ng + gh(&next), ng, nidx as u32)));
         }
     }
     add_search_pops(pops as u64);
@@ -2169,11 +2228,42 @@ fn route_guarded(
                 // tier macro: the body is below the routing grid; only its
                 // riser strips (keep-out) are closed, from the grid bottom
                 // up to the pin layer + 1. The logic over the body is free.
-                Some(m) => {
+                Some(m) if pos.y < crate::placer::TIER_PITCH => {
                     for r in &m.keepout {
                         for x in r[0]..=r[2] {
                             for z in r[1]..=r[3] {
                                 for y in bounds.y0..=1 {
+                                    grid.mark_cell_interior(*pos + Pos3::new(x, y, z));
+                                }
+                            }
+                        }
+                    }
+                }
+                // tier macro inside the stack (`placer::macro_layers`): its body
+                // and risers fill the layer below its pins. That whole layer is
+                // closed over the footprint (the level over the body stays air,
+                // as under layer 0), and the riser strips up to the pin layer + 1.
+                Some(m) => {
+                    let p = crate::placer::TIER_PITCH;
+                    grid.bodies.push([
+                        pos.x,
+                        pos.x + celldef.width - 1,
+                        pos.y - (p + 4),
+                        pos.y - 5,
+                        pos.z,
+                        pos.z + celldef.depth - 1,
+                    ]);
+                    for x in 0..celldef.width {
+                        for z in 0..celldef.depth {
+                            for y in -(p + 4)..=-5 {
+                                grid.mark_cell_interior(*pos + Pos3::new(x, y, z));
+                            }
+                        }
+                    }
+                    for r in &m.keepout {
+                        for x in r[0]..=r[2] {
+                            for z in r[1]..=r[3] {
+                                for y in -4..=1 {
                                     grid.mark_cell_interior(*pos + Pos3::new(x, y, z));
                                 }
                             }
@@ -4937,8 +5027,43 @@ fn manhattan(a: &Pos3, b: &Pos3) -> u32 {
 /// few percent longer, but exploration on detoured routes collapses from
 /// ellipse-flooding to a corridor — the difference between routing 12k
 /// nets in minutes vs hitting iteration caps.
-fn weighted_h(a: &Pos3, b: &Pos3) -> u32 {
-    manhattan(a, b) * 3 / 2
+fn weighted_h(a: &Pos3, b: &Pos3, climb: Option<u32>) -> u32 {
+    match climb {
+        // stacked layers: a level is one staircase step, which is also one horizontal
+        // move, plus the via penalty. Without it a connection one layer up floods every
+        // flat cell within 2.5 x 12 of its start before the search commits to the climb.
+        Some(via) => {
+            let h = ((a.x - b.x).abs() + (a.z - b.z).abs()) as u32;
+            let v = (a.y - b.y).unsigned_abs();
+            h.max(v) * 3 / 2 + via * v
+        }
+        None => manhattan(a, b) * 3 / 2,
+    }
+}
+
+/// `route.climb_h`: heuristics count a level as a staircase step.
+fn climb_h_on() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| {
+        let c = crate::config::get();
+        c.route.climb_h.unwrap_or(c.place.layers > 2)
+    })
+}
+
+/// Does the connection a - b change layer under `route.climb_h`? Only then
+/// do the heuristics count the climb: inside one layer the flat heuristic is
+/// kept, as in 2D. With the climb term on every connection the search stopped
+/// hopping over local obstacles through the upper levels and the hard pass
+/// failed twice as many nets (pico_soc_rf, 4 layers: 12 -> 28).
+fn climbs(a: &Pos3, b: &Pos3) -> bool {
+    let layer = |y: i32| (y + 4).div_euclid(crate::placer::TIER_PITCH);
+    climb_h_on() && layer(a.y) != layer(b.y)
+}
+
+/// The via penalty for `weighted_h` on a connection that changes layer, or
+/// None (flat heuristic).
+fn climb_h(config: &RouterConfig, a: &Pos3, b: &Pos3) -> Option<u32> {
+    climbs(a, b).then_some(config.via_penalty)
 }
 
 
@@ -5171,14 +5296,25 @@ fn route_net_astar<G: GridView>(
     // the guide's tube (widest rung) and window, reused by the full-state retry
     let mut retry_tube: Option<(TileMask, SearchWindow, Pos3)> = None;
     let mut guide_sealed = false;
+    // a macro body inside the stack in the way (a connection from over it to
+    // under it, or along its side): guide + tube whatever the distance, in a
+    // window that goes round the body
+    let round_body = !grid.base().bodies.is_empty()
+        && SearchWindow::between(nearest, sink, WINDOW_MARGIN_SMALL, grid.base().bounds).meets_body(&grid.base().bodies);
     if tc.on
         && soft_penalty.is_none()
         && bounded_fallback
-        && manhattan(&nearest, &sink) >= tc.min_dist
+        && (manhattan(&nearest, &sink) >= tc.min_dist || round_body)
     {
         let bounds = grid.base().bounds;
         let limit = SearchWindow::between(nearest, sink, WINDOW_MARGIN_LARGE, bounds);
-        let budget = 64 * manhattan(&nearest, &sink) as usize + 50_000;
+        let mut budget = 64 * manhattan(&nearest, &sink) as usize + 50_000;
+        let limit = if grid.base().bodies.is_empty() {
+            limit
+        } else {
+            budget += limit.body_budget(&grid.base().bodies);
+            limit.around_bodies(&grid.base().bodies, bounds)
+        };
         match guide_path(
             grid,
             astar,
@@ -5524,6 +5660,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
     });
     let iter_cap = if FULL_STATE.with(|c| c.get()) { iter_cap.min(full_state_pops()) } else { iter_cap };
     let sink_boost = bounded_fallback && sink_boost_enabled();
+    let climb = climb_h(config, &nearest_seed, &sink);
     // analog nets: no repeater anywhere, so no sink boost either
     let analog = grid.base().analog_nets.contains(&net_id);
     let mut open = BinaryHeap::new();
@@ -5576,7 +5713,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                 band.set(astar, idx as u32, seed_band, 0, idx as u32, seed_band, epoch);
                 open.push(AstarNode {
                     cost: 0,
-                    heuristic: weighted_h(&seed, &sink),
+                    heuristic: weighted_h(&seed, &sink, climb),
                     pos: seed,
                     // true strength at this tree cell, not an assumed
                     // fresh 15 — branch points may carry far less
@@ -6217,7 +6354,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
                 );
                 open.push(AstarNode {
                     cost: new_cost,
-                    heuristic: weighted_h(&next, &sink),
+                    heuristic: weighted_h(&next, &sink, climb),
                     pos: next,
                     signal_strength: new_strength as i8,
                     prev_dir: Some(dir_id),

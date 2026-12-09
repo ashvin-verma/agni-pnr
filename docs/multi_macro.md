@@ -99,7 +99,10 @@ violations, lockstep clean, CHECK PASS. Logs in `tmp/mm/` of the branch worktree
   The rescaling shrinks the gap gpl kept between macros, so Abacus moves a macro. Harmless (it found
   a slot every time) but gpl's separation is not what the legalizer sees on small designs. Pre-existing
   mismatch; the fix would be to export at the routed spacing.
-- Macros cannot stack (M2); a riser strip still has a fixed orientation (inputs north).
+- Macros under the logic cannot stack (M2); a riser strip still has a fixed orientation (inputs north).
+  With 3 or more stacked layers a macro can instead sit inside the stack, its body in the layer under
+  its pins (`macros.stack`, docs/routing_3d.md section 5.5): two planes of macros, each with disjoint
+  footprints.
 - The macro slot search is greedy (largest first, nearest slot); fine for a handful of macros, not a
   packer. With tens of macros (stage 3 banks) a real macro placer in gpl would be needed.
 - pico_sa's period is bound by the resetn input paths and the clock tree (arrival 2..409 rt over a

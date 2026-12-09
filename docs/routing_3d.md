@@ -1,9 +1,11 @@
 # 3D stacked routing: design study
 
-Status: study + default-off prototypes of the first two steps (`place.layers: 4 | 8`, `route.y_confine`).
+Status: the tier stack (phase 1), the stack-aware search (phase 2) and macros inside the stack are
+implemented and measured (sections 5.3 to 5.5). Stacking is opt-in (`place.layers: 3..8`); the default
+path is unchanged.
 Branch `route3d-design`.
-Date: 2026-12-08. Baseline: 85a10d4 (picorv32+macro p11 route hash `6c0f20dd73808367`, reproduced in this
-worktree before and after the changes).
+Date: study 2026-12-08, implementation 2026-12-09. Baseline: master fdb36c2 (picorv32+macro p11 route
+state hash `6c0f20dd73808367`, reproduced with the final binary; the 7-design suite routes bit for bit).
 
 Trigger: a public build of bare SERV (Pure Engineering, December 2026) in 572,659 blocks at 211 x 318 x 131
 (318 is the height) with 12 stories and about 80 routing layers. Our SERV is 5,343 cells on a 1408 x 1392 die,
@@ -48,9 +50,23 @@ Evidence tags used below:
    Dense cells (a gate hop under 15 blocks costs 0 rt) remove local wire, and are also the only case
    where "many planes over one tier" pays. Dense cells are the riskier one (pin access is where this
    router has failed historically).
-7. **Search cost is the one thing that scales badly**: 8 tiers took 538 s of place-and-route against
-   204 s for 4. A default-off `route.y_confine: 1` (windows keep to the connection's tiers) brings the
-   same placement to 371 s with the same QoR. That is phase 2.
+7. **Search cost was the one thing that scaled badly; phase 2 removed it** (section 5.4). With the 2D
+   search 8 tiers took 538 s of place-and-route against 204 s for 4. Windows that keep to a
+   connection's layers, and a heuristic that prices a climb as a staircase for the connections that
+   change layer, bring 8 layers to 0.35-0.65x of the 2D route time of the same seed on SERV and
+   picorv32+macro, with fewer hard-pass failures than 2D.
+8. **Measured on four designs and three seeds at 4 layers** (section 5.3): all 24 stacked runs pass
+   the full bar and LVS. Against the 2D run of the same seed, with the final search: footprint
+   0.25-0.28x, blocks 0.69-0.84x, peak RSS 0.56-0.76x, route time 0.28-0.97x, period 0.54-0.62x on SERV
+   and 0.85-1.03x on the other three. Two phase-1 thresholds are missed narrowly: blocks on
+   pico_soc_rf (0.84x against 0.80x; its macro bodies do not shrink) and the period of one
+   picorv32+macro seed (1.03x against 1.0x).
+9. **Macros are ordinary members of the stack** (section 5.5): a macro's body can fill the layer under
+   its pins (`macros.stack`). pico_tdma8n_rf (20 macros) at 4 layers: footprint 0.29x of 2D where the
+   macro floor was 0.49x, period 0.84x, full bar and LVS.
+10. **Where it does not pay yet** (section 6): the period of logic-deep designs at 8 layers
+    (picorv32+macro 1.06-1.11x of 2D: the min-cut partition bounces the carry chain between layers),
+    and a macro body inside the stack is a wall the placer does not know about.
 
 ## 1. The current model
 
@@ -409,8 +425,12 @@ exact-rule maze router already packs as tightly), nor the NOR-only library.
 ## 4. Incremental plan
 
 The bar for every phase, on every design it touches: 0 failed nets, 0 HARD, 0 router violations, 0 hold
-violations, lockstep clean, CHECK PASS, 0 burnouts; and with the feature off picorv32+macro p11 keeps
-route hash `6c0f20dd73808367`.
+violations, lockstep clean, CHECK PASS, 0 burnouts, LVS PASS; and with the feature off picorv32+macro
+p11 keeps route hash `6c0f20dd73808367`.
+
+Status on 2026-12-09: phase 1 is measured (section 5.3), phase 2 is done (section 5.4), and from
+phase 4 the macros are inside the stack (section 5.5); the clock trunk and the tier pitch are open.
+The table is the plan as written on 2026-12-08, thresholds included.
 
 | phase | what | size | go / no-go |
 |---|---|---|---|
@@ -421,26 +441,42 @@ route hash `6c0f20dd73808367`.
 | **5. Compact vias** | Racetrack and 2 x 2 helix as router macros (solid only, both directions); glass riser for steep upward arcs with deck rules VIA.GLASS.* (keep-out without the capped exemption, air above every riser dust, driver below its sinks), LVS one-way edges, a vanilla-client proof. | 1-2 weeks | Only on evidence. Today 8-17% of tier-crossing arcs are steeper than a staircase (SERV 12% at N = 4, 17% at N = 8; picorv32 8%), about 1% of all arcs, and they route. Go if their detour wire exceeds 3% of the total or they dominate hard-pass failures. |
 | **6. Dense cells (research)** | Upward pin escape, wires over cells; then more wire levels per tier with level-pair preferred directions and layer assignment. | open | A 500-cell block at padding 3 with the full bar before any flow work. |
 
-## 5. Prototype status
+## 5. Implementation status
 
-In this branch, all default-off:
+In this branch. Nothing below is active unless `place.layers` is 3 or more ("layer" and "tier" are the
+same thing: `place.layers` is the config key, `placer::TIER_PITCH` = 12 the pitch).
 
-- `place.layers` accepts 1, 2, 4, 8 (was 1, 2). `src/config.rs`, docs/config.md.
-- `tools/gpl/fm.py partition_k`: recursive FM bisection; a group's halves are swapped when that puts
-  more nets next to the groups already above / below; macros stay on tier 0. `tools/gpl/gpl.py` uses it
-  for 4 and 8 tiers and charges `VIA_RT` per tier crossed (identical to before for 1 and 2 tiers).
+- **`place.layers` accepts 1 to 8** (master: 1, 2). `src/config.rs`, docs/config.md.
+- **Partition** (`tools/gpl/fm.py`): `partition_k` splits the cells over any k >= 2 layers by recursive
+  FM bisection (floor(k/2) layers against the rest, balance target in that proportion), then
+  `best_order` scores every order of the layers by the total layer span of the nets and takes the
+  best (at most 8! orders; layers holding macros keep their place). `tools/gpl/gpl.py` charges
+  `VIA_RT` per layer crossed. 1 and 2 layers use the old code path.
+- **Ports**: port bit k stands on layer k mod N, x column k / N. After legalization the bits sharing a
+  column are permuted among their layers to be nearest their nets' cells
+  (`placer::import::deal_port_layers`).
+- **Search** (`src/router/mod.rs`, section 5.4): `route.y_confine` (windows, guides and tubes keep to
+  the layers of a connection's two ends plus n; unset = 0 above 2 layers) and `route.climb_h` (for a
+  connection whose ends are on different layers the A* and guide heuristics count a level as a
+  staircase step; unset = on above 2 layers).
+- **Macros inside the stack** (section 5.5): `macros.stack: auto | off | all`,
+  `placer::macro_layers`, per-layer row closing in `abacus_legalize`, body particles and ballast in
+  gpl, router marking and search windows that go round a body.
+- **LVS**: works on stacked worlds unchanged (it reads only blocks). New metrics `blocks` and `box`;
+  `lvs_fault_broken_inter_tier_via_is_open` (adder4 on two tiers; each tier-crossing wire cut halfway
+  up its staircase must be reported as `LVS.OPEN`: 26 of 26).
+- **Farm**: `farm/stack.yaml` (four designs, 2D and 4 tiers, seeds 1-3), table columns `lvs`, `box`,
+  `blocks`, `pnr` (new metric `pnr_s`, place-and-route + DRC time). `tools/route3d/stack_table.py`
+  prints the per-seed ratios and the thresholds of section 4 from farm results.
 - `src/sim/route3d_tests.rs`: the [M] measurements of section 2 (5 tests, both parity modes).
-- `route.y_confine: n` (unset by default): search windows, guides and tubes keep to the tiers of the
-  connection's two ends plus n tiers each side (`router::confine_y`).
 - `tools/route3d/`: `schem_layers.py`, `cell_area.py` (section 1), `run_table.py`, `steep_arcs.py`,
-  `deep_path.py` (section 5).
+  `deep_path.py` (sections 5.1, 5.2), `stack_table.py`, `via_use.py` (sections 5.3, 5.4).
 
-Default path, before and after the changes: `flow --config farm/designs/picorv32_macro.yaml --set
+Default path with the final binary: `flow --config farm/designs/picorv32_macro.yaml --set
 place.init=<pos_p11.json>` gives route state hash `6c0f20dd73808367` (route hash `8325bbd087ce4be7`),
-period 474 rt, 0 failed, 0 HARD, 0 router / hold violations, 0 burnouts, CHECK PASS with the baseline
-binary and with the final one. The 2D and 4-tier picorv32 routes below also reproduce bit for bit from
-their positions files with the final binary (`route.y_confine` unset).
-`cargo test --profile fast`: 163 passed, 15 ignored (the 5 new tests included).
+period 474 rt, 0 failed, 0 HARD, 0 router / hold violations, 0 burnouts, LVS PASS, CHECK PASS;
+`agni-pnr farm farm/suite.yaml`: all 7 designs pass and route identically to
+`farm/baselines/suite.json`. `cargo test --profile fast`: 175 passed, 15 ignored.
 
 ### 5.1 SERV, gpl seed 1
 
@@ -513,25 +549,328 @@ gates) entirely on one tier in the 4-tier placement, at 25 blocks per hop as pla
 as routed. A hop of 15 blocks or less would cost no repeater at all; hops are 25-45 because cells sit
 11-17 apart in a row and rows 22 apart. That is the cell pitch (phase 3), not the stack.
 
+### 5.3 Phase 1: four designs, gpl seeds 1-3, 2D against 4 tiers
+
+`agni-pnr farm farm/stack.yaml`: 2D and 4 layers, gpl seeds 1-3, defaults otherwise. Three rows per
+seed: `2D`; `4 layers, study search` = the stack with the 2D search (windows over every level, flat
+heuristic; the binary of the phase-1 commit); `4 layers` = the final binary (section 5.4). Every row
+ran gpl itself, and GPU gpl is not reproducible at a fixed seed, so the two 4-layer rows of a seed
+are two placements. Ratios are against the 2D run of the same seed (none where that run did not
+route). Route s = place-and-route + DRC, wall clock with other flows running side by side (5 for the
+2D and study rows, 8-10 for the final rows); hard-pass failed = nets handed to sink repair; bar =
+the full bar of section 4 including LVS.
+
+**pico_soc_rf (picorv32 + ROM macro + register-file macro)**
+
+| config | seed | box (x, y, z) | footprint | blocks | period | peak RSS | route s | wall s | hard-pass failed | LVS | bar |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2D | 1 | 1365x21x1366 | 1,864,590 | 1,956,652 | 394 | 747 MB | 190 | 434 | 17 | PASS | pass |
+| 4 layers | 1 | 724x57x726 | 525,624 (0.28x) | 1,638,628 (0.84x) | 333 (0.85x) | 468 MB (0.63x) | 179 (0.94x) | 423 | 21 | PASS | pass |
+| 4 layers, study search | 1 | 724x57x730 | 528,520 (0.28x) | 1,642,222 (0.84x) | 322 (0.82x) | 464 MB (0.62x) | 310 (1.63x) | 541 | 15 | PASS | pass |
+| 2D | 2 | 1365x21x1361 | 1,857,765 | 1,897,156 | 365 | 746 MB | 204 | 446 | 15 | PASS | pass |
+| 4 layers | 2 | 726x57x728 | 528,528 (0.28x) | 1,591,682 (0.84x) | 351 (0.96x) | 456 MB (0.61x) | 198 (0.97x) | 418 | 33 | PASS | pass |
+| 4 layers, study search | 2 | 729x57x728 | 530,712 (0.29x) | 1,594,432 (0.84x) | 346 (0.95x) | 463 MB (0.62x) | 284 (1.39x) | 511 | 19 | PASS | pass |
+| 2D | 3 | 1365x21x1368 | 1,867,320 | 1,937,966 | 347 | 750 MB | 201 | 460 | 12 | PASS | pass |
+| 4 layers | 3 | 725x57x732 | 530,700 (0.28x) | 1,603,596 (0.83x) | 339 (0.98x) | 458 MB (0.61x) | 136 (0.68x) | 352 | 23 | PASS | pass |
+| 4 layers, study search | 3 | 732x57x728 | 532,896 (0.29x) | 1,605,460 (0.83x) | 335 (0.97x) | 463 MB (0.62x) | 265 (1.32x) | 488 | 14 | PASS | pass |
+
+**picorv32+macro**
+
+| config | seed | box (x, y, z) | footprint | blocks | period | peak RSS | route s | wall s | hard-pass failed | LVS | bar |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2D | 1 | 1652x21x1123 | 1,855,196 | 2,046,863 | 421 | 731 MB | 267 | 495 | 49 | PASS | pass |
+| 4 layers | 1 | 698x57x666 | 464,868 (0.25x) | 1,522,975 (0.74x) | 380 (0.90x) | 417 MB (0.57x) | 188 (0.70x) | 375 | 28 | PASS | pass |
+| 4 layers, study search | 1 | 699x57x666 | 465,534 (0.25x) | 1,532,391 (0.75x) | 413 (0.98x) | 418 MB (0.57x) | 302 (1.13x) | 488 | 22 | PASS | pass |
+| 2D | 2 | 1650x21x1123 | 1,852,950 | 2,032,579 | 399 | 732 MB | 295 | 520 | 45 | PASS | pass |
+| 4 layers | 2 | 695x57x664 | 461,480 (0.25x) | 1,521,833 (0.75x) | 341 (0.85x) | 413 MB (0.56x) | 181 (0.61x) | 371 | 18 | PASS | pass |
+| 4 layers, study search | 2 | 699x57x666 | 465,534 (0.25x) | 1,523,773 (0.75x) | 351 (0.88x) | 574 MB (0.78x) | 394 (1.33x) | 581 | 15 | PASS | pass |
+| 2D | 3 | 1650x21x1124 | 1,854,600 | 2,037,441 | 387 | 731 MB | 278 | 516 | 42 | PASS | pass |
+| 4 layers | 3 | 693x57x660 | 457,380 (0.25x) | 1,528,059 (0.75x) | 398 (1.03x) | 408 MB (0.56x) | 165 (0.60x) | 362 | 32 | PASS | pass |
+| 4 layers, study search | 3 | 694x57x664 | 460,816 (0.25x) | 1,525,153 (0.75x) | 402 (1.04x) | 414 MB (0.57x) | 268 (0.97x) | 453 | 17 | PASS | pass |
+
+**SERV**
+
+| config | seed | box (x, y, z) | footprint | blocks | period | peak RSS | route s | wall s | hard-pass failed | LVS | bar |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2D | 1 | 1410x12x1392 | 1,962,720 | 1,908,813 | 362 | 699 MB | 318 | 828 | 38 | PASS | pass |
+| 4 layers | 1 | 712x48x716 | 509,792 (0.26x) | 1,316,461 (0.69x) | 196 (0.54x) | 425 MB (0.61x) | 126 (0.40x) | 467 | 17 | PASS | pass |
+| 4 layers, study search | 1 | 715x48x710 | 507,650 (0.26x) | 1,318,011 (0.69x) | 206 (0.57x) | 422 MB (0.60x) | 370 (1.16x) | 820 | 19 | PASS | pass |
+| 2D | 2 | - | - | - | - | 295 MB | 1179 | 1188 | 45 | - | FAIL: 3 nets unrouted |
+| 4 layers | 2 | 712x48x710 | 505,520 | 1,333,511 | 211 | 422 MB | 117 | 474 | 14 | PASS | pass |
+| 4 layers, study search | 2 | 714x48x710 | 506,940 | 1,321,437 | 207 | 421 MB | 240 | 632 | 13 | PASS | pass |
+| 2D | 3 | 1410x12x1392 | 1,962,720 | 1,896,303 | 345 | 698 MB | 386 | 950 | 38 | PASS | pass |
+| 4 layers | 3 | 711x48x710 | 504,810 (0.26x) | 1,321,831 (0.70x) | 213 (0.62x) | 420 MB (0.60x) | 110 (0.28x) | 456 | 9 | PASS | pass |
+| 4 layers, study search | 3 | 712x48x710 | 505,520 (0.26x) | 1,317,925 (0.69x) | 214 (0.62x) | 422 MB (0.60x) | 301 (0.78x) | 705 | 14 | PASS | pass |
+
+**SHA-256**
+
+| config | seed | box (x, y, z) | footprint | blocks | period | peak RSS | route s | wall s | hard-pass failed | LVS | bar |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2D | 1 | 2131x12x2118 | 4,513,458 | 5,939,799 | 548 | 1544 MB | 945 | 2546 | 53 | PASS | pass |
+| 4 layers | 1 | 1077x48x1058 | 1,139,466 (0.25x) | 4,709,887 (0.79x) | 487 (0.89x) | 1129 MB (0.73x) | 749 (0.79x) | 2208 | 44 | PASS | pass |
+| 4 layers, study search | 1 | 1083x48x1061 | 1,149,063 (0.25x) | 4,712,795 (0.79x) | 486 (0.89x) | 1157 MB (0.75x) | 1430 (1.51x) | 2992 | 34 | PASS | pass |
+| 2D | 2 | 2132x12x2118 | 4,515,576 | 5,594,855 | 527 | 1477 MB | 799 | 2227 | 34 | PASS | FAIL: 2 torch burnouts |
+| 4 layers | 2 | 1081x48x1060 | 1,145,860 (0.25x) | 4,246,015 (0.76x) | 474 (0.90x) | 1118 MB (0.76x) | 584 (0.73x) | 1890 | 33 | PASS | pass |
+| 4 layers, study search | 2 | 1081x48x1062 | 1,148,022 (0.25x) | 4,260,295 (0.76x) | 475 (0.90x) | 1145 MB (0.78x) | 1135 (1.42x) | 2450 | 39 | PASS | pass |
+| 2D | 3 | 2132x12x2118 | 4,515,576 | 5,803,211 | 594 | 1502 MB | 862 | 2486 | 43 | PASS | pass |
+| 4 layers | 3 | 1078x48x1058 | 1,140,524 (0.25x) | 4,203,425 (0.72x) | 522 (0.88x) | 1102 MB (0.73x) | 621 (0.72x) | 1998 | 36 | PASS | pass |
+| 4 layers, study search | 3 | 1080x48x1060 | 1,144,800 (0.25x) | 4,165,195 (0.72x) | 505 (0.85x) | 1106 MB (0.74x) | 1092 (1.27x) | 2512 | 36 | PASS | pass |
+
+**Bar.** All 24 stacked runs pass the full bar and LVS; every net that failed the hard pass was
+repaired, so no layer-crossing net was left unrouted on any seed. LVS extracts the netlist from the
+blocks alone, so its PASS is the independent proof that every staircase between layers connects
+(and `lvs_fault_broken_inter_tier_via_is_open` shows it reports one that does not).
+
+**Two 2D runs failed**, on the default path (the 2D code path is master's): SERV seed 2 left 3 nets
+unrouted near the port row (nets 109, 110, 171; sink repair gave up after 912 s), SHA-256 seed 2
+routed and passed LVS but had 2 torch burnouts in the sign-off window (VAN.BURN.2, 8 turn-offs in
+30 rt). The stacked runs of the same seeds pass. The placements are kept in
+`tmp/farm/stack_p1/{serv,sha256}/2d/s2/positions.json` of the branch worktree.
+
+**Verdict per threshold** (section 4; worst run over the designs and seeds):
+
+| threshold | limit | 4 layers (final search) | 4 layers, study search |
+|---|---|---|---|
+| footprint | <= 0.30x | 0.25-0.28x: go | 0.25-0.29x: go |
+| blocks | <= 0.80x | SERV 0.69-0.70x, picorv32+macro 0.74-0.75x, SHA-256 0.72-0.79x: go. pico_soc_rf 0.83-0.84x: **no-go** | the same |
+| peak RSS | <= 1.0x | 0.56-0.76x: go | 0.57-0.78x: go |
+| route time | <= 1.5x | 0.28-0.97x: go | 0.78-1.63x: **no-go** (pico_soc_rf s1 1.63x, SHA-256 s1 1.51x) |
+| period, every design | <= 1.0x | 0.54-0.98x on 10 of 11 pairs; picorv32+macro s3 1.03x (398 rt against 387): **no-go** by one run | 0.57-0.98x on 10 of 11; the same seed 1.04x: **no-go** |
+| period, SERV | <= 0.70x | 0.54-0.62x: go | 0.57-0.62x: go |
+| a layer-crossing net fails repair | never | never: go | never: go |
+
+Two thresholds are missed, both narrowly and neither by a failure of the stack:
+
+- **Blocks on pico_soc_rf.** Its two macro bodies are 339k blocks (17% of the 2D build, the levels
+  under the logic in `tools/route3d/schem_layers.py`) and are the same blocks at any N. Without them
+  the ratio is 0.79-0.80x, still the weakest of the four designs.
+- **Period on one picorv32+macro seed.** Median over the seeds: 399 -> 380 rt (0.95x); pico_soc_rf
+  365 -> 339 (0.93x); SHA-256 548 -> 487 (0.89x); SERV 345-362 -> 196-213. The 2D seeds of picorv32
+  alone span 387-421 rt, so 398 against 387 is inside the seed spread. Its critical path is the
+  carry chain (section 5.2), which the stack does not shorten.
+
+The route-time miss of the study search is what phase 2 removed: with the final search the stack
+routes faster than 2D on every design and seed.
+
+### 5.4 Phase 2: the stack-aware search
+
+**Where the time went.** One placement per table (`route-bench` with `diag.prof`). Pops do not depend
+on machine load; the seconds were taken with 3-5 other flows running. Every row ends with 0 failed
+nets after sink repair, and the wire is the same within 1%.
+
+SERV, 8 layers (the 8-layer positions of section 5.1):
+
+| search | hard-pass pops | hard-pass failed nets | sink repair (s) | route total (s) |
+|---|---|---|---|---|
+| study: windows span every level, Manhattan heuristic | 271.8M | 22 | 187 | 556 |
+| `y_confine` 0, Manhattan heuristic | 231.2M | 26 | 99 | 401 |
+| climb term on every connection, `y_confine` 1 | 84.7M | 22 | 43 | 166 |
+| climb term on every connection, `y_confine` 0 | 72.4M | 29 | 25 | 122 |
+| the same two with tile x layer tubes | 87.6M / 72.8M | 31 / 32 | 155 / 26 | 282 / 120 |
+| climb term on layer-changing connections, `y_confine` 1 | 98.5M | 19 | 25 | 134 |
+| **climb term on layer-changing connections, `y_confine` 0: the default** | **86.7M** | **19** | 23 | **113** |
+| 2D: the same seed's 2D placement | 175.1M | 35 | 56 | 261 |
+
+pico_soc_rf, 4 layers (seed 1 of the final farm):
+
+| search | hard-pass pops | hard-pass failed nets | sink repair (s) | route total (s) |
+|---|---|---|---|---|
+| study: windows span every level, Manhattan heuristic | 200.8M | 12 | 12 | 240 |
+| climb term on every connection, no confinement | 118.2M | 28 | 79 | 256 |
+| climb term on every connection, `y_confine` 1 | 107.9M | 26 | 78 | 233 |
+| climb term on every connection, `y_confine` 0 | 91.2M | 31 | 30 | 149 |
+| climb term on layer-changing connections, `y_confine` 1 | 158.1M | 18 | 21 | 193 |
+| **climb term on layer-changing connections, `y_confine` 0: the default** | **122.1M** | **21** | 33 | **153** |
+
+- **The heuristic was the cost, not the window.** 1.5 x Manhattan distance prices a level like a
+  horizontal step. A climb is a staircase: every level also takes a horizontal step and the via
+  penalty. With that underestimate a connection between layers flooded its window before it
+  climbed: the pops of a long search were about the window's volume, and the guide ran out of budget
+  91 times on 8-layer SERV. `route.climb_h`: h = 1.5 x max(H, V) + via x V in the detailed search and
+  2 x max(H, V) + via x V in the guide (H = horizontal distance, V = levels). Guides: 1,175 of 1,175
+  found, 0.28M pops in total.
+- **Only for connections that change layer.** With the climb term on every connection the search
+  also stopped hopping over local obstacles through a layer's upper levels, and the hard pass failed
+  about twice as many nets at 4 layers (pico_soc_rf 12 -> 28; the first final farm: SHA-256 59-77
+  against 34-39, picorv32+macro 30-38 against 15-22). A connection inside one layer keeps the flat
+  heuristic, exactly as in 2D (`router::climbs`): pico_soc_rf 31 -> 21 and SERV 29 -> 19 failed nets at
+  the same route time.
+- **`route.y_confine` 0**: a connection inside one layer searches that layer only; one between layers
+  searches the layers from one end to the other. It mostly cuts the searches that fail (they exhaust
+  the window, so the window's volume is their price). `y_confine` 1 buys 0-3 fewer hard-pass failures
+  for 14-30% more pops, so 0 is the default.
+- **Tile x layer tubes** (the tube of a guided connection limited to the layers the guide uses in
+  each tile) were built and measured: no fewer pops and more hard-pass failures. Removed again.
+- **Via capacity** was measured instead of modelled (`tools/route3d/via_use.py`: the wire cells on the
+  top level of each layer bound the crossings of that boundary from above; 16 x 16 tiles, capacity 128
+  at wire pitch 2):
+
+  | route | boundary levels filled | wire cells per tile, mean | fullest tile | tiles over 50% |
+  |---|---|---|---|---|
+  | SHA-256, 4 layers, s1 | 3.0-4.4% | 7.7-11.3 | 71 of 128 | 0.05% (boundary 0/1), else 0 |
+  | pico_soc_rf, 4 layers, s3 | 0.9-1.5% | 2.3-4.1 | 42 | 0 |
+  | SERV, 8 layers, s1 | 0.7-1.2% | 1.8-3.0 | 39 | 0 |
+  | picorv32+macro, 8 layers, s1 | 0.6-1.3% | 1.5-3.4 | 38 | 0 |
+
+  Demand is 1-9% of the capacity, so the guide got the climb-aware cost but no capacity term: it
+  would never bind. Revisit at a tier pitch below 12 or with denser cells.
+
+**N = 8 against the 2D run of the same seed** (final binary and gpl; the 2D runs are the farm of
+section 5.3). Route s = place-and-route + DRC, taken with 8-10 flows side by side for the 8-layer
+runs and 5 for the 2D runs.
+
+| design, seed | box at 8 layers | route s: 2D -> 8 layers | hard-pass failed nets | sign-off period (rt) | peak RSS (MB) | LVS / bar |
+|---|---|---|---|---|---|---|
+| SERV s1 | 507 x 96 x 494 | 318 -> 162 (0.51x) | 38 -> 22 | 362 -> 178 (0.49x) | 699 -> 380 | PASS / pass |
+| SERV s2 | 509 x 94 x 490 | 2D left 3 nets unrouted -> 134 | 45 -> 21 | - -> 204 | - -> 371 | PASS / pass |
+| SERV s3 | 512 x 94 x 490 | 386 -> 137 (0.35x) | 38 -> 26 | 345 -> 210 (0.61x) | 698 -> 369 | PASS / pass |
+| picorv32+macro s1 | 494 x 105 x 490 | 267 -> 151 (0.57x) | 49 -> 20 | 421 -> 450 (1.07x) | 731 -> 429 | PASS / pass |
+| picorv32+macro s2 | 490 x 105 x 495 | 295 -> 193 (0.65x) | 45 -> 30 | 399 -> 423 (1.06x) | 732 -> 378 | PASS / pass |
+| picorv32+macro s3 | 490 x 105 x 492 | 278 -> 156 (0.56x) | 42 -> 23 | 387 -> 430 (1.11x) | 731 -> 378 | PASS / pass |
+
+Phase-2 verdict: **go**. All six 8-layer runs pass the full bar with LVS; route time is 0.35-0.65x of
+the 2D run (limit 1.0x) and the hard pass fails fewer nets than in 2D on every seed. Footprint 0.13x,
+blocks 0.63-0.71x.
+
+The period is not part of the phase-2 rule, and it splits by design: SERV 0.49-0.61x, picorv32+macro
+1.06-1.11x (0.85-1.03x at 4 layers, section 5.3). At 8 layers the min-cut partition bounces
+picorv32's deepest path (the 65-hop carry chain) between layers: 5, 9 and 16 layer changes on seeds
+1-3, 72-204 levels of staircase, against 0-1 changes at 4 layers (`tools/route3d/deep_path.py`). See
+open question 2.
+
+**Odd N.** SERV at 3 layers, seed 1: full bar, LVS PASS, die 816 x 800, box 822 x 36 x 801, 1,481,733
+blocks, period 236 rt, route 140 s, 449 MB.
+
+**Layer order.** `best_order` against the order the recursive bisection leaves: total layer span of
+the nets -5% to -23% at 8 layers (picorv32+macro 2,258 -> 1,894, 2,351 -> 1,805, 2,361 -> 2,122; SERV
+1,043 -> 905, 1,160 -> 963, 1,402 -> 1,336), 0 to -15% at 4.
+
+**Ports.** Dealing the port bits of a column to the layers of their cells cuts the layers crossed by
+port nets by 20-42% (SERV 8 layers 6,310 -> 4,032; picorv32+macro 8 layers
+5,061 -> 3,145; SHA-256 4 layers 5,477 -> 3,156).
+
+Not done from the phase-2 list: `VIA_COST` in the slot annealer (the gpl flow does not anneal large
+designs), z as a gpl variable (the exhaustive order is exact for a given partition; the partition
+itself is still plain min-cut, see open question 2), pico_tdma8n_rf at N = 2 (superseded by section
+5.5).
+
+### 5.5 Macros inside the stack (`macros.stack`)
+
+**The floor.** A tier macro (register file, ROM) has its body under the logic and reaches the pin
+level through riser strips (docs/multi_macro.md). With every body under layer 0 the footprints must
+be disjoint, so the die of a macro-heavy design cannot go below (padded macro footprints) /
+`place.macro_pack` whatever N is: pico_tdma8n_rf (20 macros) is floored at 2.81M blocks^2 per layer
+at 4 layers, half of its 2D die.
+
+**Design: the same macro, 12 t higher.** A macro whose pins are on layer t >= 2 has its body in
+layer t - 1. No new geometry and no new MCHPRS proof: the blocks are the proven tier macro, only the
+y origin changes.
+
+- Layer t - 1 is closed to cells and to routes over the macro's whole footprint (levels pin - 16 to
+  pin - 5); in layer t only the riser strips are closed (pin - 4 to pin + 1), as for a macro under
+  the stack.
+- Two planes of macros: under the stack (pins on layer 0) and inside it (pins on layers 2 to N - 1).
+  Macros of one plane keep disjoint footprints (an inside macro's strips are on the levels of the
+  next layer's bodies); macros of different planes may overlap. Pin layer 1 is not used: its body
+  would be in layer 0, where the strips of the macros under the stack stand.
+- `placer::macro_layers` decides. `auto`: largest macro first, a macro moves inside while that makes
+  the die smaller, where die = max(utilisation closure with the inside bodies counted as mass,
+  floor of the plane under the stack, floor of the plane inside); `all` and `off` force it.
+  Needs 3 or more layers, a large design and tier macros only.
+- gpl: an inside macro is density over its whole padded footprint in layer t - 1 plus the strips
+  in layer t, ballast of that mass in the FM partition, and only macros of one plane are pushed
+  apart. Abacus closes rows per layer and keeps the same-plane rule.
+- Router: the body box is closed (`OccupancyGrid::bodies`). A body is a wall in its layer, so a
+  connection from above it to below it has to leave the footprint. A search window that meets a body
+  is widened to go round it (`SearchWindow::around_bodies`, the footprint + 24) and the connection is
+  routed through a guide and its tube whatever its length; without that 88 nets of pico_soc_rf
+  failed the hard pass and sink repair stalled.
+- DRC, LVS, STA, hold and the sign-off are unchanged: they read the routed blocks.
+
+**`auto` moves a macro inside only when it pays**: each macro must shrink the die by 2% and all of
+them together by 10% (`STACK_STEP_GAIN`, `STACK_MIN_GAIN` in `src/placer/mod.rs`). A body inside
+the stack costs routability and period, so a small gain is a loss. pico_soc_rf at 4 layers is the
+evidence: without the thresholds `auto` moved one of its two macros inside for a 0.7% smaller die,
+and the period on seeds 1-3 was 412 / 398 / 347 rt against 341 / 335 / 350 with both under the
+stack (same binary otherwise). With the thresholds it leaves both under the stack. Forced
+(`macros.stack: all`, seed 1) both bodies are inside: box 763 x 48 x 728 instead of 724 x 57 x 726,
+full bar, period 412 rt.
+
+**pico_tdma8n_rf (16,531 cells, 20 macros), 4 layers, gpl seed 1, `macros.stack: auto`**, final binary;
+the 2D column is the run of section 1:
+
+| | 2D | 4 layers, every body under the stack | 4 layers, `auto` |
+|---|---|---|---|
+| macros inside the stack | - | 0 of 20 | 5 of 20 (pin layers: 15 on layer 0, 2 on layer 2, 3 on layer 3) |
+| die per layer (blocks^2) | 2400 x 2400 | 2,805,620: the macro floor (not run) | 1296 x 1280 = 1,658,880 |
+| box | 2401 x 21 x 2398 | | 1302 x 57 x 1288 |
+| footprint | 5,757,598 | about 0.49x | 1,676,976 (**0.29x**) |
+| blocks | 7,708,710 | | 7,199,934 (0.93x) |
+| sign-off period (rt) | 546 | | 461 (0.84x); raw STA 419 |
+| peak RSS | 2.54 GB | | 1.66 GB (0.65x) |
+| route s | 1524 | | 922 (0.60x), with 8-10 flows side by side |
+| hard-pass failed -> after repair | | | 133 of 17,377 -> 0 |
+| sign-off | | | 0 HARD, 0 router / hold violations, 7870 / 7870 vectors, 0 of 7871 cycles differ at 555 rt, 0 burnouts, CHECK PASS |
+| LVS | | | PASS: 34,331 of 34,331 connections matched, 9.0 s |
+
+Verdict against the phase-4 threshold (footprint <= 0.35x at N = 4): **go**, 0.29x. The 2D macro floor
+is broken: the die is 41% under the floor of the plane under the stack.
+
+One seed. An earlier binary (the climb term on every connection, 6 macros inside) gave the same die
+and the full bar on the same seed with 190 hard-pass failures and a period of 587 rt, so the period
+of this design is not settled by one run; the footprint is.
+
+**What it costs, and what still limits it.**
+
+- A body is a wall one layer thick. Nets between the cells above it and the cells below it go round
+  the footprint, and gpl does not know that (open question 3). pico_soc_rf shows the cost when the
+  die does not shrink in exchange.
+- Two planes only. Pin layer 1 is unused (its bodies would stand in the strips of the macros under
+  the stack), and the macros inside the stack keep disjoint footprints whatever their pin layer (a
+  macro's strips are on the levels of the next layer's bodies). The die cannot go below the larger
+  of the two planes' floors; more planes need strips that pass a body, a new macro geometry.
+- Blocks barely fall (0.93x). The bodies do not change with N (the 15 under the stack alone are
+  1.41M blocks, the levels under the logic), and the rest shrinks less than on the designs
+  without bodies inside the stack; why was not analysed. The stack buys footprint (0.29x), memory
+  (0.65x) and route time here.
+- `auto` works on the die estimate only. It does not look at which macros talk to which cells; the
+  largest go inside first.
+
 ## 6. Open questions (a direction is needed)
 
-1. **Which metric leads?** (a) Footprint, blocks, memory and the period of wire-bound designs: the tier
-   stack, measured. (b) The period of logic-deep designs (picorv32): the cell pitch first (phase 3),
-   the stack second. (c) A like-for-like SERV against the public build: needs the register file out of
-   the flops and N >= 12. Recommended: (a) now and (b) right after phase 2, because the stack alone
-   leaves picorv32 at 395 rt with a zero-wire floor of 192.
-2. **How tall, and when?** (a) Make 4 tiers the opt-in for large designs once seeds 1-3 pass on four
-   designs. (b) 8 tiers with `route.y_confine` (works on SERV today; needs the second design and the
-   seeds). (c) Towards the balanced box (16-24 tiers): needs the per-tier clock and odd / larger N in
-   the partition. Recommended: (a), then (b); (c) only for a showcase.
-3. **Glass in routed vias?** (a) Never: staircases plus solid helices, no new vanilla risk. (b) Glass
-   risers for steep upward arcs after a vanilla-client test (Java only). (c) Top slabs too (one-way in
-   Bedrock as well, widens the palette). Recommended: (a); steep arcs are about 1% of all arcs and they
-   route today.
-4. **Macro-heavy designs** (the systolic-array line): the macros floor the die above 2 tiers. (a) Stack
-   macro bodies under tier 0 at several depths. (b) Make a macro tier an ordinary tier of the stack.
-   (c) Leave them 2D and accept the floor. Recommended: decide before phase 4; (b) fits the stack best
-   but changes the riser design. This decides whether the roadmap designs get the stack's gains at all.
-5. **Tier pitch**: at 4 tiers the five upper levels of each tier are 0.5-2.1% full. (a) Keep 12. (b) Try
-   8-10 (height and box volume -17..-33%, shorter vias) as a `place.tier_pitch` experiment in phase 4.
-   Recommended: (b), after phase 2, on SERV first.
+State on 2026-12-09. Questions 2 and 4 of the study are answered by sections 5.3 to 5.5 (4 and 8
+layers measured on seeds 1-3; macros are ordinary members of the stack).
+
+1. **Is the stack ready to be the recommended flow for large designs?** It stays opt-in here. (a) Keep
+   it opt-in and publish the numbers. (b) Recommend `place.layers: 4` for wire-bound and macro-floored
+   designs (SERV, SHA-256, the systolic-array line) and leave logic-deep CPUs in 2D until question 2
+   is done. (c) Make 4 layers the default for large designs. Recommended: (b). The footprint, block,
+   memory and route-time gains hold on every design and seed; the period gain is large on SERV,
+   10-15% on SHA-256 and within seed noise on the picorv32 designs.
+2. **The period of logic-deep designs.** picorv32+macro: about 2D at 4 layers, 10-13% worse at 8. The
+   min-cut partition bounces its 65-hop carry chain between layers (5 to 16 layer changes at 8
+   layers, 0 or 1 at 4; `tools/route3d/deep_path.py`), and each change is a 12-level staircase.
+   (a) Timing-aware partition: weight the nets of deep paths in FM so a chain stays on one layer
+   (days). (b) Phase 3, denser rows: the chain's own wire, independent of N (1-2 weeks). (c) Cap the
+   stack at 4 layers for such designs. Recommended: (a) first, it is small and decides whether 8
+   layers is usable for CPUs; then (b), which is the larger lever (zero-wire floor 192 rt against
+   395).
+3. **Macros inside the stack: the walls.** A body inside the stack blocks its whole footprint in one
+   layer, and the placer does not know: cells that talk to each other still land over and under the
+   same body, and their nets go round it (section 5.5: pico_soc_rf's period is 13% longer with one
+   body inside than with none). (a) Leave it: it routes, and `auto` only uses it where
+   the die shrinks by 10% or more. (b) Tell gpl: a wirelength term for nets that cross a body's layer
+   inside its footprint, so such cells move to the footprint's edge or to one side of the body.
+   (c) A second macro geometry with pins on both faces, or a flipped macro whose body sits on top of
+   the stack; needs a new generator and MCHPRS proofs. Recommended: (b).
+4. **Glass in routed vias?** Unchanged from the study: (a) never, (b) glass risers after a
+   vanilla-client test, (c) top slabs too. Recommended: (a); staircases route everything today and the
+   layer boundaries are 1-4% full.
+5. **Tier pitch**: at 4 layers the five upper levels of each layer are 0.5-2.1% full. (a) Keep 12.
+   (b) Try 8-10 (height and box volume -17..-33%, shorter vias) as a `place.tier_pitch` experiment.
+   The macro bodies inside the stack are 12 deep, so (b) also needs the macros to span two layers.
+   Recommended: (b) on designs without stacked macros first.
+6. **Two 2D runs of the reference farm failed** on the default path (same code as master): SERV seed 2
+   left 3 nets unrouted near the port row, SHA-256 seed 2 had 2 torch burnouts (section 5.3). They
+   are not stack questions, but the stacked runs of the same seeds passed, and the 2D flow's
+   seed-to-seed reliability is the baseline every ratio here is measured against.

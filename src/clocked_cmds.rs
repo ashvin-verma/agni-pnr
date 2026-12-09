@@ -168,7 +168,10 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
         let mc = sim::mc::McSim::load(&schem_path)?;
         return Ok(McPrep { nl, celllib, placement, routing, origin, mc, schem: schem_path });
     }
+    let t_pnr = std::time::Instant::now();
     let (placement, routing) = do_pnr(&nl, cli)?;
+    // legalisation + routing + repair, without sign-off
+    crate::run::metric("pnr_s", (t_pnr.elapsed().as_secs_f64() * 10.0).round() / 10.0);
     if let Some(dump) = crate::config::get().diag.dump_routes.clone() {
         crate::dump_routes(&dump, &nl, &placement, &routing)?;
     }

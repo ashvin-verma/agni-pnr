@@ -1,0 +1,16 @@
+# Stacked tiers (docs/routing_3d.md): each large design in 2D and at 4 tiers on the same gpl
+# seeds. `python tools/route3d/stack_table.py tmp/farm/stack/results.json` prints the ratios
+# against the 2D run of the same seed and the go / no-go thresholds.
+#   agni-pnr farm farm/stack.yaml [--bin B] [--jobs 6]
+# No baseline is recorded yet: `--update-baseline` on a run of the merged revision writes it.
+baseline: farm/baselines/stack.json
+seeds: [1, 2, 3]
+envelope: {period_pct: 5, wire_blocks_pct: 5, repeaters_pct: 5, wall_pct: 50, rss_pct: 25}
+configs:
+  - {name: 2d}
+  - {name: l4, sets: ["place.layers=4"]}
+designs:
+  - {name: serv, config: farm/designs/serv.yaml, peak_gb: 1.0}
+  - {name: picorv32_macro, config: farm/designs/picorv32_macro.yaml, peak_gb: 1.0}
+  - {name: pico_soc_rf, config: farm/designs/pico_soc_rf.yaml, peak_gb: 1.2}
+  - {name: sha256, config: farm/designs/sha256.yaml, peak_gb: 2}

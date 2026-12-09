@@ -15,10 +15,12 @@ Optimizer: Adam on cell centers, lambda grows until overflow < target.
 
 Stacked logic layers (problem "tiers": N, from `place-export` with
 `place.layers: N`): cells are first split between the layers by an
-area-balanced FM min-cut (tools/gpl/fm.py; N = 2, or a power of two up to 8 by
-recursive bisection: docs/routing_3d.md), then placed in one (x, z) die with
-one density map per layer; a driver->sink arc costs VIA_RT per layer crossed
-in placement STA. The output gets "tiers": {cell name: layer}.
+area-balanced FM min-cut (tools/gpl/fm.py; N = 2, or up to 8 by recursive
+bisection and a best layer order: docs/routing_3d.md), then placed in one
+(x, z) die with one density map per layer; a driver->sink arc costs VIA_RT per
+layer crossed in placement STA. The output gets "tiers": {cell name: layer}.
+A macro keeps the layer the problem names ("macro.layer", its pin layer); on
+layer t >= 1 its body fills the layer below (t - 1) over its whole footprint.
 """
 import argparse
 import json
@@ -347,17 +349,28 @@ def main():
     for i, ko in tier_keep.items():
         mass[i] = float(sum((r[2] - r[0] + 1 + sx) * (r[3] - r[1] + 1 + sz) for r in ko))
     tiers = int(P.get("tiers", 1))
-    if tiers > 2 and tiers & (tiers - 1):
-        raise SystemExit(f"gpl: {tiers} layers: 2 or a power of two (recursive bisection)")
+    # pin layer of every macro (place-export decides it: macros in the stack)
+    mac_layer = {i: int(c["macro"].get("layer", 0)) for i, c in enumerate(P["cells"]) if "macro" in c}
+    # a tier macro on layer t >= 1 has its body in layer t - 1 over its whole footprint:
+    # mass of that layer for the partition's balance and for its density map
+    body = {i: t - 1 for i, t in mac_layer.items() if t >= 1 and i in tier_keep}
+    body_mass = {i: float((w[i] + sx) * (d[i] + sz)) for i in body}
     if tiers >= 2:
         nets_c = [[ci for ci, _ in net["eps"] if ci >= 0] for net in P["nets"]]
-        fixed_t = {i: 0 for i, c in enumerate(P["cells"]) if "macro" in c}
+        fixed_t = dict(mac_layer)
         if tiers == 2:
             part = fm.partition(n, nets_c, mass.cpu().tolist(), fixed_t, tol=a.fm_tol, seed=a.seed,
                                 log=lambda m: print(m, flush=True))
         else:
-            part = fm.partition_k(n, nets_c, mass.cpu().tolist(), fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
-                                  log=lambda m: print(m, flush=True))
+            fm_mass = mass.cpu().tolist()
+            for j, i in enumerate(body):
+                fixed_t[n + j] = body[i]
+                fm_mass.append(body_mass[i])
+            part = fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
+                                  log=lambda m: print(m, flush=True))[:n]
+            if body:
+                print(f"[gpl] macros per pin layer: {[sum(1 for t in mac_layer.values() if t == l) for l in range(tiers)]}"
+                      f", {len(body)} bodies inside the stack", flush=True)
     else:
         part = [0] * n
     cell_tier = torch.tensor(part, dtype=torch.long, device=dev)
@@ -369,7 +382,7 @@ def main():
     bin_area = bins.bw * bins.bh
     # density particles: a cell bigger than a bin is split into a grid of
     # sub-masses over its padded footprint (one particle per standard cell)
-    pc_cell, pc_off, pc_mass = [], [], []
+    pc_cell, pc_off, pc_mass, pc_tier = [], [], [], []
     wl_, dl_, ml_ = w.cpu().tolist(), d.cpu().tolist(), mass.cpu().tolist()
     for i in range(n):
         if i in tier_keep:
@@ -384,6 +397,18 @@ def main():
                         pc_off.append((r[0] + (ix + 0.5) / kx * rw - wl_[i] / 2,
                                        r[1] + (iz + 0.5) / kz * rd - dl_[i] / 2))
                         pc_mass.append(rw * rd / (kx * kz))
+                        pc_tier.append(part[i])
+            if i in body:
+                # the body: the whole padded footprint, in the layer below the pins
+                rw, rd = wl_[i] + sx, dl_[i] + sz
+                kx = max(1, math.ceil(rw / bins.bw))
+                kz = max(1, math.ceil(rd / bins.bh))
+                for ix in range(kx):
+                    for iz in range(kz):
+                        pc_cell.append(i)
+                        pc_off.append(((ix + 0.5) / kx * rw - rw / 2, (iz + 0.5) / kz * rd - rd / 2))
+                        pc_mass.append(rw * rd / (kx * kz))
+                        pc_tier.append(body[i])
             continue
         kx = max(1, math.ceil((wl_[i] + sx) / bins.bw)) if P["cells"][i].get("macro") else 1
         kz = max(1, math.ceil((dl_[i] + sz) / bins.bh)) if P["cells"][i].get("macro") else 1
@@ -393,13 +418,14 @@ def main():
                 pc_off.append(((ix + 0.5) / kx * (wl_[i] + sx) - (wl_[i] + sx) / 2,
                                (iz + 0.5) / kz * (dl_[i] + sz) - (dl_[i] + sz) / 2))
                 pc_mass.append(ml_[i] / (kx * kz))
+                pc_tier.append(part[i])
     pc_cell = torch.tensor(pc_cell, dtype=torch.long, device=dev)
-    pc_tier = cell_tier[pc_cell]
+    pc_tier = torch.tensor(pc_tier, dtype=torch.long, device=dev)
     pc_sel = [pc_tier == t for t in range(tiers)]
     pc_off = torch.tensor(pc_off, dtype=torch.float32, device=dev)
     pc_mass = torch.tensor(pc_mass, dtype=torch.float32, device=dev)
     cap_mass = a.target_density * bin_area
-    total_mass = mass.sum()
+    total_mass = mass.sum() + sum(body_mass.values())
     util = float(total_mass / (W * Z))
     n_mov_pins = int(movable_pin.sum())
     pin_tier = torch.where(fixed, torch.zeros_like(cidx), cell_tier[cidx])
@@ -492,8 +518,10 @@ def main():
     # docs/multi_macro.md). Density only sees a tier macro's strips, so after
     # every step overlapping footprints are pushed apart along the shallower
     # axis (z with one extra row pitch for the legalizer's row snap). With
-    # 0-1 macros nothing changes.
+    # 0-1 macros nothing changes. Macros in the stack (pin layer >= 1) form a
+    # second plane: only macros of the same plane have to stay apart.
     all_mac = [i for i, c in enumerate(P["cells"]) if "macro" in c]
+    plane = [min(mac_layer.get(i, 0), 1) for i in all_mac]
     sep = None
     if len(all_mac) >= 2:
         sep_hw = [(wl_[i] + 2 * sx) / 2 for i in all_mac]  # 2 spacings: the legalizer clamps x >= sx
@@ -511,7 +539,7 @@ def main():
                 moved = False
                 for i in range(k):
                     for j in range(i + 1, k):
-                        if mob[i] + mob[j] == 0:
+                        if mob[i] + mob[j] == 0 or plane[i] != plane[j]:
                             continue
                         dx, dz = q[j][0] - q[i][0], q[j][1] - q[i][1]
                         ox = sep_hw[i] + sep_hw[j] - abs(dx)

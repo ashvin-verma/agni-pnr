@@ -36,6 +36,7 @@ pub fn export_problem(
     let mut idx_by_id = HashMap::new();
     let mut cells = Vec::with_capacity(netlist.cells.len());
     let mut cell_area: i64 = 0;
+    let mac_layers = macro_layers(netlist, celllib, sx, sz);
     for (i, c) in netlist.cells.iter().enumerate() {
         idx_by_id.insert(c.id, i);
         let def = cell_def_for(celllib, &c.cell_type);
@@ -64,6 +65,8 @@ pub fn export_problem(
                 // the riser strips and never snaps it to a die edge
                 cj["macro"]["tier"] = json!(m.tier);
                 cj["macro"]["keepout"] = json!(m.keepout);
+                // stacked layers: the layer of its pins (its body fills the layer below)
+                cj["macro"]["layer"] = json!(mac_layers.get(&c.id).copied().unwrap_or(0));
             }
         }
         cells.push(cj);
@@ -213,8 +216,10 @@ fn place_from_init_once(
             }
         })
         .collect();
+    // macros: the layer `macro_layers` plans (0 = body under the stack), as exported
+    let mac_layers = macro_layers(netlist, celllib, state.spacing_x, state.spacing_z);
     for &m in &macros {
-        state.tier[m] = 0;
+        state.tier[m] = mac_layers.get(&netlist.cells[m].id).copied().unwrap_or(0);
     }
     let rows = abacus_legalize(&mut state, &target, &macros, &keep)?;
     state.recompute_all_hpwl();
@@ -251,12 +256,97 @@ fn place_from_init_once(
     }
 
     placement.cell_positions = state.to_cell_position_map();
+    deal_port_layers(netlist, &mut placement);
     rebuild_probe_positions(
         netlist,
         &placement.cell_positions,
         &mut placement.probe_positions,
     );
     Ok(placement)
+}
+
+/// Stacked layers (3 or more): the port bits that share an x column of the
+/// port rows (one per layer, dealt by bit number in `place`) are dealt again
+/// so that each sits on the layer nearest the cells of its net. The columns,
+/// and so the die width and gpl's (x, z) terminals, do not change. Without
+/// this a port lands up to layers - 1 layers from its cells: a staircase of
+/// 12 levels per layer (docs/routing_3d.md).
+fn deal_port_layers(netlist: &Netlist, placement: &mut Placement) {
+    let n = tiers();
+    if n < 3 {
+        return;
+    }
+    let layer_of = |y: i32| (y / TIER_PITCH).max(0) as usize;
+    let nets: HashMap<crate::netlist::NetId, &crate::netlist::Net> = netlist.nets.iter().map(|x| (x.id, x)).collect();
+    // per port bit: cost of each layer = layers crossed to every cell of its net
+    let mut cols: HashMap<(i32, i32), Vec<(String, Vec<u64>)>> = HashMap::new();
+    for port in &netlist.ports {
+        let multi = port.net_ids.len() > 1;
+        for (bit, id) in port.net_ids.iter().enumerate() {
+            let name = if multi { format!("{}[{}]", port.name, bit) } else { port.name.clone() };
+            let Some(pos) = placement.port_positions.get(&name) else { continue };
+            let mut cost = vec![0u64; n];
+            if let Some(net) = nets.get(id) {
+                for (cid, _) in net.driver.iter().chain(net.sinks.iter()) {
+                    if let Some(c) = placement.cell_positions.get(cid) {
+                        let lc = layer_of(c.y);
+                        for (t, v) in cost.iter_mut().enumerate() {
+                            *v += lc.abs_diff(t) as u64;
+                        }
+                    }
+                }
+            }
+            cols.entry((pos.x, pos.z)).or_default().push((name, cost));
+        }
+    }
+    let (mut before, mut after, mut moved) = (0u64, 0u64, 0usize);
+    let mut keys: Vec<(i32, i32)> = cols.keys().copied().collect();
+    keys.sort_unstable();
+    for key in keys {
+        let mut col = cols.remove(&key).unwrap();
+        col.sort_by(|a, b| a.0.cmp(&b.0));
+        // the layers this column holds, in the order of its ports
+        let held: Vec<usize> = col.iter().map(|(nm, _)| layer_of(placement.port_positions[nm].y)).collect();
+        before += col.iter().zip(&held).map(|((_, c), &t)| c[t]).sum::<u64>();
+        // best assignment of the held layers to the ports: every order (at most 8!)
+        let k = col.len();
+        let mut perm: Vec<usize> = (0..k).collect();
+        let mut best = (u64::MAX, perm.clone());
+        let mut c = vec![0usize; k];
+        let cost_of = |perm: &[usize]| -> u64 { perm.iter().enumerate().map(|(i, &j)| col[i].1[held[j]]).sum() };
+        let first = cost_of(&perm);
+        best = if first < best.0 { (first, perm.clone()) } else { best };
+        // Heap's algorithm
+        let mut i = 0;
+        while i < k {
+            if c[i] < i {
+                if i % 2 == 0 {
+                    perm.swap(0, i);
+                } else {
+                    perm.swap(c[i], i);
+                }
+                let v = cost_of(&perm);
+                if v < best.0 {
+                    best = (v, perm.clone());
+                }
+                c[i] += 1;
+                i = 0;
+            } else {
+                c[i] = 0;
+                i += 1;
+            }
+        }
+        after += best.0;
+        for (i, (nm, _)) in col.drain(..).enumerate() {
+            let t = held[best.1[i]];
+            let p = placement.port_positions.get_mut(&nm).unwrap();
+            if layer_of(p.y) != t {
+                moved += 1;
+                p.y = t as i32 * TIER_PITCH;
+            }
+        }
+    }
+    log::info!("port layers: {} port bits moved within their columns, layers crossed to their cells {} -> {}", moved, before, after);
 }
 
 #[derive(Clone, Copy)]
@@ -304,8 +394,9 @@ fn abacus_legalize(
     if nrows == 0 {
         return Err(AreaTooSmall("placement area has no legal rows".into()).into());
     }
-    // stacked layers: row index r * tiers + t (the slot annealer's order);
-    // macros and their keep-out are on layer 0 only
+    // stacked layers: row index r * tiers + t (the slot annealer's order).
+    // A macro on layer t closes its riser strips in layer t and, for t >= 1
+    // (body inside the stack), its whole footprint in layer t - 1.
     let tiers = state.tiers;
     let cap = state.max_x + state.spacing_x; // last cell needs no trailing spacing
     let sx = state.spacing_x;
@@ -323,8 +414,10 @@ fn abacus_legalize(
     // (docs/multi_macro.md). Standard cells may still sit over any body.
     // The largest macro goes first; a macro that meets an earlier one moves
     // to the nearest free slot. With one macro this is the old rule exactly.
-    let mut blocked: Vec<Vec<(i32, i32)>> = vec![Vec::new(); nrows];
-    let mut placed: Vec<(i32, i32, i32, i32)> = Vec::new();
+    // Macros inside the stack (layer >= 1) are a second plane: only macros of
+    // the same plane have to stay apart (`macro_layers`).
+    let mut blocked: Vec<Vec<(i32, i32)>> = vec![Vec::new(); nrows * tiers];
+    let mut placed: Vec<(i32, i32, i32, i32, bool)> = Vec::new();
     let mut by_size: Vec<usize> = (0..macros.len()).collect();
     by_size.sort_by_key(|&mi| {
         let c = state.cells[macros[mi]];
@@ -342,10 +435,12 @@ fn abacus_legalize(
         if mz + c.depth > state.max_z || mx + c.width > state.max_x {
             return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
         }
+        let layer = usize::from(state.tier[m]);
+        let inside = layer >= 1;
         let clear = |x: i32, z: i32| {
-            placed
-                .iter()
-                .all(|&(ox, oz, ow, od)| !(x < ox + ow + sx && ox < x + c.width + sx && z < oz + od + sz && oz < z + c.depth + sz))
+            placed.iter().all(|&(ox, oz, ow, od, oin)| {
+                oin != inside || !(x < ox + ow + sx && ox < x + c.width + sx && z < oz + od + sz && oz < z + c.depth + sz)
+            })
         };
         let (mx, mz) = if clear(mx, mz) {
             (mx, mz)
@@ -353,9 +448,11 @@ fn abacus_legalize(
             // nearest free slot: x at the target, abutting an earlier macro
             // on either side, or at a die edge; any row
             let mut xs = vec![mx, sx, x_hi];
-            for &(ox, _, ow, _) in &placed {
-                xs.push(ox - c.width - sx);
-                xs.push(ox + ow + sx);
+            for &(ox, _, ow, _, oin) in &placed {
+                if oin == inside {
+                    xs.push(ox - c.width - sx);
+                    xs.push(ox + ow + sx);
+                }
             }
             xs.retain(|&x| (sx..=x_hi).contains(&x));
             xs.sort_unstable();
@@ -383,17 +480,24 @@ fn abacus_legalize(
             log::info!("placement-init: macro {} moved from ({}, {}) to ({}, {}), clear of the other macros", m, mx, mz, x, z);
             (x, z)
         };
-        placed.push((mx, mz, c.width, c.depth));
+        placed.push((mx, mz, c.width, c.depth, inside));
         state.positions[m] = (mx, mz);
-        for k in &keep[mi] {
-            let (x0, z0, x1, z1) = (mx + k[0], mz + k[1], mx + k[2] + 1, mz + k[3] + 1);
-            for (r, b) in blocked.iter_mut().enumerate() {
-                let rz = r as i32 * pitch;
-                if rz < z1 + sz && z0 - sz < rz + max_depth {
-                    // left cells need x + width + sx <= x0; right cells x >= x1 + sx
-                    b.push((x0, x1 + sx));
+        let whole = [[0, 0, c.width - 1, c.depth - 1]];
+        let mut close = |rects: &[[i32; 4]], t: usize| {
+            for k in rects {
+                let (x0, z0, x1, z1) = (mx + k[0], mz + k[1], mx + k[2] + 1, mz + k[3] + 1);
+                for r in 0..nrows {
+                    let rz = r as i32 * pitch;
+                    if rz < z1 + sz && z0 - sz < rz + max_depth {
+                        // left cells need x + width + sx <= x0; right cells x >= x1 + sx
+                        blocked[r * tiers + t].push((x0, x1 + sx));
+                    }
                 }
             }
+        };
+        close(&keep[mi], layer);
+        if inside {
+            close(&whole, layer - 1);
         }
         log::info!(
             "placement-init: macro {} fixed at ({}, {}), {}x{}, rows closed over {:?}",
@@ -407,7 +511,7 @@ fn abacus_legalize(
     let mut segs_of_row: Vec<Vec<usize>> = vec![Vec::new(); nrows * tiers];
     for r in 0..nrows {
         for t in 0..tiers {
-            let mut b = if t == 0 { blocked[r].clone() } else { Vec::new() };
+            let mut b = blocked[r * tiers + t].clone();
             b.sort();
             let mut lo = 0;
             for (a, e) in b.into_iter().chain(std::iter::once((cap, cap))) {
@@ -565,7 +669,9 @@ fn macros_clear(state: &PlacementState, macros: &[usize], keep: &[Vec<[i32; 4]>]
         for &b in &macros[k + 1..] {
             let ((ax, az), (bx, bz)) = (state.positions[a], state.positions[b]);
             let (ca, cb) = (state.cells[a], state.cells[b]);
-            if ax < bx + cb.width + state.spacing_x
+            // under the stack / inside it: two planes
+            if (state.tier[a] >= 1) == (state.tier[b] >= 1)
+                && ax < bx + cb.width + state.spacing_x
                 && bx < ax + ca.width + state.spacing_x
                 && az < bz + cb.depth + state.spacing_z
                 && bz < az + ca.depth + state.spacing_z
@@ -577,13 +683,22 @@ fn macros_clear(state: &PlacementState, macros: &[usize], keep: &[Vec<[i32; 4]>]
     }
     for (mi, &m) in macros.iter().enumerate() {
         let (mx, mz) = state.positions[m];
+        let ml = state.tier[m];
+        let whole = [[0, 0, state.cells[m].width - 1, state.cells[m].depth - 1]];
         for (i, &(x, z)) in state.positions.iter().enumerate() {
-            // stacked layers: the keep-out closes layer 0 only
-            if i == m || state.tier[i] != 0 {
+            // stacked layers: the keep-out closes the macro's own layer, and
+            // the whole footprint the layer below a macro inside the stack
+            let rects: &[[i32; 4]] = if i == m {
                 continue;
-            }
+            } else if state.tier[i] == ml {
+                &keep[mi]
+            } else if ml >= 1 && state.tier[i] == ml - 1 {
+                &whole
+            } else {
+                continue;
+            };
             let c = state.cells[i];
-            let hit = keep[mi].iter().any(|k| {
+            let hit = rects.iter().any(|k| {
                 let (x0, z0, x1, z1) = (mx + k[0], mz + k[1], mx + k[2] + 1, mz + k[3] + 1);
                 x < x1 + state.spacing_x && x0 < x + c.width + state.spacing_x
                     && z < z1 + state.spacing_z && z0 < z + c.depth + state.spacing_z

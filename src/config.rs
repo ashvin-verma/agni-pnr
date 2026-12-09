@@ -115,7 +115,7 @@ section!(
         init: Option<String> = None,
         /// slot-anneal temperature when refining `init` (`flow`)
         refine_temp: f64 = 0.0,
-        /// stacked logic layers: 1, 2, or (experimental, docs/routing_3d.md) 4 / 8. AGNI_3D
+        /// stacked logic layers: 1, 2, or (opt-in, docs/routing_3d.md) 3 to 8. AGNI_3D
         layers: u32 = 1,
         /// padded utilisation per layer for large designs; 0 = old 10/3 rule. AGNI_TARGET_UTIL
         target_util: f64 = 0.8,
@@ -145,6 +145,10 @@ section!(Macros {
     /// ROM words per row (log2) for every ROM, clamped to the shape; 0 = the
     /// 1-D layout; auto = the lowest estimated access (`rom::pick_mux`). AGNI_ROM_MUX
     rom_mux: Option<i32> = None,
+    /// stacked layers (3 or more): macros whose bodies go inside the stack instead of under
+    /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
+    /// off = none, all = every macro (docs/routing_3d.md)
+    stack: MacroStack = MacroStack::Auto,
 });
 
 section!(
@@ -154,8 +158,13 @@ section!(
         via_penalty: Option<u32> = None,
         bend_penalty: Option<u32> = None,
         /// stacked layers: a search window keeps to the layers of the connection's two ends
-        /// plus this many layers each side; unset = every level (docs/routing_3d.md)
+        /// plus this many layers each side; unset = 0 above 2 layers, else every level; a
+        /// value >= the layer count = every level (docs/routing_3d.md)
         y_confine: Option<u32> = None,
+        /// stacked layers: for a connection whose two ends are on different layers the A*
+        /// heuristic counts a level as a staircase step (one move + the via penalty);
+        /// unset = on above 2 layers (docs/routing_3d.md section 5.4)
+        climb_h: Option<bool> = None,
         /// strict own-cell contact rule; auto = large designs. AGNI_STRICT_HAZARD
         strict_hazard: Option<bool> = None,
         /// pin / source stub depth; auto = 2 large, 1 small. AGNI_PIN_STUB_DEPTH / AGNI_SRC_STUB_DEPTH
@@ -555,6 +564,7 @@ enum_kebab!(CellVariant { Std = "std", Cmp = "cmp" });
 enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
+enum_kebab!(MacroStack { Auto = "auto", Off = "off", All = "all" });
 enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
 enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
 enum_kebab!(ClockPort { Row = "row", Mid = "mid" });
@@ -868,8 +878,8 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         // 1 = 2D, 2 = two layers (docs/3d_two_layers.md); 4 and 8 are the
         // experimental stack of docs/routing_3d.md (gpl splits by recursive bisection)
-        if ![1, 2, 4, 8].contains(&self.place.layers) {
-            bail!("place.layers = {}: 1, 2, 4 or 8", self.place.layers);
+        if !(1..=8).contains(&self.place.layers) {
+            bail!("place.layers = {}: 1 to 8", self.place.layers);
         }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {

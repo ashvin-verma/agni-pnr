@@ -1,14 +1,17 @@
 """Area-balanced Fiduccia-Mattheyses bipartition for stacked logic layers.
 
-partition_k(n, nets, mass, fixed, k, ...) -> list of 0..k-1 per cell, k a power
-of two: recursive bisection, each pair of halves ordered so that the half with
-more nets to the layers above ends up on top (docs/routing_3d.md, phase 1).
+partition_k(n, nets, mass, fixed, k, ...) -> list of 0..k-1 per cell, any k >= 2:
+recursive bisection (floor(k / 2) layers against the rest, mass in that ratio),
+then the layers are put in the order with the least total layer span of the nets
+(every order is tried; layers holding fixed cells keep their place)
+(docs/routing_3d.md, phases 1 and 2).
 
-partition(n, nets, mass, fixed, tol, seed) -> list of 0/1 per cell
+partition(n, nets, mass, fixed, tol, seed, ratio) -> list of 0/1 per cell
   nets  : list of lists of cell indices (ports already dropped)
   mass  : padded footprint per cell (what the legalizer reserves)
-  fixed : dict cell -> layer (hard macros stay on layer 0)
-  tol   : allowed |mass0 - mass1| / total
+  fixed : dict cell -> layer (hard macros)
+  tol   : allowed imbalance / total
+  ratio : share of the mass that goes to side 0 (0.5 = halves)
 Cut = number of nets with cells on both layers. Huge nets (clock, resets)
 are cut whatever the split and are ignored.
 """
@@ -17,7 +20,7 @@ import random
 from collections import deque
 
 
-def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log=print):
+def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log=print, ratio=0.5):
     rng = random.Random(seed)
     nets = [list(dict.fromkeys(c)) for c in nets]
     nets = [c for c in nets if 2 <= len(c) <= max_net]
@@ -27,6 +30,10 @@ def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log
             cell_nets[c].append(ni)
     total = float(sum(mass))
     slack = tol * total
+
+    def imb(mm):
+        # |m0 - m1| at ratio 0.5; in general twice the distance from the target split
+        return abs(mm[0] * (1.0 - ratio) - mm[1] * ratio) * 2.0
 
     # initial split: BFS from a random cell over the net graph, so side 0 is
     # a connected blob of half the mass (much lower cut than random)
@@ -42,13 +49,13 @@ def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log
     order = list(range(n))
     rng.shuffle(order)
     for s in order:
-        if m0 >= total / 2:
+        if m0 >= total * ratio:
             break
         if seen[s]:
             continue
         q = deque([s])
         seen[s] = True
-        while q and m0 < total / 2:
+        while q and m0 < total * ratio:
             c = q.popleft()
             part[c] = 0
             m0 += mass[c]
@@ -121,7 +128,7 @@ def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log
                 nm = list(m)
                 nm[side] -= mass[c]
                 nm[1 - side] += mass[c]
-                if abs(nm[0] - nm[1]) <= slack or abs(nm[0] - nm[1]) < abs(m[0] - m[1]):
+                if imb(nm) <= slack or imb(nm) < imb(m):
                     cand.append((e[0], side, c))
             if not cand:
                 break
@@ -154,7 +161,7 @@ def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log
             m[f] -= mass[c]
             m[t] += mass[c]
             moves.append(c)
-            if run > best and abs(m[0] - m[1]) <= slack:
+            if run > best and imb(m) <= slack:
                 best, best_k = run, len(moves)
         # roll back past the best prefix
         for c in reversed(moves[best_k:]):
@@ -173,19 +180,50 @@ def partition(n, nets, mass, fixed, tol=0.02, seed=0, passes=12, max_net=64, log
     return part
 
 
-def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print):
-    """k layers (a power of two) by recursive bisection. `fixed` cells (hard
-    macros) stay on layer 0. Layer order: a group's two halves are swapped when
-    that puts more of their nets next to the groups already above / below."""
-    if k < 2 or k & (k - 1):
-        raise ValueError(f"layers = {k}: a power of two")
+def best_order(k, masks, pinned, log=print):
+    """Order of k layers with the least total span. masks: {bitmask of the layers a
+    net touches: number of such nets}. pinned: layers that keep their index.
+    Returns pos (old layer -> new layer). Every order of the free layers is tried
+    (k <= 8: at most 40,320)."""
+    import itertools
+
+    import numpy as np
+
+    free = [l for l in range(k) if l not in pinned]
+    items = [(m, c) for m, c in masks.items() if bin(m).count("1") >= 2 and c > 0]
+    if len(free) < 2 or not items:
+        return list(range(k))
+    perms = np.array(list(itertools.permutations(free)), dtype=np.int16)  # row: free[j] -> new index
+    pos = np.empty((len(perms), k), dtype=np.int16)
+    for l in pinned:
+        pos[:, l] = l
+    for j, l in enumerate(free):
+        pos[:, l] = perms[:, j]
+    cost = np.zeros(len(perms), dtype=np.int64)
+    for m, c in items:
+        bits = [l for l in range(k) if m >> l & 1]
+        sub = pos[:, bits]
+        cost += c * (sub.max(1) - sub.min(1)).astype(np.int64)
+    b = int(cost.argmin())
+    if cost[b] >= cost[0]:
+        b = 0  # the identity is the first permutation
+    log(f"[fm] layer order: total span {int(cost[0])} -> {int(cost[b])} (best of {len(perms)} orders), "
+        f"old -> new {[int(x) for x in pos[b]]}")
+    return [int(x) for x in pos[b]]
+
+
+def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print, order=True):
+    """k layers by recursive bisection: floor(kk / 2) layers against the rest, mass
+    in that ratio. `fixed` cells (hard macros) keep the layer they name. With
+    `order`, the layers are then put in the order with the least total span."""
+    if k < 2:
+        raise ValueError(f"layers = {k}")
     nets = [list(dict.fromkeys(c)) for c in nets]
     cell_nets = [[] for _ in range(n)]
     for ni, cs in enumerate(nets):
         if 2 <= len(cs) <= 64:
             for c in cs:
                 cell_nets[c].append(ni)
-    lo = [0] * n  # lowest layer of the cell's group so far
     layer = [0] * n
 
     def split(cells, base, kk):
@@ -193,37 +231,37 @@ def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print):
             for c in cells:
                 layer[c] = base
             return
+        h = kk // 2
         idx = {c: i for i, c in enumerate(cells)}
         sub = []
         for ni in sorted({ni for c in cells for ni in cell_nets[c]}):
             cs = [idx[c] for c in nets[ni] if c in idx]
             if len(cs) >= 2:
                 sub.append(cs)
-        fx = {idx[c]: 0 for c in fixed if c in idx}
-        part = partition(len(cells), sub, [mass[c] for c in cells], fx, tol=tol, seed=seed + base, log=log)
-        # nets of each half to cells of groups above (lo >= base + kk) and below (lo < base)
-        up, down = [0, 0], [0, 0]
-        for c in cells:
-            for ni in cell_nets[c]:
-                for d in nets[ni]:
-                    if d not in idx:
-                        if lo[d] >= base + kk:
-                            up[part[idx[c]]] += 1
-                        elif lo[d] < base:
-                            down[part[idx[c]]] += 1
-        if not fx and up[0] + down[1] > up[1] + down[0]:
-            part = [1 - p for p in part]
-            log(f"[fm] layers {base}..{base + kk - 1}: halves swapped (up {up}, down {down})")
-        h = kk // 2
-        halves = ([c for c in cells if part[idx[c]] == 0], [c for c in cells if part[idx[c]] == 1])
-        for c in halves[1]:
-            lo[c] = base + h
-        split(halves[0], base, h)
-        split(halves[1], base + h, h)
+        fx = {idx[c]: (0 if fixed[c] < base + h else 1) for c in fixed if c in idx}
+        part = partition(len(cells), sub, [mass[c] for c in cells], fx, tol=tol, seed=seed + base, log=log,
+                         ratio=h / kk)
+        split([c for c in cells if part[idx[c]] == 0], base, h)
+        split([c for c in cells if part[idx[c]] == 1], base + h, kk - h)
 
     split(list(range(n)), 0, k)
-    cut = sum(1 for cs in nets if 2 <= len(cs) <= 64 and len({layer[c] for c in cs}) > 1)
-    span = sum(max(layer[c] for c in cs) - min(layer[c] for c in cs) for cs in nets if 2 <= len(cs) <= 64)
+
+    def stats():
+        cut = sum(1 for cs in nets if 2 <= len(cs) <= 64 and len({layer[c] for c in cs}) > 1)
+        span = sum(max(layer[c] for c in cs) - min(layer[c] for c in cs) for cs in nets if 2 <= len(cs) <= 64)
+        return cut, span
+
+    if order and k > 2:
+        masks = {}
+        for cs in nets:
+            if 2 <= len(cs) <= 64:
+                m = 0
+                for c in cs:
+                    m |= 1 << layer[c]
+                masks[m] = masks.get(m, 0) + 1
+        pos = best_order(k, masks, {fixed[c] for c in fixed}, log=log)
+        layer = [pos[l] for l in layer]
+    cut, span = stats()
     m = [0.0] * k
     for c in range(n):
         m[layer[c]] += mass[c]
