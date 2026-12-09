@@ -299,15 +299,17 @@ def main():
                     help="stacked layers: allowed padded-mass imbalance between layers")
     ap.add_argument("--wall-w", type=float, default=0.0,
                     help="stacked layers with macro bodies inside the stack: weight of the detour of every "
-                         "connection that has to leave a body's footprint to change layer (1 = a block of "
-                         "detour counts as a block of wire; also added to placement STA and to the critical "
-                         "arcs at --timing-w). 0 = off: bodies are density only (tools/gpl/walls.py)")
+                         "connection that has to leave a body's footprint to change layer, or to go round a "
+                         "body in the body's own layer (1 = a block of detour counts as a block of wire; also "
+                         "added to placement STA and to the critical arcs at --timing-w). 0 = off: bodies are "
+                         "density only (tools/gpl/walls.py)")
     ap.add_argument("--wall-margin", type=float, default=8.0,
                     help="--wall-w: a connection counts as inside a footprint until it reaches this far out of it")
-    ap.add_argument("--wall-fm", type=int, default=1,
+    ap.add_argument("--wall-fm", type=int, default=0,
                     help="--wall-w: 1 = the layer partition pulls a net cut by an earlier split to adjacent layers "
                          "(terminal propagation), so fewer nets skip a layer and can have a body between their ends; "
-                         "0 = the partition is the one without --wall-w")
+                         "0 (default) = the partition is the one without --wall-w. Measured, no gain "
+                         "(docs/routing_3d.md 5.6)")
     ap.add_argument("--wall-start-it", type=int, default=100,
                     help="--wall-w: first iteration with the term (the first placement STA is at 100)")
     ap.add_argument("--macro-place", choices=["sa", "push"], default="push",
