@@ -20,7 +20,7 @@
 //! the transaction itself routed.
 use super::*;
 use par::JournalGrid;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 /// Unused soft penalty value: `SoftGrid` prices crossings itself, but the
@@ -873,56 +873,56 @@ struct SinkLog {
     last: Option<Reject>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run(
+/// Counters of the repair stage, over every round of the tiers.
+struct Stats {
+    start: Instant,
+    pops0: u64,
+    logs: HashMap<Pos3, SinkLog>,
+    rejects: BTreeMap<&'static str, usize>,
+    accepted: usize,
+    ripped_ok: usize,
+    verified: usize,
+    /// passes run so far (the log numbers them through the rounds)
+    pass: usize,
+}
+
+/// (failed nets, failed sinks)
+fn count_failed(
+    nets: &[NetEndpoints],
+    routes: &HashMap<NetId, Vec<RoutedPath>>,
+    fully_routed: &[bool],
+) -> (usize, usize) {
+    let failed: Vec<usize> = (0..nets.len()).filter(|&i| !fully_routed[i]).collect();
+    (failed.len(), failed.iter().map(|&i| missing_sinks(&nets[i], routes).len()).sum())
+}
+
+/// One round of the tiers: passes over the failed sinks, a tier up whenever a
+/// whole pass recovers nothing.
+fn tiers(
+    cx: &Ctx,
     grid: &mut OccupancyGrid,
     astar: &mut AstarScratch,
-    nets: &[NetEndpoints],
-    index_by_net: &HashMap<NetId, usize>,
-    ports: &HashSet<Pos3>,
-    config: &RouterConfig,
     routes: &mut HashMap<NetId, Vec<RoutedPath>>,
     fully_routed: &mut [bool],
-    bounded: bool,
+    st: &mut Stats,
 ) {
-    let cfg = Cfg::from_env();
-    let mut frozen = grid.frozen.clone();
-    let hard_frozen = frozen.clone();
-    frozen.extend(routes.iter().filter_map(|(n, ps)| {
-        (ps.iter().map(|p| p.cells.len()).sum::<usize>() > cfg.freeze).then_some(*n)
-    }));
-    let core = pin_core(grid, nets, ports);
-    let cx = Ctx { nets, index_by_net, ports, config, cfg, frozen, hard_frozen, core, bounded };
-    let start = Instant::now();
-    let stage_pops0 = search_pops();
-    let count = |routes: &HashMap<NetId, Vec<RoutedPath>>, fr: &[bool]| -> (usize, usize) {
-        let failed: Vec<usize> = (0..nets.len()).filter(|&i| !fr[i]).collect();
-        (failed.len(), failed.iter().map(|&i| missing_sinks(&nets[i], routes).len()).sum())
-    };
-    let before = count(routes, fully_routed);
-    log::info!(
-        "sink repair: {} failed nets, {} failed sinks, {} frozen nets (> {} cells)",
-        before.0,
-        before.1,
-        cx.frozen.len(),
-        cx.cfg.freeze
-    );
-    let mut logs: HashMap<Pos3, SinkLog> = HashMap::new();
-    let mut rejects: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let (mut accepted, mut ripped_ok, mut verified) = (0usize, 0usize, 0usize);
+    let nets = cx.nets;
+    let first_round = st.pass == 0;
     // costs learnt from failed attempts, per failed sink
     let mut hists: HashMap<Pos3, HashMap<NetId, u32>> = HashMap::new();
     let mut tier_i = 0usize;
-    'stage: for pass in 0..cx.cfg.passes {
+    'stage: for _ in 0..cx.cfg.passes {
+        let pass = st.pass;
+        st.pass += 1;
         let tier = &TIERS[tier_i];
-        let accepted_before = accepted;
+        let accepted_before = st.accepted;
         for ni in 0..nets.len() {
             if fully_routed[ni] {
                 continue;
             }
             for sink in missing_sinks(&nets[ni], routes) {
                 let hist = hists.entry(sink.0).or_default();
-                let slog = logs.entry(sink.0).or_default();
+                let slog = st.logs.entry(sink.0).or_default();
                 let sink_pops0 = search_pops();
                 for _ in 0..cx.cfg.tries {
                     let left =
@@ -933,10 +933,10 @@ pub(super) fn run(
                     slog.tries += 1;
                     let h0 = cx.cfg.verify.then(|| state_hash(grid, routes));
                     let mut t = Txn::new(grid, routes);
-                    let r = attempt(&cx, &mut t, astar, ni, sink, hist, tier, left);
+                    let r = attempt(cx, &mut t, astar, ni, sink, hist, tier, left);
                     let Err(why) = r else {
-                        ripped_ok += t.ripped;
-                        accepted += 1;
+                        st.ripped_ok += t.ripped;
+                        st.accepted += 1;
                         log::info!(
                             "repair OK pass {} tier {} net {} sink {:?}: {} branches ripped, {:.1}s",
                             pass,
@@ -944,7 +944,7 @@ pub(super) fn run(
                             nets[ni].net_id,
                             sink.0,
                             t.ripped,
-                            start.elapsed().as_secs_f64()
+                            st.start.elapsed().as_secs_f64()
                         );
                         if stack_audit_on() {
                             let mut touched: Vec<NetId> = t.saved.keys().copied().collect();
@@ -960,7 +960,7 @@ pub(super) fn run(
                     t.rollback();
                     if let Some(h0) = h0 {
                         assert_eq!(h0, state_hash(grid, routes), "sink repair: inexact restore");
-                        verified += 1;
+                        st.verified += 1;
                     }
                     log::debug!(
                         "repair reject tier {} net {} sink {:?}: {:?}",
@@ -969,7 +969,7 @@ pub(super) fn run(
                         sink.0,
                         why
                     );
-                    *rejects.entry(why.label()).or_default() += 1;
+                    *st.rejects.entry(why.label()).or_default() += 1;
                     let stop = matches!(why, Reject::NoSoftPath);
                     // steer the next try away from what did not work
                     match &why {
@@ -985,7 +985,7 @@ pub(super) fn run(
                         break;
                     }
                 }
-                if search_pops() - stage_pops0 >= cx.cfg.stage_pops {
+                if search_pops() - st.pops0 >= cx.cfg.stage_pops {
                     fully_routed[ni] = missing_sinks(&nets[ni], routes).is_empty();
                     log::info!("sink repair: stage pop budget reached");
                     break 'stage;
@@ -997,35 +997,243 @@ pub(super) fn run(
             "sink repair pass {} (tier {}): {} accepted so far, {} M pops, {:.0}s",
             pass,
             tier_i,
-            accepted,
-            (search_pops() - stage_pops0) / 1_000_000,
-            start.elapsed().as_secs_f64()
+            st.accepted,
+            (search_pops() - st.pops0) / 1_000_000,
+            st.start.elapsed().as_secs_f64()
         );
         if fully_routed.iter().all(|&f| f) {
             break;
         }
-        if accepted == accepted_before {
+        if st.accepted == accepted_before {
             if tier_i >= cx.cfg.max_tier.min(TIERS.len() - 1) {
                 break;
             }
-            if tier_i == 0 {
-                report_left(&cx, grid, astar, routes, fully_routed, &logs);
+            if tier_i == 0 && first_round {
+                report_left(cx, grid, astar, routes, fully_routed, &st.logs);
             }
             tier_i += 1;
             hists.clear();
         }
     }
-    let after = count(routes, fully_routed);
+}
+
+/// The cells of `path` that are through traffic in `strip`: strip cells out of
+/// reach of both ends of the branch (what a search with the strip set pays for).
+fn through_cells(strip: Strip, path: &RoutedPath) -> impl Iterator<Item = Pos3> + '_ {
+    let (a, b) = (path.cells[0], path.cells[path.cells.len() - 1]);
+    let cx = StripCtx { s: strip, xa: a.x, xb: b.x };
+    path.cells.iter().copied().filter(move |c| cx.extra(*c) > 0)
+}
+
+/// Strip evacuation (`route.strip.repair_cost`; see `Strip`). The tiers move one
+/// sink at a time and every victim must come back in the same transaction; a
+/// pad walled in by the long runs of other pads' nets has no such move, because
+/// each of those nets comes back through the strip and walls in the next pad.
+/// Here every branch with through traffic in the strip is ripped at once (with
+/// the later branches of its net that hang off it), the strip is priced, and the
+/// sinks are routed again under the hard rules: the failed ones first, then the
+/// ripped ones in routing order. Sinks that do not come back are left to the
+/// next round of the tiers. Returns (branches ripped, sinks routed, sinks left).
+fn evacuate(
+    cx: &Ctx,
+    grid: &mut OccupancyGrid,
+    astar: &mut AstarScratch,
+    routes: &mut HashMap<NetId, Vec<RoutedPath>>,
+    fully_routed: &mut [bool],
+    strip: Strip,
+) -> (usize, usize, usize) {
+    grid.strip = Some(strip);
+    let nets = cx.nets;
+    let mut work: Vec<(usize, (Pos3, i32))> = Vec::new();
+    for (ni, ne) in nets.iter().enumerate() {
+        if !fully_routed[ni] {
+            work.extend(missing_sinks(ne, routes).into_iter().map(|s| (ni, s)));
+        }
+    }
+    let mut t = Txn::new(grid, routes);
+    let mut ripped = 0usize;
+    for (ni, ne) in nets.iter().enumerate() {
+        if cx.hard_frozen.contains(&ne.net_id) {
+            continue;
+        }
+        let through: HashSet<Pos3> =
+            t.paths(ne.net_id).iter().flat_map(|p| through_cells(strip, p)).collect();
+        if through.is_empty() {
+            continue;
+        }
+        let idxs = rip_closure(t.paths(ne.net_id), &through);
+        ripped += idxs.len();
+        work.extend(t.rip(cx, ne, &idxs).into_iter().map(|s| (ni, s)));
+    }
+    let mut trees: HashMap<NetId, Tree> = HashMap::new();
+    let (mut ok, mut left) = (0usize, 0usize);
+    let touched: BTreeSet<usize> = work.iter().map(|w| w.0).collect();
+    for (ni, (s, smin)) in work {
+        let ne = &nets[ni];
+        let net = ne.net_id;
+        let tree = trees.remove(&net).unwrap_or_else(|| Tree::build(t.j.g, ne, t.paths(net)));
+        let sealed = cx.bounded && sink_pocket_sealed(&mut t.j, astar, net, s);
+        let found = (!sealed)
+            .then(|| {
+                route_net_astar(
+                    &mut t.j, astar, net, &tree.seeds, &tree.strength_at, &tree.reps, s, smin,
+                    cx.config, None, cx.bounded,
+                )
+            })
+            .flatten();
+        match found {
+            Some((p, _)) => {
+                ok += 1;
+                trees.insert(net, t.commit(ne, p, smin, tree, true));
+            }
+            None => {
+                left += 1;
+                trees.insert(net, tree);
+            }
+        }
+    }
+    drop(t);
+    for ni in touched {
+        fully_routed[ni] = missing_sinks(&nets[ni], routes).is_empty();
+    }
+    (ripped, ok, left)
+}
+
+/// Run-length copy of the grid words (mostly zero) + the route store: the state
+/// the repair stage changes, to undo a round that did not help.
+struct Snapshot {
+    cells: Vec<(u32, u32)>,
+    routes: HashMap<NetId, Vec<RoutedPath>>,
+    fully_routed: Vec<bool>,
+}
+
+impl Snapshot {
+    fn take(grid: &OccupancyGrid, routes: &HashMap<NetId, Vec<RoutedPath>>, fully_routed: &[bool]) -> Self {
+        let mut cells: Vec<(u32, u32)> = Vec::new();
+        for &w in &grid.cells {
+            match cells.last_mut() {
+                Some((v, n)) if *v == w && *n < u32::MAX => *n += 1,
+                _ => cells.push((w, 1)),
+            }
+        }
+        Self { cells, routes: routes.clone(), fully_routed: fully_routed.to_vec() }
+    }
+
+    fn restore(self, grid: &mut OccupancyGrid, routes: &mut HashMap<NetId, Vec<RoutedPath>>, fully_routed: &mut [bool]) {
+        let mut i = 0usize;
+        for (w, n) in self.cells {
+            grid.cells[i..i + n as usize].fill(w);
+            i += n as usize;
+        }
+        *routes = self.routes;
+        fully_routed.copy_from_slice(&self.fully_routed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run(
+    grid: &mut OccupancyGrid,
+    astar: &mut AstarScratch,
+    nets: &[NetEndpoints],
+    index_by_net: &HashMap<NetId, usize>,
+    ports: &HashSet<Pos3>,
+    config: &RouterConfig,
+    routes: &mut HashMap<NetId, Vec<RoutedPath>>,
+    fully_routed: &mut [bool],
+    bounded: bool,
+    // `diag.repair_ckpt`: (file, fingerprint of the run)
+    ckpt: Option<(&str, &str)>,
+) {
+    let cfg = Cfg::from_env();
+    let mut frozen = grid.frozen.clone();
+    let hard_frozen = frozen.clone();
+    frozen.extend(routes.iter().filter_map(|(n, ps)| {
+        (ps.iter().map(|p| p.cells.len()).sum::<usize>() > cfg.freeze).then_some(*n)
+    }));
+    let core = pin_core(grid, nets, ports);
+    let cx = Ctx { nets, index_by_net, ports, config, cfg, frozen, hard_frozen, core, bounded };
+    let mut st = Stats {
+        start: Instant::now(),
+        pops0: search_pops(),
+        logs: HashMap::new(),
+        rejects: BTreeMap::new(),
+        accepted: 0,
+        ripped_ok: 0,
+        verified: 0,
+        pass: 0,
+    };
+    let before = count_failed(nets, routes, fully_routed);
+    log::info!(
+        "sink repair: {} failed nets, {} failed sinks, {} frozen nets (> {} cells)",
+        before.0,
+        before.1,
+        cx.frozen.len(),
+        cx.cfg.freeze
+    );
+    let loaded = ckpt.filter(|(path, _)| std::path::Path::new(path).exists()).map(|(path, fp)| {
+        let mut fr = fully_routed.to_vec();
+        match ckpt::load(path, fp, grid, routes, &mut fr, &mut VecDeque::new()) {
+            Ok(_) => log::info!("loaded sink-repair checkpoint {} (the first round of the tiers is skipped)", path),
+            Err(e) => panic!("diag.repair_ckpt: {}", e),
+        }
+        fully_routed.copy_from_slice(&fr);
+        st.pass = 1;
+    });
+    if loaded.is_none() {
+        tiers(&cx, grid, astar, routes, fully_routed, &mut st);
+        if let Some((path, fp)) = ckpt.filter(|_| !fully_routed.iter().all(|&f| f)) {
+            match ckpt::save(path, fp, grid, routes, fully_routed, &VecDeque::new(), 0) {
+                Ok(n) => log::info!("saved sink-repair checkpoint {} ({} bytes)", path, n),
+                Err(e) => log::warn!("diag.repair_ckpt: {}", e),
+            }
+        }
+    }
+    // strip evacuation: only when the tiers leave a pad or a first-row pin
+    // unrouted, so a design the tiers close is routed exactly as before
+    let sc = &crate::config::get().route.strip;
+    let mid = count_failed(nets, routes, fully_routed);
+    let stuck_in_strip = |z_end: i32| {
+        nets.iter().zip(fully_routed.iter()).any(|(ne, ok)| {
+            !*ok && missing_sinks(ne, routes).iter().any(|(s, _)| s.z <= z_end)
+        })
+    };
+    let zone = grid
+        .strip_z
+        .filter(|z| sc.repair_cost > 0 && grid.strip.is_none() && mid.1 > 0 && stuck_in_strip(*z));
+    if let Some(z_end) = zone {
+        let strip = Strip { z_end, reach: sc.reach, cost: sc.repair_cost };
+        let snap = Snapshot::take(grid, routes, fully_routed);
+        let t0 = Instant::now();
+        let (ripped, ok, left) = evacuate(&cx, grid, astar, routes, fully_routed, strip);
+        log::info!(
+            "strip evacuation (z < {}, reach {}, cost {}): {} failed sinks; {} branches with through traffic ripped, {} sinks routed again, {} left to the tiers, {:.1}s",
+            z_end, strip.reach, strip.cost, mid.1, ripped, ok, left, t0.elapsed().as_secs_f64()
+        );
+        tiers(&cx, grid, astar, routes, fully_routed, &mut st);
+        let now = count_failed(nets, routes, fully_routed);
+        crate::run::metric("strip_evacuated", ripped);
+        if now.1 < mid.1 {
+            log::info!("strip evacuation: failed sinks {} -> {}, kept", mid.1, now.1);
+        } else {
+            log::info!(
+                "strip evacuation: failed sinks {} -> {}, no gain: the routing before it is restored",
+                mid.1, now.1
+            );
+            snap.restore(grid, routes, fully_routed);
+            grid.strip = None;
+        }
+    }
+    let after = count_failed(nets, routes, fully_routed);
     log::info!(
         "sink repair: failed nets {} -> {}, failed sinks {} -> {}; {} accepted ({} branches ripped and re-routed), rejected {:?}, {} restores verified, {:.1}s",
-        before.0, after.0, before.1, after.1, accepted, ripped_ok, rejects, verified,
-        start.elapsed().as_secs_f64()
+        before.0, after.0, before.1, after.1, st.accepted, st.ripped_ok, st.rejects, st.verified,
+        st.start.elapsed().as_secs_f64()
     );
     let sh = state_hash(grid, routes);
     log::info!("route state hash {:016x}", sh);
     crate::run::metric("route_state_hash", format!("{:016x}", sh));
     crate::run::metric("repair_failed_before", before.0);
-    report_left(&cx, grid, astar, routes, fully_routed, &logs);
+    report_left(&cx, grid, astar, routes, fully_routed, &st.logs);
 }
 
 /// Path length (cells) from the driver along the routed tree.
@@ -1109,6 +1317,7 @@ fn net_arrivals(net: NetId, paths: &[RoutedPath]) -> HashMap<Pos3, i32> {
         violations: Vec::new(),
         analog: Vec::new(),
         cell_pad: Default::default(),
+        filters: Default::default(),
     };
     crate::sim::clocked::net_cell_arrivals(&rt).remove(&net).unwrap_or_default()
 }
@@ -1558,5 +1767,121 @@ mod tests {
         assert_eq!(rip_closure(&paths, &HashSet::from([p(1, 1)])), vec![2, 3]);
         assert_eq!(rip_closure(&paths, &HashSet::from([p(3, 0)])), vec![1]);
         assert_eq!(rip_closure(&paths, &HashSet::from([p(2, 0)])), vec![0, 1, 2, 3]);
+    }
+
+    /// A port strip (z < 10) in 1-wide tunnels at y=0. Net 1 has both ends
+    /// south of the strip, 26 columns apart: its short way is the strip tunnel
+    /// (z=6), its long way goes round the south (z=20). Net 2 is a pad at
+    /// (15, 2) whose only way to its pin at (15, 14) crosses the strip tunnel.
+    fn strip_world() -> World {
+        let mut grid = OccupancyGrid::new(GridBounds::new(0, 30, 0, 30, 4));
+        for i in 0..grid.len() {
+            grid.set_occ(i, CELL_BLOCKER);
+        }
+        let mut carve = |x0: i32, x1: i32, z0: i32, z1: i32| {
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    for y in [-1, 0] {
+                        let i = grid.index(Pos3::new(x, y, z)).unwrap();
+                        grid.set_occ(i, 0);
+                    }
+                }
+            }
+        };
+        carve(2, 28, 6, 6);
+        carve(2, 2, 6, 20);
+        carve(28, 28, 6, 20);
+        carve(2, 28, 20, 20);
+        carve(15, 15, 2, 14);
+        let ne = |net_id, a: Pos3, b: Pos3| NetEndpoints {
+            net_id,
+            source: a,
+            source_strength: 14,
+            sinks: vec![(b, 1)],
+            half_perimeter: (a.x - b.x).abs() + (a.z - b.z).abs(),
+        };
+        let nets = vec![
+            ne(1, Pos3::new(2, 0, 12), Pos3::new(28, 0, 12)),
+            ne(2, Pos3::new(15, 0, 2), Pos3::new(15, 0, 14)),
+        ];
+        let ports = HashSet::new();
+        for n in &nets {
+            claim_pin_access(&mut grid, n, &ports);
+        }
+        World { grid, index: HashMap::from([(1, 0), (2, 1)]), nets, ports, routes: HashMap::new() }
+    }
+
+    const STRIP: Strip = Strip { z_end: 10, reach: 4, cost: 4 };
+
+    fn in_strip(w: &World, net: NetId) -> usize {
+        w.routes[&net].iter().flat_map(|p| p.cells.iter()).filter(|c| c.z < STRIP.z_end).count()
+    }
+
+    /// Through traffic pays for the strip; a connection with an end near by does not.
+    #[test]
+    fn strip_cost_sends_through_traffic_round() {
+        let cfg = RouterConfig::default();
+        // without the cost: the short way, through the strip
+        let mut w = strip_world();
+        let mut astar = AstarScratch::new(w.grid.len());
+        assert!(route_net(&mut w.grid, &mut astar, &w.nets[0], &cfg, &mut w.routes, None, false).0);
+        assert_eq!(in_strip(&w, 1), 4 + 25 + 4, "the strip tunnel");
+        let through: Vec<Pos3> = through_cells(STRIP, &w.routes[&1][0]).collect();
+        assert!(through.iter().all(|c| c.z == 6 && (7..=23).contains(&c.x)) && through.len() == 17, "{through:?}");
+
+        // with it: 17 cells x 4 more than the 4 extra cells of the way round
+        let mut w = strip_world();
+        w.grid.strip = Some(STRIP);
+        assert!(route_net(&mut w.grid, &mut astar, &w.nets[0], &cfg, &mut w.routes, None, false).0);
+        assert_eq!(in_strip(&w, 1), 0, "the way round");
+        // the pad's own net is local to its column: the strip costs it nothing
+        assert!(route_net(&mut w.grid, &mut astar, &w.nets[1], &cfg, &mut w.routes, None, false).0);
+        assert_eq!(in_strip(&w, 2), 8);
+        assert_eq!(through_cells(STRIP, &w.routes[&2][0]).count(), 0);
+        assert!(validate_routes(&w.grid, &w.routes).is_empty());
+    }
+
+    /// Strip evacuation: the walled-in pad is routed first, the through net
+    /// comes back outside the strip; a snapshot puts the old routing back.
+    #[test]
+    fn strip_evacuation_frees_a_pad() {
+        let mut w = strip_world();
+        let config = RouterConfig::default();
+        let mut astar = AstarScratch::new(w.grid.len());
+        assert!(route_net(&mut w.grid, &mut astar, &w.nets[0], &config, &mut w.routes, None, false).0);
+        assert!(!route_net(&mut w.grid, &mut astar, &w.nets[1], &config, &mut w.routes, None, false).0);
+        let mut fully = vec![true, false];
+        let snap = Snapshot::take(&w.grid, &w.routes, &fully);
+        let before = (w.grid.cells.clone(), in_strip(&w, 1));
+        let cx = Ctx {
+            nets: &w.nets,
+            index_by_net: &w.index,
+            ports: &w.ports,
+            config: &config,
+            cfg: cfg(),
+            frozen: HashSet::new(),
+            hard_frozen: HashSet::new(),
+            core: HashSet::new(),
+            bounded: false,
+        };
+        let (ripped, ok, left) = evacuate(&cx, &mut w.grid, &mut astar, &mut w.routes, &mut fully, STRIP);
+        assert_eq!((ripped, ok, left), (1, 2, 0));
+        assert_eq!(fully, vec![true, true]);
+        for n in &w.nets {
+            assert!(missing_sinks(n, &w.routes).is_empty(), "net {}", n.net_id);
+        }
+        assert_eq!(in_strip(&w, 1), 0, "net 1 left the strip");
+        let v = validate_routes(&w.grid, &w.routes);
+        assert!(v.is_empty(), "{v:?}");
+        // every wire cell belongs to a stored path (nothing stale from the rip)
+        let live: HashSet<Pos3> = w.routes.values().flatten().flat_map(|p| p.cells.clone()).collect();
+        for i in 0..w.grid.len() {
+            assert_eq!(w.grid.is_wire(i), live.contains(&w.grid.pos_from_index(i as u32)));
+        }
+
+        // no gain -> restore: the routing before, bit for bit
+        snap.restore(&mut w.grid, &mut w.routes, &mut fully);
+        assert!(w.grid.cells == before.0 && in_strip(&w, 1) == before.1 && fully == vec![true, false]);
+        assert!(w.routes.get(&2).map_or(true, |p| p.is_empty()));
     }
 }

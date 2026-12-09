@@ -194,6 +194,133 @@ position), or the vanilla counter (8 in 30 rt) kept per node in the backend with
 count exposed. agni runs redpiler unoptimised, so every torch is a node. `Engine` would then feed
 `TorchMonitor` from redpiler and `window` could measure every cycle at redpiler speed.
 
+### 3.2 Measured-burnout repair: glitch filters (2026-12-09)
+
+Code: `src/sim/burn_repair.rs`, `clocked_cmds::signoff_rounds`. Keys: `signoff.burnout.repair`
+(rounds, default 2; 0 = off), `signoff.burnout.limit` (default 8).
+
+**The failure.** SHA-256 on gpl seed 2, flat, routes and passes LVS, and VAN.BURN.2 measures 2
+burnouts in the 200-cycle window (cycle 154 of 297, 465 rt into a 527-rt cycle):
+
+| torch | cell | turn-offs (rt) |
+|---|---|---|
+| output torch (1,0,5) | 4366 `$_AND_`, nets A 5672, B 5673, Y 6219 | 81593, 81597, 81601, 81606, 81610, 81615, 81619, 81623 |
+| pin-B torch (2,0,2) | 4367 `$_NAND_`, nets A 5878, B 6219, Y 6220 | 81598, 81602, 81607, 81611, 81615, 81620, 81624, 81628 |
+
+Both cells are in one ripple-carry chain of the round adder, one driving the other. The
+`diag.burn_probe` trace of their pins shows a glitch train on both inputs of cell 4366: pulses 1-3
+rt wide every 4.3 rt on average, for 30-70 rt. That is the carry rippling: each stage re-evaluates
+one carry-stage delay after the one below, and on this route the stage delay is short enough for
+8 turn-offs to fit in 30 rt (7 gaps of 4.29 rt). The same window on seeds 1 and 3, and on the
+stacked routes of seed 2, tops out at 7; 87 torches reach 7 on seed 2. It is a real vanilla
+hazard, not a measurement artefact: the torch would burn on the adder's critical path and stay off
+long enough to corrupt the capture. Which seed crosses the line is luck; the rule is exact, so
+the measurement is not relaxed.
+
+Why not avoid it earlier: the static and workload bounds (items 1 and 2 above) flag 2,400-3,900
+torches of this design, so they cannot drive placement or routing; a library-wide filter (every
+input pin behind a slow repeater) would change every route and add delay to every path for the
+sake of two torches. The measurement is exact and already there, so the repair starts from it.
+
+**A repeater is a glitch filter.** At delay D a repeater answers an input change D rt later and
+ignores the input while that answer is pending (MCHPRS `crates/redstone/src/repeater.rs`:
+`on_neighbor_updated` schedules a tick only when none is pending; `tick` turns the repeater on
+whatever the input is by then and, if the input is off again, schedules the turn-off D rt later.
+[W: Redstone_Repeater]: a pulse shorter than the delay is lengthened to the delay). So:
+
+- its output is on for >= D rt and off for >= D rt at a time: at most one rise per 2D rt;
+- behind a 2-input cell, the merge of two filtered pins rises at most once per D + 1 rt (a rise
+  needs both low, and the pin that rose then stays high for D);
+- with D = 4: a torch fed by one filtered pin turns off at most 4 times in 30 rt, a torch behind
+  the merge of two at most 7 (the 8th would be 35 rt after the first). Vanilla burns at 8.
+
+That bound covers the torches of NOT, AND, NAND, OR and NOR cells: each is fed by a pin or by the
+merge (an OR) of first-level torches. It is not a proof for a torch behind a non-monotone function
+of its pins (an XOR, a MUX select with both data pins toggling): two filtered pins can still give
+one turn-off per D rt there, 8 within 28 rt. The filter still removes every pulse shorter than D,
+and in every case the repaired design is measured again; a burnout that survives the rounds fails
+sign-off as before.
+
+Measured in the engine (`prim_tests`: `repeater_delay_4_filters_glitch_trains`,
+`two_filtered_inputs_cannot_burn_a_torch`, `repeater_filter_delay_bounds`): a 2-on/2-off train
+burns a torch through a delay-1 repeater and gives at most 4 turn-offs per 30 rt through delay 4;
+random and out-of-phase trains on two filtered pins stay at or below 7.
+
+**The repair** (`burn_repair::apply`), for each torch the measurement saw reach the limit:
+
+1. Find its cell and, from the cell's own graph (`burnout::cell_sets`), the input pins with a path
+   to that torch. Clock pins and analog nets are skipped (a clock is glitch-free and its repeater
+   delays are the clock schedule; an analog net has no repeaters by contract). A torch inside a
+   macro, or one that no data pin reaches, is not treated: sign-off fails as before.
+2. Per pin, on the routed branch that ends at it: the nearest repeater upstream gets delay 4. A
+   branch without one gets a new repeater at the cell nearest the pin where the router's own rules
+   allow one: flat and straight-through, on no other branch, and with no cell downstream of it
+   conduction-adjacent to the rest of the net (the repeater-bypass and cross-stage rules). If the
+   branch has no such cell, the branch it starts on is searched the same way, up to the driver.
+3. Nothing else changes: one block state, or one dust block that becomes a repeater.
+
+**The loop** (`signoff_rounds`). A sign-off that ends in VAN.BURN.2 burnouts hands the torches to
+the repair; then everything downstream of the router is redone on the edited routing: DRC, export,
+the vanilla load, LVS, the physical link check, STA, hold plan, clock plan, both sign-off runs. The
+burnout run measures its own windows plus every window an earlier round measured, so the repair is
+judged on the cycles that burned. At most `signoff.burnout.repair` rounds (2); if burnouts remain,
+or a round cannot add a filter, sign-off fails with the same `SIGN-OFF FAIL: VAN.BURN.2` as before.
+A design without a measured burnout is signed off once and is not touched.
+
+**Timing.** Through a filter a change arrives D rt later at the earliest and 2D - 1 rt later at the
+latest (a glitch that rises 1 rt before the final fall is first stretched to D rt, then answered).
+Hold uses D (`net_cell_arrivals`: more slack than before the repair); the sign-off STA uses 2D - 1
+(`net_cell_arrivals_late`, repeaters listed in `RoutingResult::filters`), so the published period
+and the settled period grow by what the filtered paths need. `repeater_filter_delay_bounds`
+measures both bounds.
+
+metrics.json: `burn_repair` = `{rounds, filters, new_repeaters, burnouts_before}` when the repair
+ran; `burnouts` is the last round's measurement. `route_hash` / `route_state_hash` describe the
+route before the filters.
+
+**`signoff.burnout.limit`** (default 8, 2..8): turn-offs in 30 rt that count as a burnout. 8 is
+vanilla's rule. A lower limit is a stricter measurement, for experiments: every SHA-256 run
+measured so far has torches at 7, and the filter's own bound for a two-pin torch is 7, so at 7 the
+repair would run on every SHA-256 seed and need not converge. The default stays at the rule itself.
+
+Limits. The repair treats torches of standard cells fed by data pins. A torch inside a macro, or
+one only the clock reaches (a flop's own torches), fails sign-off as before. On designs under the
+large-design threshold the DRC deck is off by default; an edited routing is then checked by LVS,
+the physical link check and both sign-off runs, and by the deck with `signoff.drc: on`.
+
+**Results** (2026-12-09; the machine ran about ten other jobs, so the times are loaded-machine times).
+
+SHA-256, gpl seed 2, flat, defaults. The route is master's (route state d931bb81798bca44): the
+repair works after routing.
+
+| | VAN.BURN.2 over cycles 0-99 and 126-225 | period | sign-off |
+|---|---|---|---|
+| master 90f3665 | 2 burnouts; torches at 8: 2, at 7: 87, at 6: 829 | 527 rt | SIGN-OFF FAIL |
+| this change, first round | the same 2 burnouts, then 3 filters, all of them repeaters of the route set from 1 to 4 rt: (994,0,1426) on net 6219 into 4367.B, (1013,2,1428) on net 5672 into 4366.A, (1024,-3,1429) on net 5673 into 4366.B | | repair |
+| this change, after the repair | **0 burnouts**; at 7: 87, at 6: 823 | 527 rt | 0 HARD, LVS PASS, 0 hold violations, state run at 527 rt and every-pin run at 756 rt clean, CHECK PASS |
+
+Raw STA (479 rt) and the settled period (756 rt) did not move: the three pins are not on the
+longest paths. The repair costs one more sign-off round: 4,567 s wall against 3,053 / 3,109 s for
+seeds 1 / 3 on the same machine, nearly all of it the 200 interpreted cycles (1,578 s per round).
+
+Seeds 1 and 3 of SHA-256 (most 7 turn-offs, 0 burnouts), SERV seeds 1-3 and picorv32 + macro p11
+(most 3) never enter the loop: route hashes, periods and verdicts equal master's.
+
+More torches at once. With `signoff.burnout.limit: 7` and `diag.burn_cycles: 150-158` (the 8
+cycles around the burnout) 12 torches are over the limit, 15 burnouts. One round: 13 filters, again
+all repeaters of the route; the next round measures at most 6 turn-offs (230 torches at 6), 0
+burnouts at limit 7, both runs clean, CHECK PASS. The settled period goes from 756 to 763 rt (one
+filter on the slowest-settling path, counted at 7 rt); raw STA stays 479 rt.
+
+New repeaters. On these routes nearly every branch already has a repeater near its pin, so the
+new-repeater path is rare (adder4: 1 of 24 pins; counter4 and SHA-256 seed 2: none). It is tested
+on its own (`burn_repair::tests`): `filters_on_every_pin_keep_small_designs_correct` filters every
+data pin into every torch of adder4 and counter4 (24 and 18 filters), and
+`a_new_filter_on_every_branch_keeps_small_designs_correct` puts a new delay-4 repeater on every
+branch of every data net, at the site the repair would choose (45 of 45 and 29 of 30 branches).
+The edited designs pass the deck (0 HARD), LVS, the physical link check and their vectors in
+MCHPRS.
+
 ## 4. Analog nets
 
 `(* agni_analog = L *)` on a Verilog wire (Yosys netname attribute `agni_analog`; a bare flag

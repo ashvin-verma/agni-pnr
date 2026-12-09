@@ -61,6 +61,10 @@ pub struct RoutingResult {
     /// its [D, E] padding repeaters (`celllib::seq::PULSE_PADS`), set after
     /// routing by `sim::hold::pad_pulse` and written by the exporter.
     pub cell_pad: HashMap<u32, [u32; 2]>,
+    /// Repeaters that act as glitch filters (measured-burnout repair,
+    /// `sim::burn_repair`): set to delay 4 after routing. The STA counts
+    /// them at their latest answer (`sim::clocked::net_cell_arrivals_late`).
+    pub filters: HashSet<Pos3>,
 }
 
 #[derive(Debug, Clone)]
@@ -277,8 +281,47 @@ const F_TORCH: u32 = 1 << 28;
 const F_LEVER: u32 = 1 << 29;
 const F_CORRIDOR: u32 = 1 << 30;
 
+/// The port strip: the rows north of the first cell row (z < `z_end`). Every pad and
+/// every input pin of the first row is reached through it, and nothing else is: a
+/// long east-west run there (a pad's net heading for cells hundreds of columns
+/// away takes the strip because it is empty) walls pads in from the south, from
+/// above and from the north at once. With a strip set, a search pays `cost` per
+/// cell it lays in the strip further than `reach` columns from both ends of the
+/// connection, so only the ends of a net stay there (docs/port_strip.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Strip {
+    z_end: i32,
+    reach: i32,
+    cost: u32,
+}
+
+/// `Strip` for one connection (`xa`, `xb`: the columns of its two ends).
+#[derive(Clone, Copy)]
+struct StripCtx {
+    s: Strip,
+    xa: i32,
+    xb: i32,
+}
+
+impl StripCtx {
+    #[inline(always)]
+    fn extra(&self, p: Pos3) -> u32 {
+        if p.z < self.s.z_end && (p.x - self.xa).abs() > self.s.reach && (p.x - self.xb).abs() > self.s.reach {
+            self.s.cost
+        } else {
+            0
+        }
+    }
+}
+
 struct OccupancyGrid {
     bounds: GridBounds,
+    /// through traffic in the port strip is priced (`route.strip.cost`, or sink
+    /// repair's strip evacuation); None = the strip is ordinary routing space
+    strip: Option<Strip>,
+    /// where the port strip ends (the first cell row's z), if the design has pads
+    /// north of its cells
+    strip_z: Option<i32>,
     /// packed per-cell word (occupancy code + flags), see OCC_BITS
     cells: Vec<u32>,
     /// owner (occ-encoded) of hazard cells; sparse, read only when F_WIRE_HAZARD
@@ -364,6 +407,8 @@ impl OccupancyGrid {
         let len = bounds.len();
         Self {
             bounds,
+            strip: None,
+            strip_z: None,
             cells: vec![0; len],
             hazard_owner_map: HashMap::new(),
             strict_hazard: false,
@@ -386,6 +431,12 @@ impl OccupancyGrid {
     #[inline]
     fn is_frozen(&self, n: NetId) -> bool {
         self.frozen_bm.get(n as usize).copied().unwrap_or(false)
+    }
+
+    /// The strip cost of a connection between `a` and `b`, if a strip is set.
+    #[inline]
+    fn strip_ctx(&self, a: Pos3, b: Pos3) -> Option<StripCtx> {
+        self.strip.map(|s| StripCtx { s, xa: a.x, xb: b.x })
     }
 
     fn freeze(&mut self, n: NetId) {
@@ -1818,6 +1869,7 @@ fn guide_path<G: GridView>(
     let Some(sink_idx) = grid.index(sink) else {
         return Guide::Sealed;
     };
+    let strip = grid.base().strip_ctx(sink, target);
     for dy in -1..=1 {
         let n = Pos3::new(sink.x, sink.y + dy, sink.z - 1);
         if !limit.contains(n) || grid.passability(&n, net_id, 0, false, soft_penalty).is_none() {
@@ -1903,6 +1955,9 @@ fn guide_path<G: GridView>(
                 continue;
             }
             let mut ng = g + 1 + if dy != 0 { via_cost } else { 0 };
+            if let Some(s) = &strip {
+                ng += s.extra(next);
+            }
             if ng >= astar.cost_at(nidx, epoch) {
                 continue;
             }
@@ -1946,6 +2001,13 @@ fn guide_path<G: GridView>(
         }
     }
     result
+}
+
+/// Where the port strip ends (the first cell row's z), if the design has pads north
+/// of its cells.
+fn strip_zone(placement: &Placement) -> Option<i32> {
+    let z_end = placement.cell_positions.values().map(|p| p.z).min()?;
+    placement.port_positions.values().any(|p| p.z < z_end).then_some(z_end)
 }
 
 fn hard_band_forced() -> bool {
@@ -2207,6 +2269,11 @@ fn route_guarded(
     let mut grid = OccupancyGrid::new(bounds);
     grid.lever_guard = lever_guard;
     grid.log_layout();
+    let sc = &crate::config::get().route.strip;
+    grid.strip_z = strip_zone(placement);
+    if sc.cost > 0 {
+        grid.strip = grid.strip_z.map(|z_end| Strip { z_end, reach: sc.reach, cost: sc.cost });
+    }
     for port_pos in cell_port_positions {
         grid.mark_cell_port(port_pos);
     }
@@ -2482,7 +2549,7 @@ fn route_guarded(
     );
     wires.extend(pad_only.iter().map(|ne| Wire { net_id: ne.net_id, path: vec![ne.source] }));
 
-    let mut rt = RoutingResult { wires, repeaters, stats, violations, analog: Vec::new(), cell_pad: Default::default() };
+    let mut rt = RoutingResult { wires, repeaters, stats, violations, analog: Vec::new(), cell_pad: Default::default(), filters: Default::default() };
     if !netlist.analog_nets.is_empty() {
         let (arr, bad) = analog_arrivals(netlist, celllib, placement, &rt);
         rt.analog = arr;
@@ -3263,7 +3330,8 @@ fn route_with_negotiation(
     // AGNI_CKPT_SAVE / AGNI_CKPT_LOAD: hard-pass checkpoint (see ckpt.rs).
     let ckpt_load = cfg.diag.ckpt_load.clone();
     let ckpt_save = cfg.diag.ckpt_save.clone();
-    let ckpt_fp = if ckpt_load.is_some() || ckpt_save.is_some() {
+    let repair_ckpt = cfg.diag.repair_ckpt.clone();
+    let ckpt_fp = if ckpt_load.is_some() || ckpt_save.is_some() || repair_ckpt.is_some() {
         ckpt::fingerprint(grid, net_endpoints, &attempt, route_first_n, config)
     } else {
         String::new()
@@ -3452,11 +3520,12 @@ fn route_with_negotiation(
             &mut routes,
             &mut fully_routed,
             bounded_fallback,
+            repair_ckpt.as_deref().map(|p| (p, ckpt_fp.as_str())),
         );
         queue.retain(|&i| !fully_routed[i]);
         if timing_route() && fully_routed.iter().all(|&f| f) {
             let (wires, repeaters, stats) = finalize(net_endpoints, &routes, &fully_routed);
-            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new(), analog: Vec::new(), cell_pad: Default::default() };
+            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new(), analog: Vec::new(), cell_pad: Default::default(), filters: Default::default() };
             let g = timing(&rt);
             repair::timing_pass(
                 grid,
@@ -5661,6 +5730,7 @@ fn route_net_astar_attempt_inner<G: GridView>(
     let iter_cap = if FULL_STATE.with(|c| c.get()) { iter_cap.min(full_state_pops()) } else { iter_cap };
     let sink_boost = bounded_fallback && sink_boost_enabled();
     let climb = climb_h(config, &nearest_seed, &sink);
+    let strip = grid.base().strip_ctx(sink, nearest_seed);
     // analog nets: no repeater anywhere, so no sink boost either
     let analog = grid.base().analog_nets.contains(&net_id);
     let mut open = BinaryHeap::new();
@@ -6219,6 +6289,9 @@ fn route_net_astar_attempt_inner<G: GridView>(
 
             if dy != 0 {
                 move_cost += config.via_penalty;
+            }
+            if let Some(s) = &strip {
+                move_cost += s.extra(next);
             }
 
             // Signal-strength model, kept in exact lock-step with

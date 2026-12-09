@@ -3,6 +3,7 @@ pub mod hold;
 pub mod skew;
 pub mod timing;
 pub mod burnout;
+pub mod burn_repair;
 pub mod lockstep;
 pub mod cpu_harness;
 pub mod cpu_program;

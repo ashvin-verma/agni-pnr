@@ -521,6 +521,22 @@ impl McSim {
                 self.burn.off((p.x, p.y, p.z), self.now);
             }
         }
+        // diag.burn_probe: level changes of the traced blocks in this tick
+        for i in 0..self.burn.probe.len() {
+            let (p, last) = self.burn.probe[i];
+            let lv = match self.world.get_block(BlockPos::new(p.0, p.1, p.2)) {
+                Block::RedstoneWire(w) => w.power,
+                Block::Repeater(r) => 15 * r.powered as u8,
+                Block::Lever { powered, .. } => 15 * powered as u8,
+                Block::RedstoneTorch { lit } | Block::RedstoneWallTorch { lit, .. } => 15 * lit as u8,
+                Block::Comparator(c) => 15 * c.powered as u8,
+                _ => 0,
+            };
+            if lv != last {
+                self.burn.probe[i].1 = lv;
+                self.burn.probe_log.push((self.now, i as u32, lv));
+            }
+        }
         self.now += 1;
     }
 

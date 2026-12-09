@@ -7,7 +7,8 @@
 //! output ports.
 
 use crate::clocked_cmds::{
-    clock_plan, drive_runs, hold_verdict, prep_hold, prepare_mc, BurnPlan, Check, ClockArgs, Cx, Worlds,
+    clock_plan, drive_runs, hold_verdict, prep_hold, prepare_mc, signoff_rounds, BurnPlan, BurnRounds, Check, ClockArgs,
+    Cx, McPrep, Worlds,
 };
 use crate::sim::clocked::{self, ClockCfg, Engine};
 use crate::sim::lockstep::{state_verdict, StatePlan};
@@ -49,8 +50,12 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     anyhow::ensure!(n > 0, "no test vectors");
     let prep = prepare_mc(&a.netlist, cli)?;
     println!("pnr + sign-off: {:.1}s", t_start.elapsed().as_secs_f64());
+    signoff_rounds(prep, cli, |prep, rounds| signoff(a, &tb, &clk, n, prep, rounds))
+}
 
-    let mut st = clocked::sta(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, Some(&clk));
+/// One sign-off of the prepared design: STA, hold plan, clock plan, the runs.
+fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McPrep, rounds: &BurnRounds) -> Result<()> {
+    let mut st = clocked::sta(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, Some(clk));
     let plan = prep_hold(&prep, &a.clk);
     st.launch = plan.high.unwrap_or(0);
     if let Some(l) = st.pulse_line() {
@@ -68,20 +73,20 @@ pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
     println!("clock: period={} rt high={} rt apply_delay={} rt", cp.period, cp.high(cp.period), apply);
     crate::run::clock_metrics(st.reg2reg, raw, cp.period, cp.high(cp.period));
     cp.metrics();
-    let crate::clocked_cmds::McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
+    let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
     let mut worlds = Worlds::new(mc, &schem, Vec::new(), origin);
     // vanilla torch burnout (VAN.BURN) at the published clock: the first sign-off run
     crate::clocked_cmds::burn_check(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply)?;
     // VAN.BURN.1 workload over the gate model's cycles; it also places the hot burnout window
     let mut dynb = crate::sim::burnout::BurnDyn::new(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply);
-    workload(&cx, &tb, &clk, n, &mut dynb)?;
-    let bp = BurnPlan::new(&a.clk, Some(&dynb))?;
+    workload(&cx, tb, clk, n, &mut dynb)?;
+    let bp = BurnPlan::new(&a.clk, Some(&dynb))?.after(rounds);
     drop(dynb);
     let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
-        let mut eng = bp.engine(run, mc)?;
-        let ok = run_once(a, &cx, &tb, &clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), cp.port_lead)?;
-        bp.verdict(run, &eng)?;
+        let mut eng = bp.engine(run, mc, &cx)?;
+        let ok = run_once(a, &cx, tb, clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), cp.port_lead)?;
+        bp.verdict(run, &eng, &cx)?;
         Ok(ok)
     })?;
     if !ok {
