@@ -356,6 +356,10 @@ section!(
         /// AGNI_DRC_STUB_DEPTH / AGNI_DRC_EXAMPLES
         drc_stub_depth: i32 = 2,
         drc_examples: usize = 8,
+        /// layout-vs-schematic (docs/lvs.md): extract the netlist from the
+        /// exported schematic alone and compare it with the Yosys netlist;
+        /// any difference fails sign-off
+        lvs: bool = true,
         /// router invariant checker. AGNI_CHECK
         router_check: bool = true,
         /// sign-off contract (docs/signoff.md): two-speed = state, macro
@@ -900,6 +904,9 @@ impl Config {
         }
         if self.signoff.drc == Auto3::Off {
             w.push("signoff.drc = off: the DRC/ERC deck does not run".into());
+        }
+        if !self.signoff.lvs {
+            w.push("signoff.lvs = false: layout-vs-schematic does not run".into());
         }
         if self.place.die_scale.is_some() && self.place.target_util != Place::default().target_util {
             w.push("place.die_scale overrides place.target_util".into());

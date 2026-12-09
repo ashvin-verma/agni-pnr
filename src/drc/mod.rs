@@ -702,7 +702,7 @@ impl Layout {
     /// is not solid and the side block is not transparent; diagonal down
     /// iff the side block is not solid; directly stacked. Returns
     /// (neighbor, kind) with kind 0=flat 1=diagonal 2=stack.
-    fn wire_neighbors(&self, p: Pos3) -> impl Iterator<Item = (Pos3, u8)> + '_ {
+    pub(crate) fn wire_neighbors(&self, p: Pos3) -> impl Iterator<Item = (Pos3, u8)> + '_ {
         let up_solid = self.solid(up(p));
         let mut out: [(Pos3, u8); 6] = [(p, 255); 6];
         for d in 0..4u8 {
@@ -812,7 +812,7 @@ impl Layout {
     }
 
     /// All static power edges out of element p: f(dst, via_solid, kind).
-    fn out_edges(&self, p: Pos3, f: &mut dyn FnMut(Pos3, Option<Pos3>, Edge)) {
+    pub(crate) fn out_edges(&self, p: Pos3, f: &mut dyn FnMut(Pos3, Option<Pos3>, Edge)) {
         let b = self.blk(p);
         match b {
             Blk::Wire => {
@@ -936,7 +936,7 @@ impl Layout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Edge {
+pub(crate) enum Edge {
     Flat,
     Diag,
     Stack,

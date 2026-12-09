@@ -186,6 +186,7 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     }
     let origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
     let mc = sim::mc::McSim::load(&schem_path)?;
+    crate::lvs::signoff(&nl, &celllib, &crate::lvs_target(&schem_path))?;
     let v = sim::mc::verify_physical(&mc, &routing, origin);
     if v > 0 {
         println!("WARNING: {} physical violations in routed paths", v);

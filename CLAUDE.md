@@ -836,3 +836,20 @@ local search on the real objective; fix the macros and re-place the cells around
   (`AGNI_MEM_MACRO=1`), from the repo root. Suite 7/7 both columns, `cargo test --release` 126 passed.
 - Open: hold/clock skew in the macro cost (needs routed clock arrival), packing default, small-design
   spacing rescale (rom2 still gets one Rust move), N/S riser flip (needs a mirrored generator + proof).
+
+## Layout vs schematic (2026-12-08, branch lvs)
+
+`src/lvs/`, design note `docs/lvs.md`. Extracts the netlist from the exported schematic alone (blocks +
+ports sidecar; never `RoutingResult`/`Placement`) and compares it with the Yosys netlist.
+- Sign-off step `signoff.lvs` (default true) after every export that is simulated (`prepare_mc`, `sim-mc`,
+  `export-vanilla`), on `<stem>.vanilla.schem`; fails sign-off like HARD DRC. CLI:
+  `agni-pnr lvs -n X.json -s X.vanilla.schem [--config D.yaml] [--extract-out f] [--edit x,y,z=block]`.
+- Checks: every cell template block for block (state ignored), each instance's internal conduction equals
+  the template's in isolation (CTX), no unexplained blocks, no leaks into/out of cell interiors, and per
+  driver a topology flood (shorts, conservative) + max-strength flood (opens/weak, conservative) over the
+  DRC deck's static edge model. Info only: FLOAT, LEAK.SAME, PORT.UNBUILT.
+- Ports sidecar now has `cells` (instance origins, used only to locate) and `const_outputs` (output bits
+  tied to 0/1: no pad; `McSim::read_output` returns the constant). LVS found picorv32 p11's `eoi[0]` pad
+  on the clock wire and `trace_data[7..9]` on a flop wire (constant outputs were advertised at unreserved
+  pads).
+- Runtime: suite < 0.01 s, p11 1.75 s, pico_soc 3.41 s; all PASS; p11 route_state_hash unchanged.

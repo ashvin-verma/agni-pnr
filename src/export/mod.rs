@@ -17,6 +17,16 @@ pub struct PortsSidecar {
     /// schem-relative positions of every DFF `C` pin (clock-pulse probing)
     #[serde(default)]
     pub clock_pins: Vec<[i32; 3]>,
+    /// schem-relative origin of every placed netlist cell, by cell name. LVS
+    /// (`src/lvs`) uses it only to LOCATE each instance; it then checks the
+    /// blocks there against the library template.
+    #[serde(default)]
+    pub cells: std::collections::BTreeMap<String, [i32; 3]>,
+    /// output bits tied to a constant in the netlist (value): they have no
+    /// pad, so they are not in `outputs` (the router never reserves a
+    /// constant output's pad, and other nets may route over the spot)
+    #[serde(default)]
+    pub const_outputs: std::collections::BTreeMap<String, bool>,
 }
 
 /// Emit `<schem>.ports.json` mapping every port-bit endpoint name to its
@@ -33,8 +43,13 @@ fn write_ports_sidecar(
         inputs: HashMap::new(),
         outputs: HashMap::new(),
         clock_pins: Vec::new(),
+        cells: Default::default(),
+        const_outputs: Default::default(),
     };
     for cell in &netlist.cells {
+        if let Some(cp) = placement.cell_positions.get(&cell.id) {
+            sidecar.cells.insert(cell.name.clone(), [cp.x - min.x, cp.y - min.y, cp.z - min.z]);
+        }
         if let (Some(cp), Some(def)) = (placement.cell_positions.get(&cell.id), celllib.get(&cell.cell_type)) {
             if cell.cell_type.contains("DFF") {
                 for port in def.ports.iter().filter(|p| p.name == "C") {
@@ -62,7 +77,12 @@ fn write_ports_sidecar(
                     sidecar.inputs.insert(endpoint_name, rel);
                 }
                 PortDir::Output => {
-                    sidecar.outputs.insert(endpoint_name, rel);
+                    let n = port.net_ids.get(bit_idx).copied();
+                    if n == Some(crate::netlist::CONST0_NET) || n == Some(crate::netlist::CONST1_NET) {
+                        sidecar.const_outputs.insert(endpoint_name, n == Some(crate::netlist::CONST1_NET));
+                    } else {
+                        sidecar.outputs.insert(endpoint_name, rel);
+                    }
                 }
                 PortDir::InOut => {
                     sidecar.inputs.insert(endpoint_name.clone(), rel);
@@ -255,6 +275,8 @@ pub fn export_block_map(
         inputs: inputs.iter().map(|(n, p)| (n.clone(), rel(p))).collect(),
         outputs: outputs.iter().map(|(n, p)| (n.clone(), rel(p))).collect(),
         clock_pins: clock_pins.iter().map(rel).collect(),
+        cells: Default::default(),
+        const_outputs: Default::default(),
     };
     std::fs::write(path.with_extension("ports.json"), serde_json::to_string_pretty(&sidecar)?)?;
     write_schem_blocks(path, block_map)

@@ -6,6 +6,7 @@ mod farm;
 mod flow;
 mod export;
 mod lattice;
+mod lvs;
 mod netlist;
 mod placer;
 mod router;
@@ -13,7 +14,7 @@ mod run;
 mod sim;
 mod vec_lockstep;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -227,6 +228,25 @@ enum Commands {
         #[arg(long)]
         anneal: bool,
     },
+    /// Layout-vs-schematic on an existing schematic (docs/lvs.md): extract the
+    /// netlist from the blocks of SCHEM (+ its .ports.json sidecar) and compare
+    /// it with the Yosys netlist. Use the design's --config so the cell library
+    /// is the one the layout was built with. Exit 1 on LVS FAIL.
+    Lvs {
+        /// Yosys JSON netlist (as the flow consumed it)
+        #[arg(short, long)]
+        netlist: PathBuf,
+        /// Schematic to check (sign-off checks <stem>.vanilla.schem)
+        #[arg(short, long)]
+        schem: PathBuf,
+        /// Write the extracted netlist (driver -> sinks reached at full strength)
+        #[arg(long)]
+        extract_out: Option<PathBuf>,
+        /// Fault injection: put BLOCK at schematic position x,y,z before
+        /// checking (`--edit 10,0,4=minecraft:air`); repeatable
+        #[arg(long)]
+        edit: Vec<String>,
+    },
     /// Place + route, then run the DRC/ERC sign-off checker on the final
     /// layout and print per-rule counts with example coordinates
     Drc {
@@ -315,6 +335,7 @@ fn command_name(cli: &Cli) -> String {
         Some(Commands::SimCpuMc(_)) => "sim-cpu-mc",
         Some(Commands::RouteBench { .. }) => "route-bench",
         Some(Commands::Drc { .. }) => "drc",
+        Some(Commands::Lvs { .. }) => "lvs",
         Some(Commands::PlaceExport { .. }) => "place-export",
         Some(Commands::Flow(_)) => "flow",
         Some(Commands::Farm(_)) => "farm",
@@ -429,6 +450,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             };
             run_route_bench(&netlist, &cli)
         }
+        Some(Commands::Lvs { netlist, schem, extract_out, edit }) => run_lvs(&netlist, &schem, extract_out.as_deref(), &edit),
         Some(Commands::Drc { netlist, anneal }) => {
             let cli = Cli {
                 anneal,
@@ -722,6 +744,53 @@ pub(crate) fn maybe_drc(
     rep.hard()
 }
 
+/// The schematic sign-off simulates (and LVS checks): the settled vanilla
+/// file `McSim::load` writes next to a raw export, or the raw export itself
+/// with vanilla rules off.
+pub(crate) fn lvs_target(raw: &std::path::Path) -> std::path::PathBuf {
+    if drc::vanilla_rules() {
+        raw.with_extension("vanilla.schem")
+    } else {
+        raw.to_path_buf()
+    }
+}
+
+fn run_lvs(
+    netlist_path: &std::path::Path,
+    schem: &std::path::Path,
+    extract_out: Option<&std::path::Path>,
+    edit: &[String],
+) -> Result<()> {
+    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let lib = celllib::CellLibrary::for_netlist(&nl);
+    let mut edits = Vec::new();
+    for e in edit {
+        let (p, b) = e.split_once('=').context("--edit wants x,y,z=block")?;
+        let v: Vec<i32> = p.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>().context("--edit position")?;
+        anyhow::ensure!(v.len() == 3, "--edit position wants x,y,z");
+        edits.push((celllib::Pos3::new(v[0], v[1], v[2]), b.to_string()));
+    }
+    let opts = lvs::Opts { max_examples: config::get().signoff.drc_examples, extract: extract_out.is_some(), edits };
+    let rep = lvs::check_file(&nl, &lib, schem, &opts)?;
+    print!("{}", rep.summary());
+    if let Some(p) = extract_out {
+        let mut s = String::new();
+        for (d, sinks) in &rep.extracted {
+            s += &format!("{} -> {}
+", d, sinks.join(" "));
+        }
+        std::fs::write(p, s)?;
+        println!("wrote {}", p.display());
+    }
+    run::metric("lvs", if rep.pass() { "PASS" } else { "FAIL" });
+    run::metric("lvs_errors", rep.errors());
+    run::metric("lvs_s", (rep.secs * 100.0).round() / 100.0);
+    if !rep.pass() {
+        run::exit(1);
+    }
+    Ok(())
+}
+
 fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
     let nl = netlist::parse_yosys_json(&json_str)?;
@@ -993,6 +1062,7 @@ fn run_export_vanilla(netlist_path: &std::path::Path, out: &std::path::Path, set
         println!("WARNING: {} HARD DRC violations (see above)", hard);
     }
     let (size, nblocks, ncmp) = write_settled(&nl, &celllib, &placement, &routing, out, settle_ticks)?;
+    lvs::signoff(&nl, &celllib, out)?;
     // forceload: tiles of at most 16x16 chunks (vanilla's per-command limit
     // is 256), relative to the paste point (schem min corner = ~ ~)
     let mut f = String::from("# agni-pnr: force-load every chunk of the build. Run positioned at the paste
@@ -1061,6 +1131,7 @@ fn run_sim_mc(
             dump_routes(&dump, &nl, &placement, &routing)?;
         }
         let mc = sim::mc::McSim::load(&schem_path)?;
+        lvs::signoff(&nl, &celllib, &lvs_target(&schem_path))?;
         let violations = sim::mc::verify_physical(&mc, &routing, schem_origin);
         if violations > 0 {
             println!("WARNING: {} physical violations in routed paths", violations);
