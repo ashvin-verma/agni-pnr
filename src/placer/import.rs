@@ -37,6 +37,7 @@ pub fn export_problem(
     let mut cells = Vec::with_capacity(netlist.cells.len());
     let mut cell_area: i64 = 0;
     let mac_layers = macro_layers(netlist, celllib, sx, sz);
+    let classes = netlist_depth_classes(netlist, celllib);
     for (i, c) in netlist.cells.iter().enumerate() {
         idx_by_id.insert(c.id, i);
         let def = cell_def_for(celllib, &c.cell_type);
@@ -57,6 +58,11 @@ pub fn export_problem(
             "name": c.name, "type": c.cell_type,
             "w": def.width, "d": def.depth, "pins": pins,
         });
+        if !classes.is_empty() && !celllib.macros.contains_key(&c.cell_type) {
+            // place.row_classes: the z the legalizer reserves for this cell
+            // (its depth class + spacing); gpl's mass is (w + spacing) x pitch
+            cj["pitch"] = json!(class_depth(&classes, def.depth) + sz);
+        }
         if let Some(m) = celllib.macros.get(&c.cell_type) {
             // sequential; outputs `delay` rt after the launch edge
             cj["macro"] = json!({"seq": true, "delay": m.timing.access});
@@ -103,7 +109,7 @@ pub fn export_problem(
     }
 
     let footprint_area = i64::from(max_x) * i64::from(max_z);
-    Ok(json!({
+    let mut out = json!({
         "version": 1,
         "top": netlist.top_module,
         "area": {"x": max_x, "z": max_z},
@@ -119,7 +125,11 @@ pub fn export_problem(
         "cells": cells,
         "ports": ports,
         "nets": nets,
-    }))
+    });
+    if !classes.is_empty() {
+        out["row_classes"] = json!(classes);
+    }
+    Ok(out)
 }
 
 /// Legalize continuous positions (cell name -> origin [x, z], in an area of
@@ -221,7 +231,9 @@ fn place_from_init_once(
     for &m in &macros {
         state.tier[m] = mac_layers.get(&netlist.cells[m].id).copied().unwrap_or(0);
     }
-    let rows = abacus_legalize(&mut state, &target, &macros, &keep)?;
+    // place.row_classes: the row depth classes (empty = one row pitch)
+    let classes = netlist_depth_classes(netlist, celllib);
+    let rows = abacus_legalize(&mut state, &target, &macros, &keep, &classes)?;
     state.recompute_all_hpwl();
     if !placement_is_legal_fast(&state, &macros) || !macros_clear(&state, &macros, &keep) {
         bail!("abacus legalizer produced an illegal placement");
@@ -235,6 +247,9 @@ fn place_from_init_once(
 
     if refine_temp > 0.0 && !macros.is_empty() {
         bail!("--refine-temp > 0 is not supported with hard macros (the slot annealer assumes one row pitch)");
+    }
+    if refine_temp > 0.0 && row_classes() {
+        bail!("--refine-temp > 0 is not supported with place.row_classes (the slot annealer assumes one row pitch)");
     }
     if refine_temp > 0.0 {
         let mut rows = rows;
@@ -370,6 +385,102 @@ struct RowState {
     hi: i32,
 }
 
+/// Rows of one layer, north to south: north edge z and depth of each.
+#[derive(Clone, Default)]
+struct RowPlan {
+    z: Vec<i32>,
+    depth: Vec<i32>,
+}
+
+/// `place.row_classes`: the rows of one layer, one depth class per row.
+/// `demand[k]` = (target z, padded width) of the layer's cells of class k.
+///
+/// Every class gets the rows that hold its cells at one common fill (the
+/// die's own utilisation when the rounding allows, never above 97%: macro
+/// strips and the legalizer's rounding take the rest). The cells of a class,
+/// in z order, are cut into equal shares, one per row, and each row wants to
+/// sit at the mean target z of its share. All rows are then put in that
+/// order along z without overlap at the least squared displacement (the
+/// Abacus cluster rule in one dimension, weighted by the rows' cells). So the
+/// rows of a class lie where its cells are, and a cell finds a row of its
+/// class near its target.
+fn plan_class_rows(classes: &[i32], demand: &mut [Vec<(f64, i32)>], cap: i32, max_z: i32, sz: i32) -> Result<RowPlan> {
+    let k = classes.len();
+    let pitch: Vec<i64> = classes.iter().map(|&c| i64::from(c + sz)).collect();
+    let total: Vec<i64> = demand.iter().map(|d| d.iter().map(|&(_, w)| i64::from(w)).sum()).collect();
+    for d in demand.iter_mut() {
+        d.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    }
+    // a row at z needs z + depth <= max_z: the pitches may sum to max_z + sz
+    let usable = i64::from(max_z + sz);
+    let mass: i64 = (0..k).map(|i| total[i] * pitch[i]).sum();
+    let mut fill = (mass as f64 / (f64::from(cap) * usable as f64)).clamp(0.05, 0.97);
+    let nrow: Vec<i64> = loop {
+        let n: Vec<i64> = total.iter().map(|&t| (t as f64 / (f64::from(cap) * fill)).ceil() as i64).collect();
+        if (0..k).map(|i| n[i] * pitch[i]).sum::<i64>() <= usable {
+            break n;
+        }
+        if fill >= 0.97 {
+            return Err(AreaTooSmall("the rows of the depth classes do not fit the die".into()).into());
+        }
+        fill = (fill + 0.01).min(0.97);
+    };
+    // (wanted z, class, weight) of every row
+    let mut rows: Vec<(f64, usize, f64)> = Vec::new();
+    for i in 0..k {
+        let share = total[i] as f64 / nrow[i].max(1) as f64;
+        let (mut acc, mut j, mut last) = (0f64, 0usize, 0f64);
+        for r in 0..nrow[i] {
+            let hi = share * (r + 1) as f64;
+            let (mut sw, mut swz) = (0f64, 0f64);
+            while j < demand[i].len() && (r == nrow[i] - 1 || acc + f64::from(demand[i][j].1) / 2.0 <= hi) {
+                let (tz, w) = demand[i][j];
+                sw += f64::from(w);
+                swz += f64::from(w) * tz;
+                acc += f64::from(w);
+                j += 1;
+            }
+            if sw > 0.0 {
+                last = swz / sw;
+            }
+            rows.push((last, i, sw.max(1.0)));
+        }
+    }
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
+    // clusters of abutting rows: z of the first, weight, weighted sum, height, first row
+    let mut cl: Vec<(f64, f64, f64, i64, usize)> = Vec::new();
+    for (ri, &(want, i, wgt)) in rows.iter().enumerate() {
+        let mut cur = (0f64, wgt, wgt * want, pitch[i], ri);
+        loop {
+            cur.0 = (cur.2 / cur.1).clamp(0.0, (usable - cur.3).max(0) as f64);
+            match cl.last().copied() {
+                Some(p) if p.0 + p.3 as f64 > cur.0 => {
+                    cl.pop();
+                    cur = (p.0, p.1 + cur.1, p.2 + cur.2 - cur.1 * p.3 as f64, p.3 + cur.3, p.4);
+                }
+                _ => break,
+            }
+        }
+        cl.push(cur);
+    }
+    let mut plan = RowPlan::default();
+    let mut cursor = 0i64;
+    for (ci, c) in cl.iter().enumerate() {
+        let end = cl.get(ci + 1).map_or(rows.len(), |n| n.4);
+        let mut z = (c.0.round() as i64).max(cursor);
+        for &(_, i, _) in &rows[c.4..end] {
+            plan.z.push(z as i32);
+            plan.depth.push(classes[i]);
+            z += pitch[i];
+        }
+        cursor = z;
+    }
+    if cursor > usable {
+        return Err(AreaTooSmall("the rows of the depth classes do not fit the die".into()).into());
+    }
+    Ok(plan)
+}
+
 /// Abacus legalization (Spindler et al.): cells sorted by x are inserted
 /// into the row with minimum quadratic displacement; each row keeps
 /// clusters of abutting cells whose x is the weighted optimum, clamped to
@@ -381,6 +492,7 @@ fn abacus_legalize(
     target: &[(f64, f64)],
     macros: &[usize],
     keep: &[Vec<[i32; 4]>],
+    classes: &[i32],
 ) -> Result<Vec<Vec<usize>>> {
     let n = state.cells.len();
     let mut is_macro = vec![false; n];
@@ -390,10 +502,6 @@ fn abacus_legalize(
     // row pitch from the standard cells only: a macro spans many rows
     let max_depth = (0..n).filter(|&i| !is_macro[i]).map(|i| state.cells[i].depth).max().unwrap_or(1);
     let pitch = max_depth + state.spacing_z;
-    let nrows = row_count(state.max_z, max_depth, pitch);
-    if nrows == 0 {
-        return Err(AreaTooSmall("placement area has no legal rows".into()).into());
-    }
     // stacked layers: row index r * tiers + t (the slot annealer's order).
     // A macro on layer t closes its riser strips in layer t and, for t >= 1
     // (body inside the stack), its whole footprint in layer t - 1.
@@ -401,6 +509,41 @@ fn abacus_legalize(
     let cap = state.max_x + state.spacing_x; // last cell needs no trailing spacing
     let sx = state.spacing_x;
     let sz = state.spacing_z;
+    // The rows of each layer. One pitch (the deepest standard cell) for all,
+    // or with place.row_classes one depth class per row, planned per layer
+    // from where its cells are (`plan_class_rows`); a cell then goes to a row
+    // of its own class.
+    let uniform = classes.is_empty();
+    let uniform_plan = || {
+        let nr = row_count(state.max_z, max_depth, pitch);
+        RowPlan { z: (0..nr as i32).map(|r| r * pitch).collect(), depth: vec![max_depth; nr] }
+    };
+    let mut plans: Vec<RowPlan> = Vec::with_capacity(tiers);
+    for t in 0..tiers {
+        if uniform {
+            plans.push(uniform_plan());
+            continue;
+        }
+        let mut demand: Vec<Vec<(f64, i32)>> = vec![Vec::new(); classes.len()];
+        for i in (0..n).filter(|&i| !is_macro[i] && usize::from(state.tier[i]) == t) {
+            let k = classes.iter().position(|&c| c >= state.cells[i].depth).unwrap();
+            demand[k].push((target[i].1, state.cells[i].width + sx));
+        }
+        let p = plan_class_rows(&classes, &mut demand, cap, state.max_z, sz)?;
+        // a layer without standard cells keeps plain rows (macros snap to them)
+        plans.push(if p.z.is_empty() { uniform_plan() } else { p });
+    }
+    if !uniform {
+        for (t, p) in plans.iter().enumerate() {
+            let per: Vec<String> =
+                classes.iter().map(|&c| format!("{} x depth {}", p.depth.iter().filter(|&&d| d == c).count(), c)).collect();
+            log::info!("placement-init: layer {} rows by depth class: {} ({} rows)", t, per.join(", "), p.z.len());
+        }
+    }
+    let nrows = plans.iter().map(|p| p.z.len()).max().unwrap_or(0);
+    if nrows == 0 {
+        return Err(AreaTooSmall("placement area has no legal rows".into()).into());
+    }
 
     // Fixed macros: at their global-placement target, x clamped into the die
     // with one spacing of margin, z snapped to a row start (never row 0, so
@@ -429,13 +572,28 @@ fn abacus_legalize(
         let (tx, tz) = target[m];
         let x_hi = (state.max_x - c.width - sx).max(sx);
         let mx = (tx.round() as i32).clamp(sx, x_hi);
-        let max_r = ((state.max_z - c.depth - sz) / pitch).max(1);
-        let mr = ((tz / f64::from(pitch)).round() as i32).clamp(1, max_r);
-        let mz = mr * pitch;
+        let layer = usize::from(state.tier[m]);
+        // the row starts the macro may take, north to south, and the one
+        // nearest its target
+        let (row_zs, mz): (Vec<i32>, i32) = if uniform {
+            let max_r = ((state.max_z - c.depth - sz) / pitch).max(1);
+            let mr = ((tz / f64::from(pitch)).round() as i32).clamp(1, max_r);
+            ((1..=max_r).map(|r| r * pitch).collect(), mr * pitch)
+        } else {
+            let v: Vec<i32> =
+                plans[layer].z.iter().skip(1).copied().filter(|&z| z + c.depth + sz <= state.max_z).collect();
+            let near = v
+                .iter()
+                .copied()
+                .min_by(|a, b| (f64::from(*a) - tz).abs().partial_cmp(&(f64::from(*b) - tz).abs()).unwrap());
+            let Some(near) = near else {
+                return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
+            };
+            (v, near)
+        };
         if mz + c.depth > state.max_z || mx + c.width > state.max_x {
             return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
         }
-        let layer = usize::from(state.tier[m]);
         let inside = layer >= 1;
         let clear = |x: i32, z: i32| {
             placed.iter().all(|&(ox, oz, ow, od, oin)| {
@@ -458,8 +616,7 @@ fn abacus_legalize(
             xs.sort_unstable();
             xs.dedup();
             let mut best: Option<(f64, i32, i32)> = None;
-            for r in 1..=max_r {
-                let z = r * pitch;
+            for &z in &row_zs {
                 if z + c.depth > state.max_z {
                     break;
                 }
@@ -486,9 +643,9 @@ fn abacus_legalize(
         let mut close = |rects: &[[i32; 4]], t: usize| {
             for k in rects {
                 let (x0, z0, x1, z1) = (mx + k[0], mz + k[1], mx + k[2] + 1, mz + k[3] + 1);
-                for r in 0..nrows {
-                    let rz = r as i32 * pitch;
-                    if rz < z1 + sz && z0 - sz < rz + max_depth {
+                for r in 0..plans[t].z.len() {
+                    let (rz, rd) = (plans[t].z[r], plans[t].depth[r]);
+                    if rz < z1 + sz && z0 - sz < rz + rd {
                         // left cells need x + width + sx <= x0; right cells x >= x1 + sx
                         blocked[r * tiers + t].push((x0, x1 + sx));
                     }
@@ -511,6 +668,9 @@ fn abacus_legalize(
     let mut segs_of_row: Vec<Vec<usize>> = vec![Vec::new(); nrows * tiers];
     for r in 0..nrows {
         for t in 0..tiers {
+            if r >= plans[t].z.len() {
+                continue;
+            }
             let mut b = blocked[r * tiers + t].clone();
             b.sort();
             let mut lo = 0;
@@ -554,52 +714,93 @@ fn abacus_legalize(
         x + f64::from(cur.w - w)
     };
 
+    let mut spilled = 0usize;
     for &ci in &order {
         let cell = state.cells[ci];
         let w = cell.width + sx;
         let (tx, tz) = target[ci];
-        let r0 = ((tz / f64::from(pitch)).round() as i64).clamp(0, nrows as i64 - 1) as usize;
+        let t = usize::from(state.tier[ci]);
+        let pl = &plans[t];
+        let nr = pl.z.len() as i64;
+        let r0 = if uniform {
+            ((tz / f64::from(pitch)).round() as i64).clamp(0, nr - 1) as usize
+        } else {
+            // the row nearest in z, whatever its class
+            let j = pl.z.partition_point(|&z| f64::from(z) < tz);
+            if j == 0 {
+                0
+            } else if j >= pl.z.len() {
+                pl.z.len() - 1
+            } else if tz - f64::from(pl.z[j - 1]) <= f64::from(pl.z[j]) - tz {
+                j - 1
+            } else {
+                j
+            }
+        };
+        let own = class_depth(&classes, cell.depth);
         let mut best: Option<(usize, f64)> = None;
-        let mut d = 0usize;
-        loop {
-            let mut any = false;
-            for &sgn in &[-1i64, 1] {
-                if d == 0 && sgn == 1 {
-                    continue;
-                }
-                let r = r0 as i64 + sgn * d as i64;
-                if r < 0 || r >= nrows as i64 {
-                    continue;
-                }
-                any = true;
-                let r = r as usize;
-                let dz = (r as f64 * f64::from(pitch) - tz).abs();
-                if let Some((_, bc)) = best {
-                    if dz * dz >= bc {
+        // place.row_classes: the rows of the cell's own class first; a deeper
+        // row only when none of those has room
+        for strict in [true, false] {
+            let mut d = 0usize;
+            loop {
+                let mut any = false;
+                for &sgn in &[-1i64, 1] {
+                    if d == 0 && sgn == 1 {
                         continue;
                     }
-                }
-                for &si in &segs_of_row[r * tiers + usize::from(state.tier[ci])] {
-                    let row = &rows[si];
-                    if row.used + w > row.hi - row.lo {
+                    let r = r0 as i64 + sgn * d as i64;
+                    if r < 0 || r >= nr {
                         continue;
                     }
-                    let x = trial(row, tx, w);
-                    let cost = (x - tx) * (x - tx) + dz * dz;
-                    if best.map_or(true, |(_, bc)| cost < bc) {
-                        best = Some((si, cost));
+                    any = true;
+                    let r = r as usize;
+                    let dz = (f64::from(pl.z[r]) - tz).abs();
+                    if let Some((_, bc)) = best {
+                        if dz * dz >= bc {
+                            continue;
+                        }
+                    }
+                    if !uniform && (if strict { pl.depth[r] != own } else { pl.depth[r] < cell.depth }) {
+                        continue;
+                    }
+                    for &si in &segs_of_row[r * tiers + t] {
+                        let row = &rows[si];
+                        if row.used + w > row.hi - row.lo {
+                            continue;
+                        }
+                        let x = trial(row, tx, w);
+                        let cost = (x - tx) * (x - tx) + dz * dz;
+                        if best.map_or(true, |(_, bc)| cost < bc) {
+                            best = Some((si, cost));
+                        }
                     }
                 }
-            }
-            if !any {
-                break;
-            }
-            d += 1;
-            if let Some((_, bc)) = best {
-                let dzmin = (d as f64 - 1.0) * f64::from(pitch);
-                if dzmin * dzmin >= bc {
+                if !any {
                     break;
                 }
+                d += 1;
+                if let Some((_, bc)) = best {
+                    let dzmin = if uniform {
+                        (d as f64 - 1.0) * f64::from(pitch)
+                    } else {
+                        // the nearer of the two rows d away (rows are sorted by z)
+                        [r0 as i64 - d as i64, r0 as i64 + d as i64]
+                            .iter()
+                            .filter(|&&r| r >= 0 && r < nr)
+                            .map(|&r| (f64::from(pl.z[r as usize]) - tz).abs())
+                            .fold(f64::INFINITY, f64::min)
+                    };
+                    if dzmin * dzmin >= bc {
+                        break;
+                    }
+                }
+            }
+            if uniform || best.is_some() {
+                break;
+            }
+            if strict {
+                spilled += 1;
             }
         }
         let Some((si, _)) = best else {
@@ -631,7 +832,8 @@ fn abacus_legalize(
     let mut out = Vec::with_capacity(nrows * tiers);
     for (ri, segs) in segs_of_row.iter().enumerate() {
         let r = ri / tiers;
-        let z = r as i32 * pitch;
+        // (a layer with fewer rows has no segments at this index)
+        let z = plans[ri % tiers].z.get(r).copied().unwrap_or(0);
         let mut all = Vec::new();
         for &si in segs {
             let row = &rows[si];
@@ -659,6 +861,16 @@ fn abacus_legalize(
         }
         out.push(all);
     }
+    let std: Vec<usize> = (0..n).filter(|&i| !is_macro[i]).collect();
+    let mean = |f: &dyn Fn(usize) -> f64| std.iter().map(|&i| f(i)).sum::<f64>() / std.len().max(1) as f64;
+    let dz = |i: usize| (f64::from(state.positions[i].1) - target[i].1).abs();
+    log::info!(
+        "placement-init: legalizer moved the cells {:.1} in x and {:.1} in z on average (z max {:.0}){}",
+        mean(&|i| (f64::from(state.positions[i].0) - target[i].0).abs()),
+        mean(&dz),
+        std.iter().map(|&i| dz(i)).fold(0.0, f64::max),
+        if spilled > 0 { format!("; {} cells in a row of a deeper class", spilled) } else { String::new() }
+    );
     Ok(out)
 }
 
@@ -741,4 +953,89 @@ fn placement_is_legal_fast(state: &PlacementState, macros: &[usize]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn depth_classes_join_one_block_apart() {
+        assert_eq!(depth_classes([4, 7, 14, 7, 4].into_iter()), vec![4, 7, 14]);
+        // the comparator MUX (8) and the 7-deep cells share rows of 8
+        assert_eq!(depth_classes([4, 7, 8, 10].into_iter()), vec![4, 8, 10]);
+        assert_eq!(class_depth(&[4, 8, 10], 7), 8);
+        assert_eq!(class_depth(&[4, 8, 10], 4), 4);
+        assert_eq!(class_depth(&[4, 8, 10], 10), 10);
+    }
+
+    #[test]
+    fn class_rows_lie_where_the_cells_are() {
+        // shallow cells everywhere, deep cells only in the south half
+        let classes = [4, 14];
+        let mut demand: Vec<Vec<(f64, i32)>> = vec![Vec::new(), Vec::new()];
+        for i in 0..400 {
+            demand[0].push((f64::from(i), 11));
+        }
+        for i in 0..40 {
+            demand[1].push((200.0 + f64::from(i) * 5.0, 17));
+        }
+        let (cap, max_z, sz) = (208, 400, 8);
+        let p = plan_class_rows(&classes, &mut demand, cap, max_z, sz).unwrap();
+        for r in 0..p.z.len() {
+            assert!(p.z[r] >= 0 && p.z[r] + p.depth[r] <= max_z, "row {} outside the die", r);
+            if r > 0 {
+                assert!(p.z[r] >= p.z[r - 1] + p.depth[r - 1] + sz, "rows {} and {} too close", r - 1, r);
+            }
+        }
+        // every class can hold its cells
+        for (k, &c) in classes.iter().enumerate() {
+            let rows = p.depth.iter().filter(|&&d| d == c).count() as i32;
+            let width: i32 = demand[k].iter().map(|d| d.1).sum();
+            assert!(rows * cap >= width, "class {}: {} rows for {} blocks of cells", c, rows, width);
+        }
+        // the deep rows are in the south half, the shallow rows over the whole die
+        let deep: Vec<i32> = p.z.iter().zip(&p.depth).filter(|(_, &d)| d == 14).map(|(&z, _)| z).collect();
+        assert!(deep.iter().all(|&z| z >= 150), "deep rows at {:?}", deep);
+        let shallow: Vec<i32> = p.z.iter().zip(&p.depth).filter(|(_, &d)| d == 4).map(|(&z, _)| z).collect();
+        assert!(shallow[0] < 30 && *shallow.last().unwrap() > 330, "shallow rows at {:?}", shallow);
+        // a die too small for the rows is an error (the caller grows it)
+        assert!(plan_class_rows(&classes, &mut demand, cap, 200, sz).is_err());
+    }
+
+    #[test]
+    fn row_classes_legalize_a_netlist() {
+        let nl = crate::netlist::parse_yosys_json(&std::fs::read_to_string("examples/tinycpu_seq_synth.json").unwrap()).unwrap();
+        let lib = CellLibrary::for_netlist(&nl);
+        let cfg = PlacerConfig::default();
+        let placement = place(&nl, &lib, &cfg).unwrap();
+        let mut state = PlacementState::build(&nl, &lib, &placement, &cfg).unwrap();
+        let n = state.cells.len();
+        let mut rng = SimpleRng::new(7);
+        let target: Vec<(f64, f64)> = (0..n)
+            .map(|_| (rng.next_f64() * f64::from(state.max_x - 20), rng.next_f64() * f64::from(state.max_z - 20)))
+            .collect();
+        let classes = depth_classes(state.cells.iter().map(|c| c.depth));
+        assert!(classes.len() >= 2, "the test needs cells of several depths: {:?}", classes);
+        abacus_legalize(&mut state, &target, &[], &[], &classes).unwrap();
+        assert!(placement_is_legal_fast(&state, &[]));
+        // a row holds one depth class, and rows keep spacing_z whatever their depth
+        let mut rows: std::collections::BTreeMap<i32, Vec<i32>> = std::collections::BTreeMap::new();
+        for (i, &(_, z)) in state.positions.iter().enumerate() {
+            rows.entry(z).or_default().push(class_depth(&classes, state.cells[i].depth));
+        }
+        let rows: Vec<(i32, Vec<i32>)> = rows.into_iter().collect();
+        for (z, c) in &rows {
+            assert!(c.iter().all(|&d| d == c[0]), "row at z {} mixes classes {:?}", z, c);
+        }
+        for w in rows.windows(2) {
+            assert!(w[1].0 >= w[0].0 + w[0].1[0] + state.spacing_z, "rows at z {} and {} too close", w[0].0, w[1].0);
+        }
+        assert!(rows.len() >= 2);
+        // without classes: one pitch, as before
+        let mut plain = PlacementState::build(&nl, &lib, &placement, &cfg).unwrap();
+        abacus_legalize(&mut plain, &target, &[], &[], &[]).unwrap();
+        let pitch = plain.cells.iter().map(|c| c.depth).max().unwrap() + plain.spacing_z;
+        assert!(plain.positions.iter().all(|&(_, z)| z % pitch == 0));
+    }
 }
