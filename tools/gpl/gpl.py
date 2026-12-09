@@ -21,6 +21,8 @@ bisection and a best layer order: docs/routing_3d.md), then placed in one
 layer crossed in placement STA. The output gets "tiers": {cell name: layer}.
 A macro keeps the layer the problem names ("macro.layer", its pin layer); on
 layer t >= 1 its body fills the layer below (t - 1) over its whole footprint.
+--wall-w (off by default) makes that body a wall for the connections that
+would change layer inside its footprint (tools/gpl/walls.py).
 """
 import argparse
 import json
@@ -32,6 +34,7 @@ import torch
 
 import fm
 from macro import MacroPlacer
+from walls import Walls
 
 
 def load(path, dev):
@@ -220,6 +223,8 @@ class Timing:
         al = np.where(comb, lev[np.maximum(self.dc, 0)], 0)
         self.levels = [np.nonzero(comb & (al == l))[0] for l in range(1, lev.max() + 1)]
         self.w = np.zeros(len(src))
+        # extra delay per arc (rt), set by --wall-w: detours round macro bodies
+        self.extra = None
         self.tsrc = torch.tensor(self.src, device=dev)
         self.tdst = torch.tensor(self.dst, device=dev)
         self.tw = torch.zeros(len(src), device=dev)
@@ -227,6 +232,8 @@ class Timing:
 
     def sta(self, px, pz, cell_x, cell_z):
         wd = (np.abs(px[self.src] - px[self.dst]) + np.abs(pz[self.src] - pz[self.dst])) / BLOCKS_PER_RT + self.via
+        if self.extra is not None:
+            wd = wd + self.extra
         clk = np.zeros(self.n + 1)
         if self.clk_port is not None and not self.uniform_clock:
             clk[: self.n] = (np.abs(cell_x - px[self.clk_port]) + np.abs(cell_z - pz[self.clk_port])) / BLOCKS_PER_RT
@@ -290,6 +297,19 @@ def main():
                     help="stacked layers: placement-STA delay of a layer change")
     ap.add_argument("--fm-tol", type=float, default=0.02,
                     help="stacked layers: allowed padded-mass imbalance between layers")
+    ap.add_argument("--wall-w", type=float, default=0.0,
+                    help="stacked layers with macro bodies inside the stack: weight of the detour of every "
+                         "connection that has to leave a body's footprint to change layer (1 = a block of "
+                         "detour counts as a block of wire; also added to placement STA and to the critical "
+                         "arcs at --timing-w). 0 = off: bodies are density only (tools/gpl/walls.py)")
+    ap.add_argument("--wall-margin", type=float, default=8.0,
+                    help="--wall-w: a connection counts as inside a footprint until it reaches this far out of it")
+    ap.add_argument("--wall-fm", type=int, default=1,
+                    help="--wall-w: 1 = the layer partition pulls a net cut by an earlier split to adjacent layers "
+                         "(terminal propagation), so fewer nets skip a layer and can have a body between their ends; "
+                         "0 = the partition is the one without --wall-w")
+    ap.add_argument("--wall-start-it", type=int, default=100,
+                    help="--wall-w: first iteration with the term (the first placement STA is at 100)")
     ap.add_argument("--macro-place", choices=["sa", "push"], default="push",
                     help="two or more tier macros: 'push' (default) = push overlapping footprints apart "
                          "(the Rust legalizer moves macros that still meet); 'sa' (opt-in) = once placement "
@@ -366,8 +386,13 @@ def main():
             for j, i in enumerate(body):
                 fixed_t[n + j] = body[i]
                 fm_mass.append(body_mass[i])
-            part = fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
-                                  log=lambda m: print(m, flush=True))[:n]
+            if a.wall_w > 0 and body and a.wall_fm:
+                # bodies as walls: fewer nets that skip a layer (fm.py, terminal propagation)
+                part = fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
+                                      log=lambda m: print(m, flush=True), terminals=True)[:n]
+            else:
+                part = fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
+                                      log=lambda m: print(m, flush=True))[:n]
             if body:
                 print(f"[gpl] macros per pin layer: {[sum(1 for t in mac_layer.values() if t == l) for l in range(tiers)]}"
                       f", {len(body)} bodies inside the stack", flush=True)
@@ -447,12 +472,28 @@ def main():
     pin_total_cap = None
     in_rt = a.in_rt if a.in_rt is not None else IN_RT
     timing = Timing(D, dev, part, a.via_rt, a.clock_model == "uniform", in_rt, not a.io_untimed, a.out_slack) if a.timing_w > 0 else None
+    # macro bodies inside the stack as walls (off: `walls` stays None and nothing below changes)
+    walls = None
+    wall_on = False
+    if a.wall_w > 0 and body:
+        walls = Walls(P, part, body, w, d, dev, a.wall_margin)
+        if timing is not None:
+            walls.link_timing(timing)
+        print(f"[gpl] walls: {len(body)} bodies, {walls.n - walls.n_plane} connections straddle a body's layer, "
+              f"{walls.n_plane} are in one, weight {a.wall_w}, margin {a.wall_margin}", flush=True)
 
     def run_sta(update):
         with torch.no_grad():
             px, pz = pins_xy(pos)
+            if walls is not None and wall_on:
+                walls.to_timing(timing, px, pz, pos, BLOCKS_PER_RT)
             a_ = [v.cpu().double().numpy() for v in (px, pz, pos[:, 0], pos[:, 1])]
-        return timing.update(*a_, a.timing_span) if update else timing.sta(*a_)
+        if not update:
+            return timing.sta(*a_)
+        r = timing.update(*a_, a.timing_span)
+        if walls is not None:
+            walls.from_timing(timing, a.timing_w)
+        return r
 
     def pins_xy(p):
         base = p[cidx] - half[cidx]  # origin of owning cell
@@ -492,6 +533,8 @@ def main():
         loss = wl + lam_d * den
         if a.timing_w > 0:
             loss = loss + a.timing_w * timing.loss(px, pz)
+        if walls is not None and wall_on:
+            loss = loss + walls.loss(px, pz, p, a.wall_w)
         if phi_ps is not None:
             for sel, phi_p in zip(pin_sel, phi_ps):
                 loss = loss + lam_p * (pin_mass * bins.sample(phi_p, px[sel], pz[sel])).sum()
@@ -609,6 +652,8 @@ def main():
             mp_end = it + a.macro_refine_it
             if mp_fix is None:
                 break
+        if walls is not None and it >= a.wall_start_it:
+            wall_on = True
         if a.timing_w > 0 and it >= 100 and it % 10 == 0:
             T_now, n_crit = run_sta(True)
             if it % a.log_every == 0:
@@ -664,7 +709,25 @@ def main():
         h = float(hpwl(px, pz, pin_net, n_nets))
         orig = (pos - half).cpu().numpy()
     if timing:
+        wall_on = False
+        timing.extra = None
         print(f"[gpl] placement STA period (dist/{BLOCKS_PER_RT}, skew incl., high excl.): {run_sta(False)[0]:.0f}", flush=True)
+    if body:
+        # what the bodies cost this placement, with or without the term (log only)
+        wr = walls if walls is not None else Walls(P, part, body, w, d, dev, a.wall_margin)
+        with torch.no_grad():
+            (n_c, n_in, forced), (p_c, p_in, p_forced) = wr.stats(px, pz, pos)
+            line = (f"[gpl] walls: {n_c} connections straddle a body's layer, {n_in} of them inside its footprint "
+                    f"(forced detour {forced:.0f} blocks); {p_c} are in a body's layer, {p_in} of them across its "
+                    f"footprint ({p_forced:.0f} blocks)")
+            if timing:
+                if wr.t_idx is None:
+                    wr.link_timing(timing)
+                wr.margin = 1.0
+                wr.to_timing(timing, px, pz, pos, BLOCKS_PER_RT)
+                line += f", placement STA period with it {run_sta(False)[0]:.0f}"
+                timing.extra = None
+        print(line, flush=True)
     dt = time.time() - t_start
     mem = torch.cuda.max_memory_allocated() / 2**20 if dev == "cuda" else 0
     print(f"[gpl] done: HPWL {h:.0f} overflow {float(ovf):.3f} iters {it+1} "

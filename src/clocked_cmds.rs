@@ -175,6 +175,9 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     if let Some(dump) = crate::config::get().diag.dump_routes.clone() {
         crate::dump_routes(&dump, &nl, &placement, &routing)?;
     }
+    if crate::config::get().diag.wall_report {
+        sim::walls::report(&nl, &celllib, &placement, &routing, 10);
+    }
     if routing.stats.failed_nets > 0 {
         anyhow::bail!("{} nets failed to route", routing.stats.failed_nets);
     }

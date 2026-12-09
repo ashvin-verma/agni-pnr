@@ -197,6 +197,10 @@ fn gpl(c: &config::Config, netlist: &str, dir: &Path, cli: &Cli) -> Result<PathB
     if c.place.macro_place != config::GplMacroPlace::Push {
         cmd.arg("--macro-place").arg(c.place.macro_place.as_str());
     }
+    if c.place.wall_weight > 0.0 {
+        // macro bodies inside the stack as walls (off: gpl's default path, untouched)
+        cmd.arg("--wall-w").arg(c.place.wall_weight.to_string());
+    }
     if c.route.clock_tree == config::ClockTree::Htree && c.route.tree.gpl_uniform_clock {
         // a balanced clock tree arrives at every flop at the same time
         cmd.arg("--clock-model").arg("uniform");

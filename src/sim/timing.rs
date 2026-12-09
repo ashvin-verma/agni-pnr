@@ -55,6 +55,8 @@ pub struct Path {
     pub dist: i32,
     /// (net, wire delay, distance) from the endpoint back to the flop
     pub nets: Vec<(NetId, i32, i32)>,
+    /// sink pin of each entry of `nets`
+    pub sinks: Vec<Option<Pos3>>,
 }
 
 fn setup(cell: u32) -> i32 {
@@ -174,11 +176,26 @@ impl Graph {
     /// clk_from - clk_to + clk->Q + gates + wires + setup; output ports
     /// count the sample lead (1) as setup and have no capture clock.
     fn run(&self, wire: WireModel, skew: bool, gate: bool) -> Vec<Path> {
-        let w = |a: &Arc| match wire {
-            WireModel::Routed => a.routed,
-            WireModel::Ideal => a.dist / SPAN,
-            WireModel::Zero => 0,
-        };
+        self.run_w(
+            &|a: &Arc| match wire {
+                WireModel::Routed => a.routed,
+                WireModel::Ideal => a.dist / SPAN,
+                WireModel::Zero => 0,
+            },
+            skew,
+            gate,
+        )
+    }
+
+    /// Worst paths with the routed wire delays (skew and gate delays
+    /// included), each arc's delay passed through `f(net, sink pin, routed
+    /// delay)`: what the period would be with some arcs routed differently
+    /// (`sim::walls`).
+    pub fn paths_with(&self, f: &dyn Fn(NetId, Option<Pos3>, i32) -> i32) -> Vec<Path> {
+        self.run_w(&|a: &Arc| f(a.net, a.sink, a.routed), true, true)
+    }
+
+    fn run_w(&self, w: &dyn Fn(&Arc) -> i32, skew: bool, gate: bool) -> Vec<Path> {
         // net -> (arrival, driving node or None for a flop, flop index)
         let mut at: HashMap<NetId, (i32, Option<usize>, usize)> = HashMap::new();
         for (i, (_, q, c2q, clk)) in self.flops.iter().enumerate() {
@@ -214,6 +231,7 @@ impl Graph {
                 wire: w(&e.arc),
                 dist: e.arc.dist,
                 nets: vec![(e.arc.net, w(&e.arc), e.arc.dist)],
+                sinks: vec![e.arc.sink],
             };
             p.total = v.0 + w(&e.arc) + p.setup() - clk_to;
             let mut net = e.arc.net;
@@ -230,6 +248,7 @@ impl Graph {
                 p.wire += w(a);
                 p.dist += a.dist;
                 p.nets.push((a.net, w(a), a.dist));
+                p.sinks.push(a.sink);
                 net = a.net;
             }
             out.push(p);

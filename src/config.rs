@@ -109,6 +109,12 @@ section!(
         /// gpl macro placement with >= 2 tier macros: push (default) or sa
         /// (legalize + anneal, docs/macro_placement.md); `flow`
         macro_place: GplMacroPlace = GplMacroPlace::Push,
+        /// gpl `--wall-w` (`flow`): weight of the macro-wall term, 0 = off. A macro body
+        /// inside the stack (`macros.stack`) is a wall in its layer; with a weight, gpl
+        /// counts the detour of every connection that has to leave a body's footprint
+        /// to change layer as wire (1 = block for block), in the objective and in
+        /// placement STA (docs/routing_3d.md section 5.6)
+        wall_weight: f64 = 0.0,
         /// extra gpl.py arguments (`flow`)
         gpl_args: Vec<String> = Vec::new(),
         /// reuse a saved positions.json instead of running the placer (`flow`)
@@ -149,6 +155,11 @@ section!(Macros {
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)
     stack: MacroStack = MacroStack::Auto,
+    /// `stack: auto` thresholds: a macro moves inside only if that makes the die this
+    /// much smaller (fraction), and none moves unless the die ends `stack_min_gain`
+    /// smaller (docs/routing_3d.md section 5.5)
+    stack_step_gain: f64 = 0.02,
+    stack_min_gain: f64 = 0.10,
 });
 
 section!(
@@ -528,6 +539,10 @@ section!(
         /// route-only stacking audit at the hard-pass end and every accepted
         /// sink repair. AGNI_STACK_AUDIT
         stack_audit: bool = false,
+        /// after routing, print what the macro bodies inside the stack cost: connections
+        /// forced round a body, their wire and repeater delay, and the period without them
+        /// (`sim::walls`, docs/routing_3d.md section 5.6)
+        wall_report: bool = false,
         /// AGNI_MC_PULSE
         mc_pulse: bool = false,
         /// stop the process right after the clock/reset trees are built (route.clock_tree
@@ -887,6 +902,14 @@ impl Config {
         }
         if !(self.place.macro_pack > 0.0 && self.place.macro_pack <= 1.0) {
             bail!("place.macro_pack = {}: expected a fraction in (0, 1]", self.place.macro_pack);
+        }
+        if !(self.place.wall_weight >= 0.0) {
+            bail!("place.wall_weight = {}: expected 0 (off) or a positive weight", self.place.wall_weight);
+        }
+        for (k, v) in [("stack_step_gain", self.macros.stack_step_gain), ("stack_min_gain", self.macros.stack_min_gain)] {
+            if !(0.0..1.0).contains(&v) {
+                bail!("macros.{} = {}: expected a fraction in [0, 1)", k, v);
+            }
         }
         if self.signoff.burnout.mode == BurnMode::Window && self.signoff.burnout.window == 0 {
             bail!("signoff.burnout.window = 0: use signoff.burnout: off to skip the measurement");
