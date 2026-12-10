@@ -24,6 +24,8 @@ enum WireModel {
 struct Arc {
     net: NetId,
     sink: Option<Pos3>,
+    /// the driver's pin
+    src: Option<Pos3>,
     routed: i32,
     dist: i32,
 }
@@ -55,6 +57,8 @@ pub struct Path {
     pub dist: i32,
     /// (net, wire delay, distance) from the endpoint back to the flop
     pub nets: Vec<(NetId, i32, i32)>,
+    /// (driver pin, sink pin) of each entry of `nets`
+    pub pins: Vec<(Option<Pos3>, Option<Pos3>)>,
 }
 
 fn setup(cell: u32) -> i32 {
@@ -80,6 +84,8 @@ pub struct Graph {
     /// flop id, Q net, clk->Q, clock arrival
     flops: Vec<(u32, NetId, i32, i32)>,
     missing: usize,
+    /// driver of every net: "type#cell id" (report only)
+    driver_name: HashMap<NetId, String>,
 }
 
 impl Graph {
@@ -105,7 +111,7 @@ impl Graph {
                 (Some(a), Some(b)) => (a.x - b.x).abs() + (a.z - b.z).abs(),
                 _ => 0,
             };
-            Arc { net, sink: at, routed: routed.unwrap_or(0), dist }
+            Arc { net, sink: at, src, routed: routed.unwrap_or(0), dist }
         };
         let (mut nodes, mut ends, mut flops) = (Vec::new(), Vec::new(), Vec::new());
         for c in &nl.cells {
@@ -167,7 +173,16 @@ impl Graph {
         }
         let mut slots: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
         let nodes = order.into_iter().filter_map(|i| slots[i].take()).collect();
-        Graph { nodes, ends, flops, missing }
+        let driver_name = nl
+            .nets
+            .iter()
+            .filter_map(|n| {
+                let (cid, port) = n.driver.as_ref()?;
+                let t = if *cid == u32::MAX { format!("port {}", port) } else { format!("{}#{}", cells.get(cid)?.cell_type, cid) };
+                Some((n.id, t))
+            })
+            .collect();
+        Graph { nodes, ends, flops, missing, driver_name }
     }
 
     /// Worst register-launched path per endpoint, worst first. `total` =
@@ -214,6 +229,7 @@ impl Graph {
                 wire: w(&e.arc),
                 dist: e.arc.dist,
                 nets: vec![(e.arc.net, w(&e.arc), e.arc.dist)],
+                pins: vec![(e.arc.src, e.arc.sink)],
             };
             p.total = v.0 + w(&e.arc) + p.setup() - clk_to;
             let mut net = e.arc.net;
@@ -230,6 +246,7 @@ impl Graph {
                 p.wire += w(a);
                 p.dist += a.dist;
                 p.nets.push((a.net, w(a), a.dist));
+                p.pins.push((a.src, a.sink));
                 net = a.net;
             }
             out.push(p);
@@ -325,6 +342,31 @@ impl Graph {
                 p.to as i32,
                 big.join(" ")
             );
+        }
+        // the worst path hop by hop, launch first: driver, pins, wire
+        if let Some(p) = worst.first() {
+            let (mut zero, mut one) = (0, 0);
+            for ((net, w, d), (src, sink)) in p.nets.iter().zip(&p.pins).rev() {
+                zero += (*w == 0) as usize;
+                one += (*w == 1) as usize;
+                let xz = |q: &Option<Pos3>| q.map_or("?".to_string(), |q| format!("{},{},{}", q.x, q.y, q.z));
+                let (dx, dz) = match (src, sink) {
+                    (Some(a), Some(b)) => (b.x - a.x, b.z - a.z),
+                    _ => (0, 0),
+                };
+                println!(
+                    "TIMING hop net {:5} {:16} {} -> {}  dx {:4} dz {:4}  dist {:3}  wire {} rt",
+                    net,
+                    self.driver_name.get(net).map_or("?", |s| s.as_str()),
+                    xz(src),
+                    xz(sink),
+                    dx,
+                    dz,
+                    d,
+                    w
+                );
+            }
+            println!("TIMING worst path: {} hops, {} with 0 rt of wire, {} with 1 rt", p.nets.len(), zero, one);
         }
         let k = worst.len().min(n).max(1);
         let mean = |f: &dyn Fn(&Path) -> i32| worst.iter().take(k).map(|p| f(p) as f64).sum::<f64>() / k as f64;

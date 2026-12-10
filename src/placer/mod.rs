@@ -188,6 +188,49 @@ fn target_util() -> Option<f64> {
 // (`effective_area`): the footprints with spacing fill at most this share.
 // Config key `place.macro_pack` (0.5, was AGNI_MACRO_PACK; docs/macro_placement.md).
 
+/// `place.row_classes`: rows as deep as their own cells (docs/routing_3d.md
+/// section 5.6) instead of one pitch from the deepest standard cell.
+pub(crate) fn row_classes() -> bool {
+    crate::config::get().place.row_classes
+}
+
+/// Row depth classes for `place.row_classes`, ascending: one per distinct
+/// standard-cell depth, except that a depth one block under a class joins it
+/// (7 and 8 share rows of 8: a class of its own would cost more in row
+/// displacement than the block saves).
+fn depth_classes(depths: impl Iterator<Item = i32>) -> Vec<i32> {
+    let mut d: Vec<i32> = depths.collect();
+    d.sort_unstable();
+    d.dedup();
+    let mut out: Vec<i32> = Vec::new();
+    for &x in d.iter().rev() {
+        if out.last().map_or(true, |&c| c - x > 1) {
+            out.push(x);
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// The class of a cell depth: the shallowest class that holds it.
+fn class_depth(classes: &[i32], depth: i32) -> i32 {
+    classes.iter().copied().find(|&c| c >= depth).unwrap_or(depth)
+}
+
+/// Depth classes of the netlist's standard cells (empty without `place.row_classes`).
+fn netlist_depth_classes(netlist: &Netlist, celllib: &CellLibrary) -> Vec<i32> {
+    if !row_classes() {
+        return Vec::new();
+    }
+    depth_classes(
+        netlist
+            .cells
+            .iter()
+            .filter(|c| !celllib.macros.contains_key(&c.cell_type))
+            .map(|c| cell_def_for(celllib, &c.cell_type).depth),
+    )
+}
+
 /// Row pitch of the standard cells (macros span many rows).
 fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
     let max_depth = netlist
@@ -328,6 +371,8 @@ fn stacked_macro_area(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32
 /// flat macro its body plus spacing, a tier macro only its riser strips.
 fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i64 {
     let pitch = i64::from(std_row_pitch(netlist, celllib, sz));
+    // place.row_classes: a cell takes a row of its own depth class
+    let classes = netlist_depth_classes(netlist, celllib);
     netlist
         .cells
         .iter()
@@ -340,6 +385,9 @@ fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i6
                     .map(|r| i64::from(r[2] - r[0] + 1 + sx) * i64::from(r[3] - r[1] + 1 + sz))
                     .sum(),
                 Some(_) => i64::from(def.width + sx) * i64::from(def.depth + sz),
+                None if !classes.is_empty() => {
+                    i64::from(def.width + sx) * i64::from(class_depth(&classes, def.depth) + sz)
+                }
                 None => i64::from(def.width + sx) * pitch,
             }
         })

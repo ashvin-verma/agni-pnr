@@ -134,6 +134,10 @@ section!(
         port_pitch: i32 = 4,
         /// --max-chunks-x / --max-chunks-z (`flow`)
         max_chunks: Option<i32> = None,
+        /// denser rows (docs/routing_3d.md section 5.6): every standard-cell row is as deep
+        /// as its own depth class (cell depth + spacing_z) instead of the deepest cell of the
+        /// design; the die, gpl's cell mass and the legalizer follow. Off = one row pitch
+        row_classes: bool = false,
     }
 );
 

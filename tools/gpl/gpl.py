@@ -318,6 +318,9 @@ def main():
                     help="placement-STA clock arrival: Manhattan distance from the clock port / 13.5 "
                          "(port, the routed ordinary clock net) or the same at every flop (uniform, "
                          "route.clock_tree: htree)")
+    ap.add_argument("--pin", default=None,
+                    help="JSON {cell name: [x, z] or [x, z, layer]}: cells held at these origins (and on "
+                         "that layer) for the whole run (experiment: tools/route3d/chain_stack.py)")
     ap.add_argument("--compile", action="store_true")
     ap.add_argument("--log-every", type=int, default=50)
     a = ap.parse_args()
@@ -345,10 +348,13 @@ def main():
                  if "macro" in c and c["macro"].get("tier", 0) > 0}
     is_edge_macro = torch.tensor(["macro" in c and i not in tier_keep for i, c in enumerate(P["cells"])],
                                  device=dev)
-    mass = torch.where(is_macro, (w + sx) * (d + sz), (w + sx) * pitch)
+    # place.row_classes: a cell carries "pitch", the row of its own depth class
+    cpitch = torch.tensor([float(c.get("pitch", pitch)) for c in P["cells"]], device=dev)
+    mass = torch.where(is_macro, (w + sx) * (d + sz), (w + sx) * cpitch)
     for i, ko in tier_keep.items():
         mass[i] = float(sum((r[2] - r[0] + 1 + sx) * (r[3] - r[1] + 1 + sz) for r in ko))
     tiers = int(P.get("tiers", 1))
+    pins = json.load(open(a.pin)) if a.pin else {}
     # pin layer of every macro (place-export decides it: macros in the stack)
     mac_layer = {i: int(c["macro"].get("layer", 0)) for i, c in enumerate(P["cells"]) if "macro" in c}
     # a tier macro on layer t >= 1 has its body in layer t - 1 over its whole footprint:
@@ -358,6 +364,8 @@ def main():
     if tiers >= 2:
         nets_c = [[ci for ci, _ in net["eps"] if ci >= 0] for net in P["nets"]]
         fixed_t = dict(mac_layer)
+        fixed_t.update({i: int(pins[c["name"]][2]) for i, c in enumerate(P["cells"])
+                        if len(pins.get(c["name"], ())) > 2})
         if tiers == 2:
             part = fm.partition(n, nets_c, mass.cpu().tolist(), fixed_t, tol=a.fm_tol, seed=a.seed,
                                 log=lambda m: print(m, flush=True))
@@ -442,6 +450,12 @@ def main():
     lim_lo = half
     lim_hi = torch.stack([W - w / 2, Z - d / 2], 0).T if False else torch.stack([W - w / 2, Z - d / 2], 1)
     lr = a.lr if a.lr > 0 else 0.3 * bins.bw
+    pin_idx = torch.tensor([i for i, c in enumerate(P["cells"]) if c["name"] in pins], dtype=torch.long, device=dev)
+    if pin_idx.numel():
+        pin_pos = torch.tensor([pins[P["cells"][i]["name"]][:2] for i in pin_idx.tolist()],
+                               dtype=pos.dtype, device=dev) + half[pin_idx]
+        with torch.no_grad():
+            pos[pin_idx] = pin_pos
     opt = torch.optim.Adam([pos], lr=lr, betas=(0.9, 0.99))
 
     pin_total_cap = None
@@ -629,6 +643,8 @@ def main():
                     macro_fix[:, 0] = torch.where(macro_fix[:, 0] - lo < hi - macro_fix[:, 0], lo, hi)
                     print(f"[gpl] it {it}: macros fixed at the die edge, centers {macro_fix.cpu().tolist()}", flush=True)
                 pos[macro_idx] = macro_fix
+            if pin_idx.numel():
+                pos[pin_idx] = pin_pos
             if mp_fix is not None:
                 pos[all_mac] = mp_fix
             elif sep is not None:
