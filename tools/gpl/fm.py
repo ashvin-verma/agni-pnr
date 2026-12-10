@@ -212,10 +212,17 @@ def best_order(k, masks, pinned, log=print):
     return [int(x) for x in pos[b]]
 
 
-def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print, order=True):
+def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print, order=True, terminals=False):
     """k layers by recursive bisection: floor(kk / 2) layers against the rest, mass
     in that ratio. `fixed` cells (hard macros) keep the layer they name. With
-    `order`, the layers are then put in the order with the least total span."""
+    `order`, the layers are then put in the order with the least total span.
+
+    `terminals` (terminal propagation, gpl --wall-w): when a group of layers is split
+    again, a net that also has cells in the layers below (above) the group pulls its
+    cells to the group's lower (upper) side, through a fixed zero-mass terminal. A
+    net cut by an earlier split then spans adjacent layers where it can, instead of
+    landing anywhere in the two groups: fewer nets skip a layer, and only a net that
+    skips a layer can have a macro body between its ends."""
     if k < 2:
         raise ValueError(f"layers = {k}")
     nets = [list(dict.fromkeys(c)) for c in nets]
@@ -225,6 +232,8 @@ def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print, order=True
             for c in cs:
                 cell_nets[c].append(ni)
     layer = [0] * n
+    # terminals: the lowest layer each cell can still get (its group's base)
+    low = [0] * n
 
     def split(cells, base, kk):
         if kk == 1:
@@ -234,13 +243,25 @@ def partition_k(n, nets, mass, fixed, k, tol=0.02, seed=0, log=print, order=True
         h = kk // 2
         idx = {c: i for i, c in enumerate(cells)}
         sub = []
+        m_sub = [mass[c] for c in cells]
+        fx = {idx[c]: (0 if fixed[c] < base + h else 1) for c in fixed if c in idx}
+        if terminals:
+            t_lo, t_hi = len(cells), len(cells) + 1
+            m_sub += [0.0, 0.0]
+            fx[t_lo], fx[t_hi] = 0, 1
         for ni in sorted({ni for c in cells for ni in cell_nets[c]}):
             cs = [idx[c] for c in nets[ni] if c in idx]
+            if terminals and len(cs) < len(nets[ni]):
+                below = any(c not in idx and low[c] < base for c in nets[ni])
+                above = any(c not in idx and low[c] >= base + kk for c in nets[ni])
+                if below != above:  # cells on both sides: cut whatever this split does
+                    cs.append(t_lo if below else t_hi)
             if len(cs) >= 2:
                 sub.append(cs)
-        fx = {idx[c]: (0 if fixed[c] < base + h else 1) for c in fixed if c in idx}
-        part = partition(len(cells), sub, [mass[c] for c in cells], fx, tol=tol, seed=seed + base, log=log,
-                         ratio=h / kk)
+        part = partition(len(m_sub), sub, m_sub, fx, tol=tol, seed=seed + base, log=log, ratio=h / kk)
+        for c in cells:
+            if part[idx[c]] == 1:
+                low[c] = base + h
         split([c for c in cells if part[idx[c]] == 0], base, h)
         split([c for c in cells if part[idx[c]] == 1], base + h, kk - h)
 

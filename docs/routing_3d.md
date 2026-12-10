@@ -87,6 +87,11 @@ Evidence tags used below:
     picorv32+macro runs of section 5.4 (450 / 423 / 430 rt; 411 / 377 / 397 with one bin fewer), the
     SHA-256 4-layer runs of section 5.3, and dense pico_soc_rf in 2D (490 / 646 / 522 -> 337 / 347 /
     359). Workaround: `place.gpl_args: ["--bins", "N"]` with N odd. The fix belongs in gpl.
+13. **A macro body inside the stack is a wall, and the walls are cheap** (section 5.7). The
+    connections a body forces round it are 0.2-1.3% of the wire and rarely on the worst path. gpl
+    can avoid them (`place.wall_weight`, off by default): by median 70-84% fewer after routing,
+    and a period inside seed noise. What a body inside costs is room in its layer, not detours, so
+    `auto` keeps its rule: a macro goes inside only for a die 10% smaller.
 
 ## 1. The current model
 
@@ -819,7 +824,8 @@ y origin changes.
 - DRC, LVS, STA, hold and the sign-off are unchanged: they read the routed blocks.
 
 **`auto` moves a macro inside only when it pays**: each macro must shrink the die by 2% and all of
-them together by 10% (`STACK_STEP_GAIN`, `STACK_MIN_GAIN` in `src/placer/mod.rs`). A body inside
+them together by 10% (`macros.stack_step_gain`, `macros.stack_min_gain`; section 5.6 measures them
+again and keeps them). A body inside
 the stack costs routability and period, so a small gain is a loss. pico_soc_rf at 4 layers is the
 evidence: without the thresholds `auto` moved one of its two macros inside for a 0.7% smaller die,
 and the period on seeds 1-3 was 412 / 398 / 347 rt against 341 / 335 / 350 with both under the
@@ -854,8 +860,8 @@ of this design is not settled by one run; the footprint is.
 **What it costs, and what still limits it.**
 
 - A body is a wall one layer thick. Nets between the cells above it and the cells below it go round
-  the footprint, and gpl does not know that (open question 3). pico_soc_rf shows the cost when the
-  die does not shrink in exchange.
+  the footprint, and by default gpl does not know that. Section 5.6 measures it: under 1.3% of the
+  wire, and not what makes pico_soc_rf slower with a body inside.
 - Two planes only. Pin layer 1 is unused (its bodies would stand in the strips of the macros under
   the stack), and the macros inside the stack keep disjoint footprints whatever their pin layer (a
   macro's strips are on the levels of the next layer's bodies). The die cannot go below the larger
@@ -1202,11 +1208,201 @@ LVS PASS); `agni-pnr farm farm/suite.yaml`: 7 of 7 pass and route identically to
 5. **The timing-aware partition is not the lever it was taken for**: the chain's layer changes cost
    less per hop than its hops that stay on a layer, and 8 layers is at 2D's period without it.
 
+### 5.7 Macro bodies as walls: the measured cost and the placer term (`place.wall_weight`)
+
+Section 5.5 left one cost unmeasured: a body inside the stack is a wall one layer thick, and gpl
+placed cells over and under it as if it were not there. This section measures the walls on routed
+designs, adds a term for them to gpl and measures again.
+
+Result in short: the term does what it was built for (by median 70-84% fewer connections forced
+round a body after routing), and the period does not move outside seed noise, because the forced
+detours were under 1.3% of the wire and almost never on the worst path. `place.wall_weight` is off
+by default and `auto` keeps its thresholds.
+
+GPU gpl is not reproducible at a fixed seed (only the layer partition is), so "the same seed" is a
+second draw of the same distribution: compare medians, not pairs. One configuration of pico_soc_rf
+spans 334 to 414 rt over three seeds.
+
+**What a wall forces** (`diag.wall_report: true`, `src/sim/walls.rs`, log lines `WALLS`). Every
+driver -> sink connection is classed against the bodies inside the stack:
+
+| class | the connection | forced detour |
+|---|---|---|
+| `through` | ends on layers on opposite sides of a body's layer, both inside its footprint | leaves the footprint to change layer: 2 (e + 1), e = blocks from the pair's bounding box to the nearest footprint edge |
+| `plane` | both ends in the body's own layer, on opposite sides of the footprint and inside its extent in the other axis | goes round the nearer end of the body |
+| `near` | its bounding box meets a footprint, but a Manhattan route exists | 0 |
+| `macro` | a pin of the macro itself | 0 |
+| `cross` / `flat` | the rest, with / without a layer change | 0 |
+
+After routing every class gets its routed length against need = max(distance, climb) and its
+repeater delay. The cost of the walls is what the forced connections take above the ratio of the
+unforced ones (`cross` 1.18-1.23 x need, `flat` 1.13-1.18 x), and for the period the routed STA of
+the worst register paths is repeated with the forced connections scaled to that ratio.
+
+**The cost before the term.** 4 layers, gpl seeds 1 / 2 / 3, every run on the full bar:
+
+| | pico_soc_rf, `macros.stack: all` (2 bodies) | pico_soc_rf, one body (`auto`, thresholds 0) | pico_tdma8n_rf, `auto` (5 bodies) |
+|---|---|---|---|
+| forced connections | 163 / 124 / 252 | 122 / 97 / 44 | 400 / 319 / 292 |
+| `through`: count, routed / need | 121 / 104 / 220, 2.87 / 1.91 / 2.29x | 115 / 97 / 36, 2.05 / 1.92 / 2.30x | 139 / 186 / 141, 2.43 / 1.66 / 1.78x |
+| `plane`: count, routed / need | 42 / 20 / 32, 1.45 / 1.27 / 1.27x | 7 / 0 / 8, 1.19 / - / 1.50x | 261 / 133 / 151, 1.41 / 1.33 / 1.27x |
+| wire above the unforced ratio (blocks) | 21,037 / 11,610 / 30,193 | 12,891 / 9,961 / 4,266 | 73,821 / 30,104 / 34,927 |
+| share of all connection length | 0.83 / 0.46 / 1.25% | 0.54 / 0.42 / 0.20% | 0.67 / 0.30 / 0.33% |
+| repeater delay above it, summed (rt) | 1,412 / 771 / 2,031 | 861 / 664 / 279 | 5,046 / 2,033 / 2,349 |
+| worst register path, routed -> without the forced detours (rt) | 299 -> 299 / 313 -> 313 / 289 -> 289 | 307 -> 295 / 273 -> 273 / 238 -> 238 | 392 -> 340 / 298 -> 298 / 364 -> 364 |
+
+A `through` connection is routed at about twice its need, but there are few of them: at most 1.3%
+of the wire and of the repeater delay. On 7 of the 9 runs no forced connection is on the worst
+register path. The two exceptions cost 12 rt (pico_soc_rf with one body, seed 1) and 52 rt
+(pico_tdma8n_rf seed 1: three forced connections on a 16-connection path). The last row is the
+report's own path delay, within 3 rt of the sign-off reg2reg.
+
+**The term** (`tools/gpl/walls.py`; gpl `--wall-w`, config `place.wall_weight`, 0 = off). The layer
+of every cell is fixed by the partition before the first iteration, so the connections a body can
+force are known up front: those with ends on opposite sides of a body's layer (`through`
+candidates) and those with both ends in it (`plane` candidates). For each of them
+
+    room   = how far the pair's bounding box is inside the footprint (through) or behind the
+             body (plane), in blocks; negative when the connection is clear of the body
+    detour = 2 relu(room + 8)
+
+and from iteration 100 (the first placement STA) gpl adds
+
+- `wall_w` x detour to the objective (1 = a block of detour counts as a block of wire);
+- `timing_w` x criticality x detour for the arcs placement STA calls critical;
+- detour / 13.5 rt to the arc's delay in placement STA, so a path through a wall is seen as slow.
+
+The gradient reaches both pins and the macro (the wall moves with its macro). Connections of the
+macro's own pins and of top-level ports are left out. The margin of 8 (`--wall-margin`) pushes a
+pair until it is 8 blocks clear of the footprint; the legalizer then moves a cell by 14-17 blocks
+on average, which is why some forced connections are back after legalization (the routed counts
+below are higher than the placement counts). With the key at 0, or with no body inside the stack,
+nothing is built: gpl's output is bit-identical to master (same positions hash on a single-thread
+CPU run, in 2D and at 4 layers with two bodies).
+
+It acts in the placement, not in the layer partition. The partition was tried as well (`--wall-fm
+1`: terminal propagation in the recursive bisection, so a net cut by an earlier split is pulled to
+adjacent layers and fewer nets skip a layer). Over 8 seeds of pico_soc_rf the connections that
+straddle a body fall on 5 seeds and rise on 3 (median 1,036 -> 767, mean 1,024 -> 984), on
+pico_tdma8n_rf the layer span of the cut is not smaller (2,121 / 2,258 / 2,218 against 1,958 /
+2,342 / 1,590), and placement STA is not better (next table). It stays in the code, off.
+
+**Placement level, 8 seeds each** (pico_soc_rf, 4 layers, gpl alone; "with detours" adds the
+forced detours of the final placement to the placement STA; median, range in brackets):
+
+| bodies inside | die | placement STA (rt) | with detours | HPWL | forced `through` (blocks) | forced `plane` (blocks) |
+|---|---|---|---|---|---|---|
+| none (`auto`) | 720 x 720 | 242 (220-267) | 242 | 347k | - | - |
+| none, `place.macro_pack: 0.7` | 688 x 672 | 246 (221-326) | 246 | 329k | - | - |
+| one, term off | 720 x 720 | 245 (221-264) | 253 | 345k | 86 (8,633) | 1 (171) |
+| one, term | 720 x 720 | 246 (234-271) | 246 | 349k | 6 (264) | 1 (12) |
+| one, term + partition | 720 x 720 | 242 (233-259) | 243 | 346k | 2 (209) | 0 (25) |
+| both, term off | 752 x 736 | 246 (235-285) | 265 | 367k | 127 (13,750) | 28 (3,426) |
+| both, term | 752 x 736 | 256 (232-282) | 257 | 384k | 8 (375) | 2 (127) |
+| both, term + partition | 752 x 736 | 262 (212-299) | 262 | 380k | 6 (172) | 2 (156) |
+| both, partition only | 752 x 736 | 262 (213-285) | 272 | 372k | 134 (13,960) | 32 (4,500) |
+| both, `place.target_util: 0.71` | 784 x 784 | 242 (232-263) | 253 | 382k | 120 (11,188) | 23 (4,040) |
+
+The term removes over 90% of the forced connections for 1.3% (one body) to 4.6% (both) more HPWL.
+In placement STA with the detours counted it recovers 7 of the 11 rt one body costs and 8 of the
+23 rt both cost; every one of those differences is smaller than the range of one row.
+
+**Routed, seeds 1 / 2 / 3 (median)**, 4 layers, all on the full bar (0 failed nets, 0 HARD, 0
+router violations, 0 hold violations, both sign-off runs clean, CHECK PASS, 0 burnouts, LVS PASS).
+"term + partition" = `--wall-w 1 --wall-fm 1`; "term" = `place.wall_weight: 1` as shipped.
+
+pico_soc_rf (5,671 cells, ROM + register file):
+
+| bodies inside | period (rt) | reg2reg | forced connections | wire above the unforced ratio | footprint | blocks | routed wire | place + route s | peak RSS (MB) |
+|---|---|---|---|---|---|---|---|---|---|
+| none (`auto`, the default) | 356 / 354 / 346 (**354**) | 255 / 257 / 241 | - | - | 527,800 | 1.60M | 592k | 218 | 453 |
+| one, term off | 414 / 373 / 334 (**373**) | 307 / 273 / 238 | 122 / 97 / 44 | 12,891 / 9,961 / 4,266 | 534,360 | 1.62M | 602k | 214 | 460 |
+| one, term | 382 / 416 / 366 (**382**) | 285 / 291 / 259 | 42 / 16 / 4 | 1,839 / 642 / 776 | 529,256 | 1.63M | 604k | 239 | 461 |
+| one, term + partition | 344 / 412 / 365 (**365**) | 248 / 291 / 248 | 8 / 2 / 14 | 845 / 63 / 187 | 525,624 | 1.61M | 595k | 198 | 463 |
+| both (`all`), term off | 404 / 409 / 393 (**404**) | 299 / 313 / 289 | 163 / 124 / 252 | 21,037 / 11,610 / 30,193 | 557,784 | 1.68M | 629k | 236 | 476 |
+| both, term | 408 / 395 / 368 (**395**) | 297 / 279 / 264 | 35 / 32 / 55 | 1,826 / 1,147 / 6,558 | 557,052 | 1.71M | 645k | 258 | 482 |
+| both, term + partition | 404 / 423 / 339 (**404**) | 301 / 322 / 237 | 43 / 65 / 41 | 3,762 / 2,893 / 1,296 | 553,280 | 1.68M | 633k | 219 | 477 |
+| both, partition only | 399 / 398 / 359 (**398**) | 298 / 296 / 247 | 83 / 224 / 243 | 7,295 / 28,176 / 23,115 | 556,227 | 1.70M | 640k | 244 | 481 |
+
+With `auto` at its default thresholds no body is inside and the term has nothing to act on: that
+row is the run with and without it. Footprint, blocks, wire, time and RSS are medians.
+
+pico_tdma8n_rf (16,531 cells, 20 macros), `auto`: 5 bodies inside, die 1296 x 1280:
+
+| | period (rt) | reg2reg | forced connections | wire above the unforced ratio | footprint | blocks | routed wire | place + route s | peak RSS (MB) |
+|---|---|---|---|---|---|---|---|---|---|
+| term off | 505 / 406 / 481 (**481**) | 392 / 301 / 367 | 400 / 319 / 292 | 73,821 / 30,104 / 34,927 | 1.68M / 1.68M / 2.04M | 7.20M / 6.99M / 7.30M | 2.27M / 2.17M / 2.32M | 1015 / 821 / 1057 | 1650 / 1638 / 1768 |
+| term | 481 / 437 / 494 (**481**) | 363 / 319 / 360 | 48 / 96 / 157 | 3,507 / 10,392 / 21,017 | 1.69M / 1.69M / 1.68M | 7.13M / 7.10M / 7.05M | 2.24M / 2.22M / 2.20M | 876 / 922 / 1029 | 1636 / 1628 / 1624 |
+| term + partition | 500 / 420 / 456 (**456**) | 386 / 317 / 339 | 23 / 61 / 102 | 242 / 5,327 / 5,694 | 2.04M / 1.68M / 1.68M | 7.46M / 7.05M / 7.01M | 2.40M / 2.20M / 2.18M | 1196 / 980 / 895 | 2124 / 1642 / 1634 |
+
+Two of the nine runs (term off seed 3, term + partition seed 1) are on a 1440 x 1408 die: the
+macro legalizer found no slot for a register file beside the others and the die grew 10% per side
+(`with_die_growth`). That is the greedy macro slots of docs/multi_macro.md, not the walls, and it
+is where the 2.04M footprints and the 2.1 GB come from. Times are with 8-10 flows side by side.
+
+What the routed runs say:
+
+- The forced connections that remain after legalization are, by median, 16-30% of what they were
+  with the term (97 -> 16, 163 -> 35, 319 -> 96) and 8-26% with the partition change as well. The
+  median of their excess wire falls from 9,961 / 21,037 / 34,927 blocks to 776 / 1,826 / 10,392.
+- The period has no direction. Median without the term -> with it -> with the partition change
+  too: 373 -> 382 -> 365 (one body), 404 -> 395 -> 404 (both), 481 -> 481 -> 456
+  (pico_tdma8n_rf). The seeds of one row differ by up to 25%. Three seeds cannot tell a 3% gain
+  from none; the 8-seed placement table says a gain of that size is the most the term can have.
+- Blocks, footprint, route time and memory do not change beyond the die-growth seeds. Routed wire
+  moves by -2% to +3% (+2.6% on pico_soc_rf with both bodies inside: the HPWL the term trades for
+  the detours).
+
+**Where the period goes with a body inside.** pico_soc_rf is 5% (one body) to 14% (both) slower
+on seeds 1-3 with bodies inside, and the detours round the walls are not why:
+
+- Not the detours: the worst register path loses 0 rt to forced connections on 5 of the 6
+  term-off runs, and removing them does not bring the period back.
+- Room, with both inside. With no body inside the die is macro-floored at a padded utilisation of
+  0.705; with both inside it is 0.78 and two layers lose the area of a footprint. Both inside on
+  a die grown to 0.70 (`place.target_util: 0.71`, 784 x 784): reg2reg 255 / 275 / 257 against
+  299 / 313 / 289, the level of none inside (255 / 257 / 241); period 368 / 368 / 397 (seed 3 has
+  a clock high of 103 rt). But that die has a footprint of 0.63M, 19% above none inside: on this
+  design a body inside costs either period or footprint. The reverse is weaker: no body inside
+  on a die shrunk to 0.79 (`place.macro_pack: 0.7`, 688 x 672) is 402 / 351 / 359 rt, median 359
+  against 354 (reg2reg 299 / 265 / 247), on a footprint 12% smaller.
+- Longer connections. With both bodies inside the sum of all driver -> sink distances is 12%
+  longer before legalization (1.36M against 1.21M blocks, seeds 1-3; one body: +4%) and routed
+  wire is +6%: the die is 7% larger, cells are displaced from the footprints, and the macro pins
+  are on layers 2 and 3 instead of layer 0.
+- The draw. Over 8 seeds the placement STA is 242 with none inside, 253 with one and 265 with both
+  (detours counted): +5% and +10%, not +5% and +14%. Seeds 1-3 are a poor draw for "both" at the
+  placement level already (285 / 273 / 279 against 233 / 245 / 220).
+- Placement STA predicts the routed result on this design: over the 26 routed pico_soc_rf runs of
+  this section the correlation between gpl's placement STA and the routed reg2reg is 0.85 (routed
+  / placement 1.10 on average, 0.99-1.27).
+
+**The `auto` thresholds stay** (`macros.stack_step_gain` 0.02, `macros.stack_min_gain` 0.10; they
+are config keys now). The question was whether the term lets `auto` admit more macros.
+
+- pico_soc_rf: with the thresholds at 0 `auto` moves the ROM inside. The die estimate improves by
+  0.7% and the rounded die is the same 720 x 720. Period median 373 rt without the term, 382 with
+  it and 365 with the partition change as well, against 354 with none inside; at the placement
+  level 253, 246 and 243 against 242. With or without the term the body costs a few percent of
+  period, and there is nothing to gain in exchange: the die does not shrink.
+- pico_tdma8n_rf: the thresholds do not bind. Step gain 0.02: 5 inside, 1296 x 1280. 0.01: 6
+  inside, 1280 x 1280 (1.2% smaller). 0.005, 0.002 and 0: 6 inside, 1296 x 1280. The 14 or 15
+  macros left under the stack are held there by the two-plane floor (section 5.5), not by the
+  thresholds.
+- So lower thresholds would admit macros only where the die gain is under 2%, and a body inside
+  still costs period with the term on. The thresholds are right for these two designs; a design
+  where they bind with a gain between 2% and 10% has not been found.
+
+A cheaper die lever showed up on the way: pico_soc_rf with no body inside and `place.macro_pack:
+0.7` has a footprint of 0.46M instead of 0.53M (-12%) at 359 rt against 354, on the full bar on
+three seeds. Its die is bound by the macro floor, and the floor's packing factor (0.5) is loose.
+
 ## 6. Open questions (a direction is needed)
 
 State on 2026-12-09. Questions 2 and 4 of the study are answered by sections 5.3 to 5.5 (4 and 8
 layers measured on seeds 1-3; macros are ordinary members of the stack). Question 2 below is
-rewritten after phase 3 (section 5.6), and questions 7 and 8 are new.
+rewritten after phase 3 (section 5.6), question 3 (the walls) was built and measured in section 5.7,
+and questions 7 to 10 are new.
 
 1. **Is the stack ready to be the recommended flow for large designs?** It stays opt-in here. (a) Keep
    it opt-in and publish the numbers. (b) Recommend `place.layers: 4` for wire-bound and macro-floored
@@ -1227,14 +1423,17 @@ rewritten after phase 3 (section 5.6), and questions 7 and 8 are new.
    of the phase-3 plan: moving a chain after placement was tried and does not work, because the
    cells around it stay behind. (c) Stop at dense rows: period 0.86-0.99x. (d) The timing-aware
    partition. Recommended: question 7 first, then (a) on dense uniform rows; drop (b) and (d).
-3. **Macros inside the stack: the walls.** A body inside the stack blocks its whole footprint in one
-   layer, and the placer does not know: cells that talk to each other still land over and under the
-   same body, and their nets go round it (section 5.5: pico_soc_rf's period is 13% longer with one
-   body inside than with none). (a) Leave it: it routes, and `auto` only uses it where
-   the die shrinks by 10% or more. (b) Tell gpl: a wirelength term for nets that cross a body's layer
-   inside its footprint, so such cells move to the footprint's edge or to one side of the body.
-   (c) A second macro geometry with pins on both faces, or a flipped macro whose body sits on top of
-   the stack; needs a new generator and MCHPRS proofs. Recommended: (b).
+3. **Macros inside the stack: the wall term's default.** Section 5.7: the forced detours are
+   0.2-1.3% of the wire; `place.wall_weight: 1` removes most of them (by median 70-84% fewer
+   forced connections after routing) for 1.3-4.6% more HPWL, and the period has no direction
+   (medians 373 -> 382, 404 -> 395, 481 -> 481 rt) inside a seed spread of up to 25%. (a) Off, as
+   shipped: the default flow is unchanged, and the key is there for a design whose
+   `diag.wall_report` shows forced connections on its worst path. (b) On whenever a body is inside
+   the stack: cleaner routes, no measured period effect either way. (c) Remove the term and keep
+   only the report, which is what showed that the walls are cheap. Recommended: (a), and drop
+   `--wall-fm` (the partition variant) in a cleanup: it showed nothing over 8 seeds. What a body
+   inside costs is room in its layer (pico_soc_rf with both inside needs a die 19% larger for the
+   reg2reg of none inside), and that is a die-sizing question for `auto`, not a wirelength term.
 4. **Glass in routed vias?** Unchanged from the study: (a) never, (b) glass risers after a
    vanilla-client test, (c) top slabs too. Recommended: (a); staircases route everything today and the
    layer boundaries are 1-4% full.
@@ -1262,6 +1461,22 @@ rewritten after phase 3 (section 5.6), and questions 7 and 8 are new.
    first. (c) The same in 2D: no, the port row binds (SERV). (d) Remove `place.row_classes`: it is
    dominated by (b) and adds a second row model to the legaliser. Recommended: (b) after question
    7 and a 3-seed farm; (d) once (b) holds.
+9. **The seed spread is larger than the effects being tuned.** One configuration of pico_soc_rf
+   spans 334-414 rt over three seeds, and GPU gpl does not repeat at a fixed seed. On that design
+   gpl's placement STA predicts the routed reg2reg (correlation 0.85 over the 26 runs of section
+   5.6; 0.46 over the 6 runs of pico_tdma8n_rf, two of them on a grown die), and a gpl run is 15 s
+   against 4-15 min of routing. (a) Leave it: three routed seeds per question. (b) Screen
+   placement questions on 8 or more gpl-only seeds and route only to confirm, as section 5.7 did.
+   (c) Use it in the flow: a new key (say `place.tries: k`, not built) runs gpl k times and routes
+   the placement with the best placement STA; 8 draws with no body inside span 220-267 rt, so best of 4 is worth about 5%
+   of period for a minute of GPU. Recommended: (b) as practice now; (c) as a small experiment,
+   after the correlation is measured on SERV, SHA-256 and pico_tdma8n_rf.
+10. **The macro floor's packing factor** (`place.macro_pack`, 0.5). pico_soc_rf at 4 layers with
+   0.7: footprint 0.46M against 0.53M (-12%) at 359 against 354 rt, full bar on three seeds
+   (section 5.7). Moving a macro inside buys that design nothing; packing the plane under the
+   stack tighter does. (a) Keep 0.5. (b) Measure 0.6-0.8 at 4 layers on the multi-macro designs
+   (pico_soc_rf, pico_sa_rf, pico_tdma8n_rf; `auto` uses the same floor, so the macros it moves
+   inside change with it) and move the default if the bar holds. Recommended: (b).
 
 ## 7. Decisions (2026-12-09)
 

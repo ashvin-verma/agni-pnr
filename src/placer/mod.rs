@@ -246,11 +246,14 @@ fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
 /// `macros.stack: auto` wants a real gain, because a body inside the stack is
 /// a wall in its layer (routes between the cells over it and under it go
 /// round it): a macro moves inside only for a die this much smaller, and none
-/// moves unless the die ends `STACK_MIN_GAIN` smaller. pico_soc_rf at 4 layers
+/// moves unless the die ends `macros.stack_min_gain` smaller. pico_soc_rf at 4 layers
 /// with one of its two macros inside for a 0.7% smaller die: period 347-412 rt
 /// on three seeds against 335-350 with none inside.
-const STACK_STEP_GAIN: f64 = 0.02;
-const STACK_MIN_GAIN: f64 = 0.10;
+/// Config keys `macros.stack_step_gain` (0.02) and `macros.stack_min_gain` (0.10).
+fn stack_gains() -> (f64, f64) {
+    let m = &crate::config::get().macros;
+    (m.stack_step_gain, m.stack_min_gain)
+}
 
 /// Macros in the stack (docs/routing_3d.md, `macros.stack`): the pin layer of
 /// every macro cell. Layer 0 = today's tier macro, body under the stack. A
@@ -262,8 +265,8 @@ const STACK_MIN_GAIN: f64 = 0.10;
 ///
 /// Two planes, each with disjoint footprints at `place.macro_pack`: the macros
 /// under the stack and the macros inside it. `auto` moves a macro inside (the
-/// largest first) while that makes the die smaller (`STACK_STEP_GAIN`,
-/// `STACK_MIN_GAIN`): under the stack a body is free but floors the die at
+/// largest first) while that makes the die smaller (`macros.stack_step_gain`,
+/// `macros.stack_min_gain`): under the stack a body is free but floors the die at
 /// footprints / macro_pack; inside it costs its footprint of one layer. Needs
 /// 3 layers, tier macros and the utilisation die.
 pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> HashMap<CellId, u8> {
@@ -311,18 +314,19 @@ pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) 
         if macros.len() < 2 {
             return layer;
         }
+        let (step_gain, min_gain) = stack_gains();
         let all_under = die(&inside);
         let mut best = all_under;
         for k in 0..macros.len() {
             inside[k] = true;
             let d = die(&inside);
-            if d <= best * (1.0 - STACK_STEP_GAIN) {
+            if d <= best * (1.0 - step_gain) {
                 best = d;
             } else {
                 inside[k] = false;
             }
         }
-        if best > all_under * (1.0 - STACK_MIN_GAIN) {
+        if best > all_under * (1.0 - min_gain) {
             return layer;
         }
     }

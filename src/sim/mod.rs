@@ -2,6 +2,7 @@ pub mod clocked;
 pub mod hold;
 pub mod skew;
 pub mod timing;
+pub mod walls;
 pub mod burnout;
 pub mod burn_repair;
 pub mod lockstep;
