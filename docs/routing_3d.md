@@ -1489,3 +1489,20 @@ and questions 7 to 10 are new.
 - **Macro walls (question 3, answer b):** gpl gets a cost for nets that cross a macro body's layer
   inside its footprint. Then revisit the `auto` thresholds.
 - **The two failing 2D farm seeds (question 6):** these are fixed on master as a separate task.
+
+## 8. Decisions (2026-12-10)
+
+- **Wall term on (question 3):** `place.wall_weight` defaults to 1. It acts only with 3 or more
+  layers and a macro body inside the stack, so flat runs and stacks with no body inside are
+  unchanged. Measured: 70-84% fewer forced connections for 1.3-4.6% more HPWL, and no change in
+  period outside seed noise. The reason to turn it on is scale: the forced connections grow with
+  the number of bodies inside, and the systolic-array and TPU designs will have many.
+- **Experiments (question 9, answer b):** screen placement questions on 8 or more gpl-only seeds by
+  placement STA, and route only to confirm. No best-of-k key.
+- **Macro packing (question 10, answer b):** measure `place.macro_pack` 0.6-0.8 at 4 layers on the
+  multi-macro designs, and change the default only if every run meets the full bar.
+- **gpl density weight (question 7):** fix it in gpl before further placement measurements. It
+  is part of the gpl restarts work (warm-restart schedule and multi-start inside gpl, after the
+  Partcl challenge entries).
+- **Timing-aware tier partition (question 2, d):** dropped. The 8-layer penalty was the gpl
+  density defect.

@@ -113,8 +113,9 @@ section!(
         /// inside the stack (`macros.stack`) is a wall in its layer; with a weight, gpl
         /// counts the detour of every connection that has to leave a body's footprint
         /// to change layer as wire (1 = block for block), in the objective and in
-        /// placement STA (docs/routing_3d.md section 5.6)
-        wall_weight: f64 = 0.0,
+        /// placement STA (docs/routing_3d.md section 5.7)
+        /// on by default since 2026-12-10: it only acts with 3+ layers and a body inside
+        wall_weight: f64 = 1.0,
         /// extra gpl.py arguments (`flow`)
         gpl_args: Vec<String> = Vec::new(),
         /// reuse a saved positions.json instead of running the placer (`flow`)
