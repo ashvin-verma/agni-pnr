@@ -190,6 +190,7 @@ section!(
         full_state: FullState = FullState::default(),
         cap: Cap = Cap::default(),
         tube: Tube = Tube::default(),
+        strip: Strip = Strip::default(),
         timing_route: TimingRoute = TimingRoute::default(),
         negotiation: Negotiation = Negotiation::default(),
         repair: Repair = Repair::default(),
@@ -227,6 +228,20 @@ section!(Tube {
     min_dist: i64 = 96,
     tile: i64 = 8,
     dilate: i64 = 1,
+});
+
+section!(Strip {
+    /// search cost per wire cell for through traffic in the port strip (the rows north of
+    /// the first cell row, where every pad and the first row's input pins are reached
+    /// from), from the hard pass on; 0 = off (docs/port_strip.md)
+    cost: u32 = 0,
+    /// a connection uses the strip free of that cost within this many columns of its two ends
+    reach: i32 = 16,
+    /// strip evacuation: when sink repair leaves a pad or a first-row pin unrouted, every
+    /// branch with through traffic in the strip is ripped, the strip gets this cost and
+    /// the sinks are routed again, then the repair tiers run once more; kept only if
+    /// fewer sinks are left. 0 = off. A design the tiers close is not touched.
+    repair_cost: u32 = 4,
 });
 
 section!(TimingRoute {
@@ -441,11 +456,19 @@ pub struct Burnout {
     /// split `window` in two: half from reset, half at the most toggle-heavy
     /// stretch (VAN.BURN.1 workload)
     pub hot: bool,
+    /// measured-burnout repair (docs/vanilla_compat.md section 3.2): when the
+    /// measurement finds a burnout, the nets into the burning torch's cell get a
+    /// glitch filter (a routed repeater at delay 4) and sign-off runs again,
+    /// at most this many times; 0 = a measured burnout fails at once
+    pub repair: u32,
+    /// turn-offs of one torch within 30 rt that count as a burnout: 8 is
+    /// vanilla's rule; 7 or less keeps a reserve (and repairs down to it)
+    pub limit: u32,
 }
 
 impl Default for Burnout {
     fn default() -> Self {
-        Self { mode: BurnMode::Window, window: 200, hot: true }
+        Self { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 }
     }
 }
 
@@ -455,12 +478,14 @@ struct BurnoutKeys {
     mode: BurnMode,
     window: u32,
     hot: bool,
+    repair: u32,
+    limit: u32,
 }
 
 impl Default for BurnoutKeys {
     fn default() -> Self {
         let d = Burnout::default();
-        Self { mode: d.mode, window: d.window, hot: d.hot }
+        Self { mode: d.mode, window: d.window, hot: d.hot, repair: d.repair, limit: d.limit }
     }
 }
 
@@ -475,7 +500,7 @@ impl From<BurnoutRepr> for Burnout {
     fn from(r: BurnoutRepr) -> Self {
         match r {
             BurnoutRepr::Mode(mode) => Self { mode, ..Self::default() },
-            BurnoutRepr::Keys(k) => Self { mode: k.mode, window: k.window, hot: k.hot },
+            BurnoutRepr::Keys(k) => Self { mode: k.mode, window: k.window, hot: k.hot, repair: k.repair, limit: k.limit },
         }
     }
 }
@@ -530,6 +555,17 @@ section!(
         stack_audit: bool = false,
         /// AGNI_MC_PULSE
         mc_pulse: bool = false,
+        /// sink-repair checkpoint, to iterate on what follows the repair tiers: if the file
+    /// exists, the state after the tiers is loaded from it and they are skipped; if not,
+    /// it is written when the tiers end with failed sinks (same fingerprint as `ckpt_save`)
+    repair_ckpt: Option<String> = None,
+    /// VAN.BURN.2 windows given explicitly, in cycles: "a-b,c-d" = [a, b) and [c, d)
+        /// on the interpreted engine instead of the `signoff.burnout` windows
+        burn_cycles: Option<String> = None,
+        /// "x,y,z[;x,y,z...]" (route coordinates): every redstone component of the
+        /// cells holding these blocks is traced through the interpreted windows and
+        /// printed around the hottest torch windows (VAN.BURN.2 diagnosis)
+        burn_probe: Option<String> = None,
         /// stop the process right after the clock/reset trees are built (route.clock_tree
         /// experiments: drop statistics without the rest of the flow)
         tree_only: bool = false,
@@ -888,6 +924,9 @@ impl Config {
         if !(self.place.macro_pack > 0.0 && self.place.macro_pack <= 1.0) {
             bail!("place.macro_pack = {}: expected a fraction in (0, 1]", self.place.macro_pack);
         }
+        if !(2..=8).contains(&self.signoff.burnout.limit) {
+            bail!("signoff.burnout.limit = {}: 2 to 8 (vanilla burns a torch at 8 turn-offs in 30 rt)", self.signoff.burnout.limit);
+        }
         if self.signoff.burnout.mode == BurnMode::Window && self.signoff.burnout.window == 0 {
             bail!("signoff.burnout.window = 0: use signoff.burnout: off to skip the measurement");
         }
@@ -928,6 +967,9 @@ impl Config {
         }
         if self.diag.ckpt_load.is_some() {
             w.push("diag.ckpt_load: the hard pass is resumed from a checkpoint".into());
+        }
+        if self.diag.burn_cycles.is_some() {
+            w.push("diag.burn_cycles: torch burnout (VAN.BURN.2) is measured over the given cycles only".into());
         }
         if self.place.init.is_some() && self.place.seed != Place::default().seed {
             w.push("place.init is set: place.seed is ignored".into());
@@ -1088,7 +1130,7 @@ mod tests {
         let fv = resolve(&[], &["signoff.engine=mchprs-fork-vanilla".into()], &env_of(&[])).unwrap().cfg;
         assert!(fv.signoff.vanilla_parity() && fv.signoff.engine.backend().unwrap() == "redpiler");
         // torch burnout: window of 200 cycles by default; the scalar form sets the mode
-        assert_eq!(d0().signoff.burnout, Burnout { mode: BurnMode::Window, window: 200, hot: true });
+        assert_eq!(d0().signoff.burnout, Burnout { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 });
         let b = |sets: &[&str]| {
             let s: Vec<String> = sets.iter().map(|x| x.to_string()).collect();
             resolve(&[], &s, &env_of(&[])).map(|r| r.cfg.signoff.burnout)
@@ -1097,6 +1139,9 @@ mod tests {
         assert_eq!(b(&["signoff.burnout=off"]).unwrap().window, 200);
         let w = b(&["signoff.burnout.window=50", "signoff.burnout.hot=false"]).unwrap();
         assert_eq!((w.mode, w.window, w.hot), (BurnMode::Window, 50, false));
+        assert_eq!(b(&["signoff.burnout.repair=0"]).unwrap().repair, 0);
+        assert_eq!(b(&["signoff.burnout.limit=7"]).unwrap().limit, 7);
+        assert!(b(&["signoff.burnout.limit=9"]).is_err() && b(&["signoff.burnout.limit=1"]).is_err());
         assert!(b(&["signoff.burnout=sometimes"]).is_err());
         assert!(b(&["signoff.burnout.window=0"]).is_err());
         let y = std::env::temp_dir().join("agni_cfg_burn.yaml");

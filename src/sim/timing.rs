@@ -2,7 +2,7 @@
 //! endpoints split into skew, clk->Q, gates and wire repeaters, plus the
 //! period floor of removing each part. Same model as `clocked::sta`.
 
-use super::clocked::{net_cell_arrivals, SETUP};
+use super::clocked::{net_cell_arrivals_late, SETUP};
 use crate::celllib::{CellLibrary, PortDirection, Pos3};
 use crate::netlist::{NetId, Netlist};
 use crate::placer::Placement;
@@ -84,7 +84,7 @@ pub struct Graph {
 
 impl Graph {
     pub fn build(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &RoutingResult) -> Graph {
-        let arr = net_cell_arrivals(rt);
+        let arr = net_cell_arrivals_late(rt);
         let mut missing = 0;
         let drivers: HashMap<NetId, &(u32, String)> =
             nl.nets.iter().filter_map(|n| n.driver.as_ref().map(|d| (n.id, d))).collect();

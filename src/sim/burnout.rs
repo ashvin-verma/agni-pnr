@@ -157,10 +157,10 @@ impl Ev {
 
 /// Internal delay sets of one cell type: per input pin, to each torch and
 /// to each output pin.
-struct CellSets {
-    torches: Vec<Pos3>,
+pub(super) struct CellSets {
+    pub(super) torches: Vec<Pos3>,
     /// pin name -> per torch: distinct path delays
-    to_torch: HashMap<String, Vec<Vec<u16>>>,
+    pub(super) to_torch: HashMap<String, Vec<Vec<u16>>>,
     /// pin name -> per output pin name: distinct path delays
     to_out: HashMap<String, Vec<(String, Vec<u16>)>>,
 }
@@ -177,7 +177,7 @@ fn bits(v: &[u64]) -> Vec<u16> {
     out
 }
 
-fn cell_sets(def: &CellDef) -> CellSets {
+pub(super) fn cell_sets(def: &CellDef) -> CellSets {
     let g = CellGraph::build(&def.blocks);
     let torches: Vec<Pos3> = def.blocks.iter().filter(|b| b.block.contains("torch")).map(|b| b.pos).collect();
     let tn: Vec<Option<usize>> = torches.iter().map(|p| g.node_at(*p)).collect();
@@ -430,29 +430,59 @@ pub struct TorchMonitor {
     /// turn-offs that would burn the torch out in vanilla
     pub burnouts: u64,
     pub first_burn: Option<((i32, i32, i32), u64)>,
+    /// turn-offs in a window that count as a burnout (`signoff.burnout.limit`);
+    /// 0 = vanilla's `BURN_OFFS`
+    pub limit: usize,
+    /// per torch that reached `HOT_OFFS` turn-offs (or the limit, if lower) in a window: the most it
+    /// reached and the turn-off times of that window (the first such window)
+    pub hot: HashMap<(i32, i32, i32), (usize, Vec<u64>)>,
+    /// `diag.burn_probe`: traced blocks (world position, last level seen) and
+    /// their level changes (rt, index into `probe`, new level) on the
+    /// interpreted engine
+    pub probe: Vec<((i32, i32, i32), u8)>,
+    pub probe_log: Vec<(u64, u32, u8)>,
 }
+
+/// Turn-offs in one window from which a torch is listed in `TorchMonitor::hot`.
+pub const HOT_OFFS: usize = 5;
 
 impl TorchMonitor {
     pub fn off(&mut self, pos: (i32, i32, i32), now: u64) {
         self.offs += 1;
+        let limit = self.limit();
         let q = self.recent.entry(pos).or_default();
         while q.front().map_or(false, |&t| now - t > WINDOW_RT as u64) {
             q.pop_front();
         }
         q.push_back(now);
         self.max_in_window = self.max_in_window.max(q.len());
-        if q.len() >= BURN_OFFS {
+        if q.len() >= HOT_OFFS.min(limit) {
+            let h = self.hot.entry(pos).or_default();
+            if q.len() > h.0 {
+                *h = (q.len(), q.iter().copied().collect());
+            }
+        }
+        if q.len() >= limit {
             self.burnouts += 1;
             self.first_burn.get_or_insert((pos, now));
         }
     }
+    /// Turn-offs in 30 rt from which a torch counts as burning.
+    pub fn limit(&self) -> usize {
+        if self.limit == 0 {
+            BURN_OFFS
+        } else {
+            self.limit
+        }
+    }
     pub fn line(&self, tag: &str) -> String {
         format!(
-            "VAN.BURN.2 measured ({}): {} torch turn-offs, max {} per torch in 30 rt (vanilla burns at {}), {} burnouts{}",
+            "VAN.BURN.2 measured ({}): {} torch turn-offs, max {} per torch in 30 rt (vanilla burns at {}{}), {} burnouts{}",
             tag,
             self.offs,
             self.max_in_window,
             BURN_OFFS,
+            if self.limit() != BURN_OFFS { format!("; signoff.burnout.limit {}", self.limit()) } else { String::new() },
             self.burnouts,
             self.first_burn.map_or(String::new(), |(p, t)| format!(", first at {:?} rt {}", p, t))
         )

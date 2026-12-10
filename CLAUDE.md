@@ -853,3 +853,59 @@ ports sidecar; never `RoutingResult`/`Placement`) and compares it with the Yosys
   on the clock wire and `trace_data[7..9]` on a flop wire (constant outputs were advertised at unreserved
   pads).
 - Runtime: suite < 0.01 s, p11 1.75 s, pico_soc 3.41 s; all PASS; p11 route_state_hash unchanged.
+
+## Port strip evacuation and measured-burnout repair (2026-12-09, branch fix-2d-seeds)
+
+Two flat (2D, defaults) failures on gpl seed 2. Both fixes only act when the old path fails, so every
+passing route is bit-identical: suite (farm: routes identical), p11 route_state_hash 6c0f20dd73808367,
+SERV s1/s3 and SHA-256 s1/s3 (hashes and periods equal to master).
+
+- **Port strip** (`docs/port_strip.md`). SERV s2 left 3 pad nets unrouted. The rows north of the first
+  cell row (z < 0) are the only way to pads and first-row pins, and long port nets ran east-west through
+  them (the guide's ties go to the lowest z, and the strip is empty when port nets are routed), walling
+  other pads in from the south, above and north. The tiers cannot fix that: every victim is another
+  pad's long net and comes back through the strip (VictimStuck at depth 4-5, then RipCap).
+  `Strip` / `StripCtx` (router/mod.rs): a strip cell farther than `route.strip.reach` (16) columns from
+  both ends of a connection is through traffic. **Strip evacuation** (`route.strip.repair_cost` 4,
+  `repair.rs evacuate`), only when the tiers end with a pad or first-row pin unrouted: snapshot, rip
+  every branch with through traffic (frozen clock trees stay), price the strip, route the failed sinks
+  first and then the ripped ones, tiers once more; kept only if fewer sinks fail, else the snapshot is
+  restored bit for bit. SERV s2: 488 branches ripped, 25 s, 3 -> 0 unrouted, full bar, period 439 rt
+  (route state e36b65e6786f4235).
+- `route.strip.cost` (0 = off) prices through traffic from the hard pass on: SERV s2 45 -> 38 hard-pass
+  failures and half the repair time, but 1 net still unrouted and every route with pads changes. Opt-in.
+  `diag.repair_ckpt` saves / loads the state after the tiers (re-run the evacuation without them).
+- **Measured-burnout repair** (`docs/vanilla_compat.md` 3.2, `src/sim/burn_repair.rs`,
+  `clocked_cmds::signoff_rounds`). SHA-256 s2 measured 2 burnouts: the output torch of AND cell 4366 and
+  the pin-B torch of NAND cell 4367, one ripple-carry chain, 8 turn-offs in 30 rt in cycle 154. Cause: a
+  carry glitch train (pulses 1-3 rt wide every ~4.3 rt for 30-70 rt). A real vanilla hazard, and the
+  rule is exact, so the measurement is not relaxed (other seeds stop at 7).
+- A delay-4 repeater is a glitch filter: output on and off for >= 4 rt each, so a torch behind one
+  filtered pin turns off <= 4 times in 30 rt and behind the merge of two <= 7 (NOT/AND/NAND/OR/NOR; no
+  proof for XOR or a MUX select). Measured in MCHPRS (`prim_tests`: `repeater_delay_4_filters_glitch_trains`,
+  `two_filtered_inputs_cannot_burn_a_torch`, `repeater_filter_delay_bounds`).
+- On VAN.BURN.2 burnouts, each data pin into a burning torch's cell gets a filter: the nearest repeater
+  upstream on its branch goes to delay 4, or a new repeater goes on the nearest cell where the router's
+  rules allow one (flat straight-through, no branch point, nothing downstream touching the rest of the
+  net). Then DRC, export, vanilla load, LVS, STA, hold plan and both sign-off runs are redone, and the
+  burnout run measures the earlier windows again. At most `signoff.burnout.repair` rounds (2; 0 = off).
+  STA counts a filter at 2D - 1 = 7 rt (`net_cell_arrivals_late`, `RoutingResult::filters`), hold at D.
+  Clock nets, analog nets and macros are never touched; a torch only the clock reaches fails as before.
+- SHA-256 s2 (same route, d931bb81798bca44): the first sign-off measures the 2 burnouts and the repair
+  raises 3 route repeaters to 4 rt (nets 6219, 5672, 5673 into 4367.B, 4366.A, 4366.B); the second measures
+  0 burnouts (most 7) over the same 200 cycles; period 527 rt unchanged, full bar, one more sign-off round
+  (+25 min on a loaded machine). New repeaters are rare on real routes (nearly every branch has a repeater
+  near its pin); `burn_repair::tests` put one on every branch of adder4 and counter4 (74 repeaters): deck,
+  LVS and vectors pass.
+- Same route with `signoff.burnout: full`: all 297 cycles measure the same 2 burnouts and no other, 0 after
+  the 3 filters (most 7, on 120 torches). With `signoff.burnout.limit: 7` (experiment): 114 burnouts on 89
+  torches -> 93 filters (1 new repeater) -> 15 on 12 other torches -> 13 filters -> 0 (most 6), full bar,
+  period 527 rt, settled period 756 -> 781 rt.
+- `signoff.burnout.limit` (8 = vanilla) lowers the limit for experiments. Diagnostics added on the way:
+  `diag.burn_cycles` (measure given cycles only), `diag.burn_probe` (trace a cell's redstone around its
+  hottest window), and the VAN.BURN.2 report lists the hottest torches with cell, nets and turn-off times.
+- Metrics: `strip_evacuated`, `burn_repair` {rounds, filters, new_repeaters, burnouts_before}.
+- Open: the evacuation starts only after all tiers have failed (19 min on SERV s2 before a 25 s fix);
+  `window` mode measures 200 of SHA-256's 297 cycles (`signoff.burnout: full` for a release); 120 SHA-256
+  torches sit at 7 of 8 on seed 2 (limit 7 would clear them at +2 sign-off rounds and a longer settled
+  period); on a design under 500 nets the repair round runs the deck only with `signoff.drc: on`.
