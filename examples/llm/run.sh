@@ -13,10 +13,9 @@ T=${TMPDIR:-/tmp}
 NCH=$(sed -n 's/^`define LM_NCH //p' lm_gen.vh)
 NR=$(( $(sed -n 's/^`define LM_H //p' lm_gen.vh) / 32 ))
 case $D in
-  lmdisp) SRC="lmdisp.v lm.v"; NMEM=$NCH ;;
-  # memories: first- and output-layer ROMs, one font ROM per character, the program ROM,
-  # the CPU register file
-  pico_lm) SRC="lm.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"; NMEM=$((2 * NR + NCH + 2)) ;;
+  lmdisp) SRC="lmdisp.v lm.v"; NMEM=1 ;;
+  # memories: first- and output-layer ROMs, the font ROM, the program ROM, the CPU register file
+  pico_lm) SRC="lm.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"; NMEM=$((2 * NR + 3)) ;;
   *) echo "usage: run.sh [pico_lm|lmdisp]"; exit 2 ;;
 esac
 iverilog -g2012 -s ${D}_tb -o $T/${D}_rtl.vvp ${D}_tb.v $SRC

@@ -9,8 +9,8 @@
 // added to H small counters per clock), 32 clocks of output scores (one output-layer ROM
 // row per clock through an H-input adder tree) and 3 clocks of pipeline: NF + 35.
 //
-// The display is the context itself: one 32 x 35 font ROM per character of the lamp line,
-// addressed by one context symbol.
+// The display is a line of NCH characters of 5 x 7 pixel flops: every new symbol's glyph
+// (one 32 x 35 font ROM) shifts in at the east end.
 //
 // Weights: 2 bits each, bit 0 = nonzero, bit 1 = negative (2'b10 is never written), as
 // examples/rom/tsa.v. ROM rows are split into 64-bit ROMs (H / 32 per layer).
@@ -63,20 +63,20 @@ module lm_tree #(parameter H = 64, parameter XW = 4)
   assign clast = w[2 * (H - 1) + 1];
 endmodule
 
-// The lamp line: NCH characters of 5 x 7 pixels, one font ROM each. Character 0 (west) shows
-// symbol NCH - 1 of `syms`, character NCH - 1 (east) symbol 0: with the context as `syms`
-// the newest symbol is in the east. A symbol's glyph is on the lamps one clock after it
-// enters `syms`.
-//   px   bit 35 * ch + 5 * row + col, row 0 = top (north), col 0 = west
+// The lamp line: NCH characters of 5 x 7 pixel flops and one font ROM. `ld` with symbol `t`:
+// the ROM reads t's glyph, and on the next clock the line shifts one character west and the
+// glyph enters in the east: it is on the lamps two edges after `ld`. Reset shifts blanks in
+// (NCH clocks of reset clear the line); the flops sit next to their lamps, the ROM anywhere.
+//   px   bit 35 * ch + 5 * row + col, ch 0 = west (oldest), row 0 = top (north), col 0 = west
 module lm_disp #(parameter NCH = 8, parameter PFX = "lm")
-  (input clk, input [5*NCH-1:0] syms, output [35*NCH-1:0] px);
-  genvar ch;
-  generate
-    for (ch = 0; ch < NCH; ch = ch + 1) begin : c
-      lm_rom #(.AW(5), .W(35), .FILE({PFX, "_font.hex"})) font (.clk(clk),
-        .a(syms[5 * (NCH - 1 - ch) +: 5]), .q(px[35 * ch +: 35]));
-    end
-  endgenerate
+  (input clk, input resetn, input ld, input [4:0] t, output reg [35*NCH-1:0] px);
+  wire [34:0] glyph;
+  lm_rom #(.AW(5), .W(35), .FILE({PFX, "_font.hex"})) font (.clk(clk), .a(t), .q(glyph));
+  reg e;
+  always @(posedge clk) begin
+    e <= resetn && ld;
+    if (e || !resetn) px <= {resetn ? glyph : 35'd0, px[35*NCH-1:35]};
+  end
 endmodule
 
 // The engine.
@@ -92,7 +92,7 @@ module lm_core #(parameter NCH = `LM_NCH, parameter PFX = "lm")
    input seed_we, input [30:0] seed,
    output busy, output [4:0] tok, output reg [7:0] ntok,
    output [35*NCH-1:0] px);
-  localparam K = `LM_K;            // context symbols kept (the model's and the display's)
+  localparam K = `LM_K;            // context symbols
   localparam H = `LM_H;            // hidden units = inputs of the tree
   localparam NF = `LM_NF;          // lookups per symbol (at most 15: the counters are 5 bits)
   localparam RA = `LM_RA;          // address bits of the first-layer ROMs
@@ -116,6 +116,7 @@ module lm_core #(parameter NCH = `LM_NCH, parameter PFX = "lm")
   reg [PW:0] best;
   reg [4:0] best_i;
   wire emit = commit || take;
+  wire [4:0] new_tok = commit ? best_i : push_tok;
   assign tok = ctx[4:0];
   always @(posedge clk)
     if (!resetn) begin
@@ -129,7 +130,7 @@ module lm_core #(parameter NCH = `LM_NCH, parameter PFX = "lm")
       end
       cnt <= (first || !run) ? CNT0 : cnt + 7'd1;
       if (emit) begin
-        ctx <= {ctx[5*K-6:0], commit ? best_i : push_tok};
+        ctx <= {ctx[5*K-6:0], new_tok};
         ntok <= ntok + 8'd1;
       end
     end
@@ -203,8 +204,8 @@ module lm_core #(parameter NCH = `LM_NCH, parameter PFX = "lm")
     end
   end
 
-  // ---------------- display: the last NCH symbols
-  lm_disp #(.NCH(NCH), .PFX(PFX)) disp (.clk(clk), .syms(ctx[5*NCH-1:0]), .px(px));
+  // ---------------- display: every symbol that enters the context
+  lm_disp #(.NCH(NCH), .PFX(PFX)) disp (.clk(clk), .resetn(resetn), .ld(emit), .t(new_tok), .px(px));
 endmodule
 
 // picorv32 + program ROM + the LM coprocessor. Inputs: clk, resetn. Native bus, one wait

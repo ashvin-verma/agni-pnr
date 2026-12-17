@@ -2,7 +2,7 @@
 // lm_export.py from the integer reference (lm_ref.py) and the font table, never from the RTL:
 //   every MMIO store          pico_lm.exp
 //   every symbol (tok, ntok)  pico_lm.tok
-//   the lamps                 the glyphs (lm_font.hex) of the last NCH symbols, from 2 clocks
+//   the lamps                 the glyphs (lm_font.hex) of the last NCH symbols, from the clock
 //                             after each symbol until the next one
 // and records pico_lm.tv: inputs of cycle k | outputs after edge k.
 `timescale 1ns/1ns
@@ -10,7 +10,7 @@
 module pico_lm_tb;
   localparam NCH = `LM_NCH;
   localparam NP = 35 * NCH;
-  localparam RST = 4;                    // reset clocks
+  localparam RST = NCH + 4;              // reset clocks: NCH of them clear the lamp line
   reg clk = 0, resetn = 0;
   wire [31:0] out;
   wire [7:0] nstores;
@@ -67,7 +67,7 @@ module pico_lm_tb;
         lastn = ntok;
         since = 0;
       end
-      if (since >= 2) begin
+      if (since >= 1 && cycles >= NCH) begin
         px_checks = px_checks + 1;
         if (px !== line) begin
           errors = errors + 1;

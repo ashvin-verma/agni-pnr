@@ -23,7 +23,7 @@ import torch.nn.functional as F
 import corpus
 import lm_ref
 
-FEATS = "0123:10,012:10,01:10,0:5,1:5,2:5,3:5,4:5,5:5,6:5,7:5"
+FEATS = "0123:8,012:8,01:8,123:7,0:5,1:5,2:5"     # 992 ROM rows; docs/llm_chip.md section 2.3
 
 
 def parse_feats(s):
@@ -97,7 +97,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--feats", default=FEATS, help="lookups: positions (hex digits, 0 = newest) : row bits")
     ap.add_argument("--h", type=int, default=64)
-    ap.add_argument("--epochs", type=int, default=40)
+    ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--bs", type=int, default=512)
     ap.add_argument("--lr", type=float, default=0.02)
     ap.add_argument("--seed", type=int, default=1)
