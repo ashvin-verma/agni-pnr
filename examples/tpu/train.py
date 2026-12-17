@@ -4,7 +4,7 @@
 
 Input: the central 24x24 crop of each image, 3x3 average-pooled to 8x8, pixel values 0..7 (the
 preprocessing of tmp/codex-mnist/train.py, so test.npz is the same test set). Integer model, as
-tpu_model.py computes it:
+tpu_prog.py computes it:
     a_l = b_l + W_l . h_(l-1)           W ternary, b int8, a wraps at AW bits (never, by training range)
     h_l = clamp(a_l >> s_l, 0, 2^DW-1)  hidden layers;  class = argmax a_L (lowest index wins ties)
 Trained on 55,000 examples, checkpoint chosen on the last 5,000 training examples; the test set is

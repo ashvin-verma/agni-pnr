@@ -30,7 +30,8 @@ dfflegalize -cell \$_DFF_P_ 01; abc -g AND,NAND,OR,NOR,XOR,MUX; opt_clean; delet
 select -assert-count $NMEM t:\$mem_v2; tee -q -o ${OUT}.stat stat; write_json ${OUT}.json; write_verilog -noattr ${OUT}.v"
 grep -E "^ +[0-9]+ +cells$|mem_v2|DFF_P" ${OUT}.stat | head -4
 iverilog -g2012 $TBF -DGATE -s tpu_tb -o $T/${D}_gate.vvp tpu_tb.v ${OUT}.v
-vvp -n $T/${D}_gate.vvp +tv=$T/${D}_gate.tv | grep -v finish
+vvp -n $T/${D}_gate.vvp +tv=$T/${D}_gate.tv | grep -v finish | tee $T/${D}_gate.log
+grep -q "TB PASS" $T/${D}_gate.log
 # equal wherever the RTL is defined (x = don't care: the outputs before the first reset edge)
 $PY - $T/${D}_gate.tv $D.tv <<'PYEOF'
 import sys
