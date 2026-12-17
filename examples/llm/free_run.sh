@@ -1,5 +1,5 @@
 #!/bin/bash
-# The LM chip on its own clock (docs/llm_chip.md section 5): build the clock generator of branch
+# The LM chip on its own clock (docs/llm_chip.md section 6.1): build the clock generator of branch
 # cpu-display (docs/vanilla_clock.md there) for a signed-off run's period and high time, attach
 # it to the run's vanilla schematic, and prove the result in MCHPRS with nothing but the two
 # levers driving the world: the whole demo text, every port of every cycle against the RTL
