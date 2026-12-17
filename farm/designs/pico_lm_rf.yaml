@@ -1,0 +1,18 @@
+# The LM chip (examples/llm, docs/llm_chip.md): picorv32 + 256x32 program ROM + the LM
+# coprocessor (hashed n-gram lookups -> ReLU -> ternary output layer -> arg max / LFSR
+# sampler) + an 8-character lamp line of 5 x 7 glyphs. The CPU register file is a
+# register-file macro; first-layer, output-layer, font and program ROMs are ROM macros.
+# Netlist from `sh examples/llm/run.sh`; pad map, ROMs and firmware from lm_export.py.
+design:
+  top: pico_lm
+  netlist: examples/llm/pico_lm_rf_synth.json
+synthesis:
+  memories:
+    regfile: macro
+place:
+  pads: examples/llm/pico_lm.pads.json
+export:
+  output_lamps: true
+test:
+  kind: vectors
+  vectors: examples/llm/pico_lm.tv
