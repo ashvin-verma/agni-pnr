@@ -837,6 +837,40 @@ local search on the real objective; fix the macros and re-place the cells around
 - Open: hold/clock skew in the macro cost (needs routed clock arrival), packing default, small-design
   spacing rescale (rom2 still gets one Rust move), N/S riser flip (needs a mirrored generator + proof).
 
+## A GPU target: Vortex (2026-12-17, branch gpu-target)
+
+Feasibility report, sizes, estimates and results: `docs/gpu_target.md`. Sources and licences:
+`examples/vortex/PROVENANCE.md`. No change under `src/` or `tools/`.
+- **Vortex** (vortexgpgpu/vortex v3.0, Apache-2.0): RTL not vendored, read from a clone at the pinned commit;
+  configured by `-DVX_CFG_*` (`examples/vortex/vortex.cfg`). tiny-gpu has no licence: not usable.
+- **Frontends**: Yosys + slang plugin for synthesis (`read_slang`; Yosys' own frontend cannot read it);
+  sv2v v0.0.13 + iverilog for the RTL simulation (`vortex_sv2v.sh`, `sv2v_post.py`; 20-30 min to convert).
+- **Sizes** (our recipe, DFFE kept, no caches / local memory / F, `MEM_BLOCK_SIZE=4` and 1 bank = a 32-bit
+  word bus): 1 warp x 1 thread RV32I **26,130** cells; 2 warps x 1 34.7k; + M + Zicond 35.1k; 1 x 2 40.7k;
+  2 x 2 52.9k; 1 x 4 66.0k. The default 512-bit x 2 bus costs 9.4k cells and 2,358 port bits. Vortex's
+  own memories (17 small 1R1W queues and banks, 4.7 kbit) become flops; none needs a macro.
+  `vortex_synth.sh VORTEX_DIR NAME TOP OUTDIR "FLAGS"` sizes any configuration.
+- **`vx_soc`** (`examples/vortex/vx_soc.v`, `farm/designs/vx_soc.yaml`): the unmodified `Vortex` top + a host
+  sequencer (DCR writes, `start`, wait for `busy`) + 256x32 kernel ROM macro + 32x32 result RAM (register-file
+  macro). Two kernel launches (`vecadd` over 8 blocks, `fold` over a 4 x 2 grid), 24 words read back, on-die
+  checksum -> `done` / `pass`; only clk and resetn levers. 24,563 cells + 2 macros, 5,351 cycles.
+  `run.sh VORTEX_DIR OUTDIR [RTL.v]`: `vx_prog.py` (image, host table, expected words from Python), RTL sim,
+  synthesis, netlist sim, vectors compared byte for byte. `RS=1`: the same kernels from `rs/kernels.rs`
+  (rustc riscv32i target) pass on the RTL.
+- **Kernel ABI**: the image starts with exactly five instructions (read the entry and argument CSRs, call,
+  `wsync`, `tmc x0`); the scheduler re-enters a warp by rewinding the PC 20 bytes.
+- **Pins tied to 1**: ABC left an AND with an input tied to 1; the flow has no tie cells and LVS fails it
+  (`LVS.CONST1`) after routing. `run.sh` runs `opt -fast; abc; opt -fast` once more and `netlist_check.py`
+  fails the build on a pin tied to 1 or a cell type outside the library.
+- **Results** (gpl seed 1, defaults, binary of 496b85b; all 0 failed / 0 HARD / 0 router / 0 hold, LVS PASS,
+  at-speed and every-pin runs clean over 5,352 cycles, 0 burnouts, CHECK PASS): flat 3088², 9.07M blocks,
+  **695 rt**, 52 min / 3.2 GB; `place.layers: 4` 1552 x 1536, 7.95M blocks, **422 rt**, 45 min / 2.3 GB.
+  Another placement of each (cut off in the every-pin run, all earlier checks clean): 663 / 403 rt.
+  Sign-off is 29-33 min of that (5.3k cycles).
+- Open: threads (1 x 2, then 2 x 2 at 4 layers) with a `split` / `join` and `wspawn` test kernel; data RAM
+  beyond 32 words (several register-file macros, or a 1R1W RAM macro); seeds 2-3 and a farm entry;
+  `signoff.burnout: full` not run; a pin tied to 1 should be rejected when the netlist is read.
+
 ## Layout vs schematic (2026-12-08, branch lvs)
 
 `src/lvs/`, design note `docs/lvs.md`. Extracts the netlist from the exported schematic alone (blocks +

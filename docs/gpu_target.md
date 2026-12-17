@@ -1,4 +1,4 @@
-# A GPU target: Vortex (2026-12-10, branch gpu-target)
+# A GPU target: Vortex (2026-12-17, branch gpu-target)
 
 Question: does an open GPU fit the flow, and what is the smallest configuration worth bringing up?
 Target: [Vortex](https://github.com/vortexgpgpu/vortex) (Apache-2.0), a RISC-V GPGPU: RV32/64 cores
@@ -15,15 +15,15 @@ blocks. Sources, licence and the exact configuration: `examples/vortex/PROVENANC
   The kernel ROM and the result RAM of the SoC use the ROM macro and the register-file macro.
 - **No flow change.** Synthesis script, wrapper, kernels, testbench, design yaml; nothing under
   `src/` or `tools/`.
-- **`vx_soc`** (24.8k cells + 2 macros; only `clk` and `resetn` levers) launches two kernels over
+- **`vx_soc`** (24.6k cells + 2 macros; only `clk` and `resetn` levers) launches two kernels over
   16 blocks, reads 24 result words back and checks them on the die. RTL (sv2v + iverilog) and the
   synthesized netlist (slang + Yosys) agree on every output of all 5,351 cycles. The same kernels
   written in Rust build with the rustc target the repository already uses and pass on the RTL.
-- **Flow:** INCOMPLETE as of this commit. On the fixed netlist, flat and at 4 layers: 0 HARD DRC,
-  0 router violations, LVS PASS, 0 hold violations, the at-speed run in MCHPRS equal to the
-  vectors on every port and every state bit over all 5,352 cycles (period 663 rt flat, 403 rt at
-  4 layers), 0 burnouts. Both runs were cut off in the last check (the every-pin run), so there is
-  no sign-off verdict yet; the reruns are section 7.
+- **The flow closes it, flat and at 4 layers, with the full bar** (defaults, gpl seed 1): 0 failed
+  nets, 0 HARD DRC, 0 router violations, LVS PASS, 0 hold violations, the at-speed run and the
+  every-pin lockstep clean in MCHPRS over all 5,352 cycles (the vectors carry `done` and `pass`),
+  0 burnouts, CHECK PASS. Flat: 3088 x 3088, 9.07M blocks, period **695 rt**, 52 min, 3.2 GB.
+  `place.layers: 4`: 1552 x 1536, 7.95M blocks, **422 rt**, 45 min, 2.3 GB (section 7).
 
 ## 1. Candidates and licences
 
@@ -144,22 +144,25 @@ route + sign-off time grows from 130 s per million (SHA-256, 5.3M) to 190-250 s 
 designs, gives 0.69-0.84x the blocks, 0.56-0.76x the RSS and 0.28-0.97x the route time
 (docs/routing_3d.md).
 
-Estimated before the first run, for `vx_soc` (24.8k cells, 2 macros; place-export gives the
+Estimated before the first run, for `vx_soc` (then 24.8k cells, 2 macros; place-export gives the
 die): flat 3104 x 3088 = 9.6M blocks², 3.0 GB, 24-30 min to route; at 4 layers 1552², 1.7-2.3 GB.
-Measured (section 7): flat 3.2 GB and 22 min; 4 layers 2.2 GB and 18 min. The rule holds, so for
-the larger configurations (cells from section 3; area with the cells, RSS with the area, time
-with area^1.3, from the `vx_soc` runs):
+Measured (section 7, two netlists, on a machine with a varying load): flat 3.2 GB and 19-22 min;
+4 layers 2.2-2.3 GB and 14-18 min. The rule holds, so for the larger configurations (cells from
+section 3; area with the cells, RSS with the area, time with area^1.3, from the slower pair of
+`vx_soc` runs):
 
 | configuration | cells | flat die | flat RSS | flat place + route | 4-layer die | 4-layer RSS | 4-layer place + route |
 |---|---|---|---|---|---|---|---|
-| 1 x 1 RV32I (`vx_soc`, measured) | 24.8k | 3104 x 3088 | 3.2 GB | 22 min | 1552² | 2.2 GB | 18 min |
+| 1 x 1 RV32I (`vx_soc`, measured) | 24.6k | 3088² | 3.2 GB | 19-22 min | 1552 x 1536 | 2.2-2.3 GB | 14-18 min |
 | 1 x 1 + M + Zicond, or 2 warps x 1 | 35k | ~3,600² | ~4.3 GB | ~33 min | ~1,800² | ~3.0 GB | ~27 min |
 | 1 x 2 | 40.7k | ~3,900² | ~4.9 GB | ~40 min | ~1,950² | ~3.5 GB | ~32 min |
 | 2 x 2 | 52.9k | ~4,400² | ~6.4 GB | ~56 min | ~2,200² | ~4.5 GB | ~45 min |
 | 1 x 4 | 66.0k | ~4,900² | ~8.0 GB | ~75 min | ~2,450² | ~5.7 GB | ~60 min |
 
 Cross-check: pico_dma8_rf, 47.2k cells and 20 macros, measured 4352², 6.2 GB, 59-80 min.
-Sign-off simulation comes on top and scales with the test's cycle count (section 7). The machine
+Sign-off comes on top and scales with the test's cycle count: 33 min flat and 29 min at 4 layers
+for `vx_soc`'s 5,352 cycles (section 7); its memory peak is within 10% of the route's (3.19
+against 3.11 GB flat, 2.34 against 2.18 GB at 4 layers). The machine
 has 6 to 15 GB free depending on what else runs, so 2 x 2 is the largest that fits flat and 1 x 4
 needs the 4-layer stack.
 
@@ -222,7 +225,7 @@ A kernel that calls other functions needs a stack pointer per thread, which need
 
 `examples/vortex/vx_soc.v`: the unmodified `Vortex` top + the host sequencer + ROM + RAM.
 No flow or Rust change was needed: synthesis config, wrapper and test only, so every existing
-design routes as before by construction (`git diff master --stat` has no file under `src/` or
+design routes as before by construction (`git diff 496b85b --stat` has no file under `src/` or
 `tools/`).
 
 **Bus and memory.** Vortex's memory bus is request valid/ready (read or write, word address,
@@ -252,37 +255,50 @@ words and raise `done` and `pass` at cycle 5,343 of 5,351 (540 instructions over
 10 cycles per instruction with one warp and no caches). The two vector files are equal byte for
 byte, every output on every cycle.
 
-**Flow runs** (`farm/designs/vx_soc.yaml`, defaults, gpl seed 1, binary of master 496b85b; the
-machine was shared with other farms, so times are upper bounds).
+**Flow runs** (`farm/designs/vx_soc.yaml` as committed, defaults, gpl seed 1, binary of master
+496b85b; the machine was shared with other farms, so times are upper bounds).
 
-First netlist, the one with the pin tied to 1. Placement and routing are complete and clean in
-both configurations; sign-off stops at LVS on that pin, before any simulation:
+Both configurations meet the full bar (runs of 2026-12-17):
 
 | | flat | `place.layers: 4` | ratio |
 |---|---|---|---|
-| die | 3104 x 3088 | 1552 x 1552 (box 1560 x 57 x 1540) | 0.25 |
-| blocks / wire blocks / repeaters | 9.76M / 4.25M / 277k | 7.99M / 3.36M / 215k | 0.82 / 0.79 / 0.78 |
-| gpl: HPWL, placement period estimate | 2.52M, 375 rt | 1.78M, 246 rt | |
-| hard pass failed -> after repair | 50 -> **0** | 74 -> **0** | |
+| die | 3088 x 3088 | 1552 x 1536 per layer (box 1562 x 57 x 1540) | 0.25 |
+| blocks / wire blocks / repeaters | 9.07M / 3.91M / 254k | 7.95M / 3.35M / 214k | 0.88 / 0.86 / 0.85 |
+| failed nets: hard pass -> after repair | 48 -> **0** | 58 -> **0** | |
 | HARD DRC / router violations | **0 / 0** | **0 / 0** | |
-| LVS | **FAIL: 1** (`LVS.CONST1`, the AND pin tied to 1; 60,333 of 60,334 connections matched) | same | |
-| place + route | 1,346 s | 1,081 s | 0.80 |
-| peak RSS | 3.17 GB | 2.24 GB | 0.71 |
+| LVS | **PASS** (59,866 of 59,866 connections) | **PASS** | |
+| hold violations (129,586 flop pairs) | **0** (worst slack 16) | **0** (worst slack 16) | |
+| clock: raw STA / period P / every pin settled | 631 / **695** / 938 rt (reg2reg 536, high 95) | 383 / **422** / 555 rt (reg2reg 312, high 71) | 0.61 |
+| at-speed run at P in MCHPRS, 5,352 cycles | ports equal to the vectors on all 230,007 checks; 0 of 52.3M state reads wrong | same | |
+| every-pin run at the settled period | **clean**: 0 of 5,352 cycles differ (84,482 pins + 43 ports each) | **clean** | |
+| self-check | `done` and `pass` rise in MCHPRS on the RTL's cycle (they are outputs in the vectors) | same | |
+| burnouts, 200 cycles measured | **0** (most 3 turn-offs per torch in 30 rt; vanilla burns at 8) | **0** (most 4) | |
+| verdict | **CHECK PASS** | **CHECK PASS** | |
+| place + route / whole flow | 1,128 s / 3,113 s (52 min) | 863 s / 2,677 s (45 min) | 0.76 / 0.86 |
+| peak RSS | 3.19 GB | 2.34 GB | 0.73 |
+| route state hash | `0a36454c883c5f8f` | `9d6a980f400e9e53` | |
 
-Fixed netlist, runs of 2026-12-10. Both were cut off by a session loss during the last check
-(the every-pin run), so they have no verdict line; everything before it was measured:
+- The state check reads 9,775 bits each cycle: the flops, the ROM's read data, the RAM's contents
+  and read data.
+- Sign-off costs more than place and route for a test this long: 33 of the 52 minutes flat and 29
+  of 45 at 4 layers (the workload profile 2.5 min, the at-speed run 14-16 min of which the
+  interpreted burnout window is 8-9, the every-pin run 9 min, the rest export, deck, LVS and STA).
+- The burnout measurement is the default window: cycles 0-99 and the 100 hottest (3957-4056) of
+  5,352. `signoff.burnout: full` measures all of them and was not run.
+- In the world the test is 5,352 cycles x 695 rt = 3.72M rt flat, 2.26M rt at 4 layers. At
+  vanilla's 10 rt per second that is 4.3 and 2.6 days; one instruction takes 12 and 7 minutes.
 
-| | flat | `place.layers: 4` |
-|---|---|---|
-| blocks | 9.09M | 7.95M |
-| HARD DRC / router violations | **0 / 0** | **0 / 0** |
-| LVS | **PASS** (59,866 of 59,866 connections) | **PASS** |
-| hold (129,586 flop pairs) | **0 violations**, worst slack 16 | **0**, worst slack 16 |
-| clock: raw STA / sign-off period P / every pin settled | 602 / **663** / 919 rt (high 78, apply 29) | 366 / **403** / 542 rt (high 71, apply 18) |
-| at-speed run at P, 5,352 cycles | ports: 0 of 230,007 checks wrong; state: 0 of 52.3M reads wrong | same: 0 / 0 |
-| burnout, 200 cycles measured | **0** (most 4 turn-offs per torch in 30 rt; vanilla burns at 8) | **0** (most 3) |
-| every-pin run | not finished | not finished |
-| place + route + deck + LVS | 1,259 s | 1,217 s |
+A second placement of each. gpl on the GPU is not bit-reproducible at a fixed seed, and the runs
+of 2026-12-10 on this netlist had other placements. A session loss cut them off inside the
+every-pin run, so they have no verdict; everything before it was clean (0 HARD, 0 router
+violations, LVS PASS, 0 hold violations, at-speed ports and state equal over all 5,352 cycles,
+0 burnouts). Periods: **663 rt** flat (raw 602, settled 919; 9.09M blocks) and **403 rt** at 4
+layers (raw 366, settled 542; 7.95M blocks): a spread of 5% between placements.
+
+The first netlist, the one with the pin tied to 1, also routed clean both ways (50 -> 0 and
+74 -> 0 failed nets, 0 HARD, 0 router violations; 9.76M and 7.99M blocks). Its sign-off stopped
+at LVS (`LVS.CONST1`; 60,333 of 60,334 connections matched) before any simulation. Nothing
+earlier in the flow rejects a pin tied to 1.
 
 ## 8. Recommendation
 
@@ -292,26 +308,31 @@ compatible licence, and reaches the size of the designs the flow already closes.
 
 **Which configuration, in order:**
 
-1. **1 warp x 1 thread, RV32I, no caches, 32-bit bus: `vx_soc`, 24.8k cells.** Built here. It
-   proves the frontend path, the launch model and the SoC around it at the cost of a SHA-256-and-a-
-   half run. It is a GPU in protocol, not yet in parallelism: one thread.
-2. **1 warp x 2 threads (40.7k cells; about 40 min and 4.9 GB flat, 32 min and 3.5 GB at 4
-   layers).** The first configuration where the thread mask, `tmc`, `split` / `join` and
-   per-thread CSRs do something. Same wrapper; the test needs a kernel that forks and joins.
+1. **1 warp x 1 thread, RV32I, no caches, 32-bit bus: `vx_soc`, 24.6k cells.** Built and signed
+   off here, flat and at 4 layers (section 7). It proves the frontend path, the launch model and
+   the SoC around it; place and route is under two SHA-256 runs, the whole flow 45-52 min. It
+   is a GPU in protocol, not yet in parallelism: one thread.
+2. **1 warp x 2 threads (40.7k cells; place and route about 40 min and 4.9 GB flat, 32 min and
+   3.5 GB at 4 layers).** The first configuration where the thread mask, `tmc`, `split` / `join`
+   and per-thread CSRs do something. Same wrapper; the test needs a kernel that forks and joins.
 3. **2 warps x 2 threads (52.9k cells; about an hour and 6.4 GB flat, 45 min and 4.5 GB at 4
    layers).** Upstream's smallest named configuration; adds `wspawn` and barriers. This is
    pico_dma8_rf's size, which the flow has closed.
 4. M (9k cells) when a kernel needs to multiply; F only with a reason.
 
+From 2 on, use `place.layers: 4`: on `vx_soc` it gave 0.61x the period, 0.73x the memory and a
+quarter of the footprint at 0.88x the blocks.
+
 **What must be built first, by configuration:**
 
 | for | needed | size of the work |
 |---|---|---|
-| 1 (done here) | nothing in the flow | |
+| 1 (done here) | nothing in the flow; on the synthesis side the constant cleanup and `netlist_check.py` (section 7) | |
 | 2, 3 | a test kernel with `split` / `join` (2) and `wspawn` + a barrier (3), its expected values, and the host table; nothing in the flow | a day: `vx_prog.py` / `rs/kernels.rs` |
 | 2, 3 with real kernels | data RAM: a stack per thread and more than 32 words of output | several register-file macros now (388 x 259 each); a 1R1W RAM macro generator with its MCHPRS proofs for anything past a few hundred words |
-| every run | sign-off time: the test is 5.3k cycles; the burnout window and two full-speed runs dominate the flow's wall time | shorter tests per launch, or sign-off on a sample of launches |
-| routine use | the netlist in the corpus directory, a farm entry, seeds 2 and 3 | hours of machine time |
+| every run | sign-off time: 29-33 min for the 5.3k-cycle test, more than place and route, and it grows with the die and the cycle count | shorter tests per launch, or the every-pin run on a sample of launches |
+| every design | a pin tied to 1 is found by LVS, after 20 minutes of routing | a check where the flow reads the netlist (it already knows the rule); or tie cells |
+| routine use | a farm entry, seeds 2 and 3, `signoff.burnout: full` once (the netlist is in the corpus directory) | about an hour of machine time per run |
 
 Not needed: caches (section 4), a C toolchain (section 6), vendoring the RTL (PROVENANCE.md).
 
