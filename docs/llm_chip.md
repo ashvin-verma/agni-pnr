@@ -383,11 +383,12 @@ One symbol is NF + 35 = 42 clocks; the clock is 544 rt, so **one symbol = 22,848
 | vanilla, 20 TPS | 10 | 38.1 min | **1.58** | 45 hours |
 | MCHPRS (redpiler; sign-off's lockstep run, machine shared with 8 other jobs) | 6,345 | 3.6 s | **1,000** | 4.3 min |
 
-In the demo the prompt's six letters appear 11 clocks apart (CPU stores). The first three
-written symbols are single requests, each with a status read that the CPU stores to OUT (53,
-71 and 71 clocks); the other 63 are one burst, exactly 42 clocks apart. On a vanilla server
-that is the first prompt letter 29 minutes after reset is released, the first written symbol
-after 2.1 hours, from the fourth on one every 38 minutes.
+In the demo the prompt's six letters appear 11 clocks apart (CPU stores). The first two
+written symbols are single requests, each followed by a status read that the CPU stores to
+OUT; the other 64 are one burst. So the first three come after 53, 71 and 71 clocks, the rest
+exactly 42 clocks apart. On a vanilla server that is the first prompt letter 29 minutes after
+reset is released, the first written symbol after 2.1 hours, from the fourth on one every 38
+minutes.
 
 The model of section 1 said 42 clocks at the CPU's period. The clocks are as planned; the
 period is 544 rt where the placement estimate was 364, for the reason in section 4.2 (the
