@@ -116,6 +116,14 @@ section!(
         /// placement STA (docs/routing_3d.md section 5.7)
         /// on by default since 2026-12-10: it only acts with 3+ layers and a body inside
         wall_weight: f64 = 1.0,
+        /// gpl `--starts` (`flow`): placements made at once in one batch on the GPU, start r
+        /// seeded seed + 1000 r; the one with the best placement STA period is routed. 1 = off
+        /// (docs/gpl.md)
+        starts: u32 = 1,
+        /// gpl `--restarts` (`flow`): warm restarts after convergence (back to the best state,
+        /// density weight lowered, step annealed by a cosine; the best state by placement STA
+        /// period is kept). 0 = off (docs/gpl.md)
+        restarts: u32 = 0,
         /// extra gpl.py arguments (`flow`)
         gpl_args: Vec<String> = Vec::new(),
         /// reuse a saved positions.json instead of running the placer (`flow`)
@@ -936,6 +944,15 @@ impl Config {
         // experimental stack of docs/routing_3d.md (gpl splits by recursive bisection)
         if !(1..=8).contains(&self.place.layers) {
             bail!("place.layers = {}: 1 to 8", self.place.layers);
+        }
+        if !(1..=64).contains(&self.place.starts) {
+            bail!("place.starts = {}: 1 to 64", self.place.starts);
+        }
+        if self.place.restarts > 16 {
+            bail!("place.restarts = {}: 0 to 16", self.place.restarts);
+        }
+        if (self.place.starts > 1 || self.place.restarts > 0) && self.place.macro_place == GplMacroPlace::Sa {
+            bail!("place.macro_place: sa places one placement: not with place.starts > 1 or place.restarts > 0");
         }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {

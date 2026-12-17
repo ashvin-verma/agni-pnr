@@ -109,18 +109,18 @@ class Walls:
         key = {(int(s), int(t)): i for i, (s, t) in enumerate(zip(timing.src, timing.dst))}
         self.t_idx = np.array([key.get((int(s), int(t)), -1) for s, t in zip(self.src_np, self.dst_np)], dtype=np.int64)
 
-    def to_timing(self, timing, px, pz, pos, blocks_per_rt):
-        """Before an STA: the detours as extra arc delay."""
+    def arc_extra(self, n_arcs, px, pz, pos, blocks_per_rt):
+        """Before an STA: the detours as extra delay per placement-STA arc."""
         with torch.no_grad():
             dt = self.detour(px, pz, pos).cpu().double().numpy()
-        extra = np.zeros(len(timing.src))
+        extra = np.zeros(n_arcs)
         ok = self.t_idx >= 0
         np.maximum.at(extra, self.t_idx[ok], dt[ok] / blocks_per_rt)
-        timing.extra = extra
+        return extra
 
-    def from_timing(self, timing, timing_w):
-        """After an STA: the arcs' criticality as a weight on their detour."""
-        c = np.where(self.t_idx >= 0, timing.w[np.maximum(self.t_idx, 0)], 0.0) * timing_w
+    def set_crit(self, arc_w, timing_w):
+        """After an STA: the arcs' criticality (`arc_w`, per arc) as a weight on their detour."""
+        c = np.where(self.t_idx >= 0, arc_w[np.maximum(self.t_idx, 0)], 0.0) * timing_w
         self.crit = torch.tensor(c, dtype=torch.float32, device=self.src.device)
 
     def stats(self, px, pz, pos):
