@@ -32,9 +32,10 @@ python tools/mc/schem2pack.py out/pack --jar "%APPDATA%/.minecraft/versions/26.4
 ## Labels and worlds
 
 - **Labels file:** `<design>.labels.json` next to the schematic (examples in `labels/`) can hold
-  `title`, `desc`, `groups` (bus name -> label) and `ports` (port bit -> label). The pack shows a
-  large title and description over the design, a group label over each bus, and one label per port
-  bit.
+  `title`, `desc`, `groups` (bus name -> label), `ports` (port bit -> label) and `areas` (label ->
+  globs of port names). The pack shows a large title and description over the design, a group label
+  over each bus, and one label per port bit. An area gets one big label just north of its pads, and
+  those pads get no label of their own (for lamp digits, `place.pads` + `export.output_lamps`).
 - **`make_world.py TEMPLATE NEW [floor_block]`** creates a flat creative world with commands on and
   the `file/agni` pack enabled. It copies an existing world's `level.dat` and `data/minecraft/*.dat`
   and rewrites the overworld generator in `world_gen_settings.dat` to `minecraft:flat` (bedrock,

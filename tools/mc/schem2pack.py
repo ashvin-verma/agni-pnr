@@ -19,6 +19,7 @@ single design. The pack format, DataVersion and palette keys come from the game 
 `id`/`properties`, the Minecraft Wiki documents `Name`/`Properties`). See tools/mc/README.md.
 """
 import argparse
+import fnmatch
 import gzip
 import io
 import json
@@ -282,7 +283,9 @@ def bus(pname):
 def place_cmds(name, size, tiles, ports, ox, oy, oz, labels=None):
     """Templates, then labels: a big title and description over the design, a group label per bus
     (from labels["groups"] or the bus name), and a small label per port bit (labels["ports"] or the
-    bit's name). Inputs green, clock aqua, outputs gold."""
+    bit's name). Inputs green, clock aqua, outputs gold. labels["areas"] ({"ONES": ["ones_*"], ...})
+    puts one big label over the pads whose names match a glob and drops their own labels (a lamp
+    digit reads better without 21 names floating over it)."""
     labels = labels or {}
     w, h, l = size
     tail = " none none 1 0 strict" if STRICT else ""
@@ -291,9 +294,23 @@ def place_cmds(name, size, tiles, ports, ox, oy, oz, labels=None):
     names = labels.get("ports", {})
     groups = labels.get("groups", {})
     big = float(labels.get("scale", 1.0))
+    allp = {**ports.get("inputs", {}), **ports.get("outputs", {})}
+    covered = set()
+    for text, pats in labels.get("areas", {}).items():
+        hit = [(n, p) for n, p in allp.items() if any(fnmatch.fnmatchcase(n, g) for g in pats)]
+        if not hit:
+            continue
+        covered |= {n for n, _ in hit}
+        xs = [p[0] for _, p in hit]
+        zs = [p[2] for _, p in hit]
+        # north of the pads, so it does not cover them when seen from above
+        cmds.append(label(ox + (min(xs) + max(xs)) / 2, oy + max(p[1] for _, p in hit) + 2,
+                          oz + min(zs) - 4, text, "gold", 3.5 * big, 400))
     for kind, color in (("inputs", "green"), ("outputs", "gold")):
         seen = {}
         for pname, (px, py, pz) in sorted(ports.get(kind, {}).items()):
+            if pname in covered:
+                continue
             c = color
             if kind == "inputs" and (pname in ("clk", "clock") or (px, py, pz) in clocks):
                 c = "aqua"
