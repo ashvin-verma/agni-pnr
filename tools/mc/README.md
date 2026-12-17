@@ -28,3 +28,15 @@ python tools/mc/schem2pack.py out/pack --jar "%APPDATA%/.minecraft/versions/26.4
   `strict`, placement runs the normal updates. The file is the settled state, so they change
   nothing. `--strict` restores the old behaviour.
 - **Tested** on 26.4 (data pack format 129, DataVersion 5136) with the 7 suite designs.
+
+## Labels and worlds
+
+- **Labels file:** `<design>.labels.json` next to the schematic (examples in `labels/`) can hold
+  `title`, `desc`, `groups` (bus name -> label) and `ports` (port bit -> label). The pack shows a
+  large title and description over the design, a group label over each bus, and one label per port
+  bit.
+- **`make_world.py TEMPLATE NEW [floor_block]`** creates a flat creative world with commands on and
+  the `file/agni` pack enabled. It copies an existing world's `level.dat` and `data/minecraft/*.dat`
+  and rewrites the overworld generator in `world_gen_settings.dat` to `minecraft:flat` (bedrock,
+  3 stone, a white concrete floor at y -60). Copy the pack to `<world>/datapacks/agni` afterwards.
+  `nbtedit.py` is the lossless NBT reader/writer both scripts use.

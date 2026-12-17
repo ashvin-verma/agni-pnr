@@ -228,17 +228,25 @@ def write_design(out, name, schem, data_version):
         t = f"t{x0 // TILE}_{z0 // TILE}"
         write_nbt_gz(os.path.join(out, "data", "agni", "structure", name, t + ".nbt"), root)
         tiles.append((t, x0, z0))
-    ports = {}
-    pj = os.path.splitext(schem)[0] + ".ports.json"
-    if os.path.isfile(pj):
-        ports = json.load(open(pj))
-    return size, tiles, ports
+    ports, labels = {}, {}
+    stem = os.path.splitext(schem)[0]
+    if os.path.isfile(stem + ".ports.json"):
+        ports = json.load(open(stem + ".ports.json"))
+    if os.path.isfile(stem + ".labels.json"):
+        labels = json.load(open(stem + ".labels.json", encoding="utf-8"))
+    return size, tiles, ports, labels
 
 
-def label(x, y, z, text, color):
+def label(x, y, z, text, color, scale=1.0, width=200):
+    """A floating text display that always faces the player (billboard center)."""
     t = json.dumps(text)
+    tf = ""
+    if scale != 1.0:
+        tf = (f",transformation:{{left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],"
+              f"translation:[0f,0f,0f],scale:[{scale:g}f,{scale:g}f,{scale:g}f]}}")
     return (f'summon minecraft:text_display ~{x + 0.5:g} ~{y:g} ~{z + 0.5:g} '
-            f'{{text:{{text:{t},color:"{color}"}},billboard:"center",Tags:["agni"]}}')
+            f'{{text:{{text:{t},color:"{color}"}},billboard:"center",shadow:1b,line_width:{width},'
+            f'Tags:["agni"]{tf}}}')
 
 
 STRICT = False
@@ -262,18 +270,50 @@ def detect(jar):
     return v, KEYS
 
 
-def place_cmds(name, size, tiles, ports, ox, oy, oz):
+def bus(pname):
+    """'a[3]' -> ('a', 3); 'y' -> ('y', None)."""
+    if pname.endswith("]") and "[" in pname:
+        b, i = pname[:-1].split("[", 1)
+        if i.isdigit():
+            return b, int(i)
+    return pname, None
+
+
+def place_cmds(name, size, tiles, ports, ox, oy, oz, labels=None):
+    """Templates, then labels: a big title and description over the design, a group label per bus
+    (from labels["groups"] or the bus name), and a small label per port bit (labels["ports"] or the
+    bit's name). Inputs green, clock aqua, outputs gold."""
+    labels = labels or {}
     w, h, l = size
     tail = " none none 1 0 strict" if STRICT else ""
     cmds = [f"place template agni:{name}/{t} ~{ox + x0} ~{oy} ~{oz + z0}{tail}" for t, x0, z0 in tiles]
     clocks = {tuple(p) for p in ports.get("clock_pins", [])}
+    names = labels.get("ports", {})
+    groups = labels.get("groups", {})
+    big = float(labels.get("scale", 1.0))
     for kind, color in (("inputs", "green"), ("outputs", "gold")):
+        seen = {}
         for pname, (px, py, pz) in sorted(ports.get(kind, {}).items()):
             c = color
             if kind == "inputs" and (pname in ("clk", "clock") or (px, py, pz) in clocks):
                 c = "aqua"
-            cmds.append(label(ox + px, oy + py + 1.6, oz + pz, pname, c))
-    cmds.append(label(ox + w / 2 - 0.5, oy + h + 3, oz + l / 2 - 0.5, name, "white"))
+            b, i = bus(pname)
+            short = names.get(pname, f"{b}{i}" if i is not None else pname)
+            cmds.append(label(ox + px, oy + py + 1.4, oz + pz, short, c, 1.4 * big))
+            seen.setdefault((b, c), []).append((px, py, pz))
+        for (b, c), pts in seen.items():
+            if len(pts) < 2 and b not in groups:
+                continue
+            xs = [p[0] for p in pts]
+            cx = (min(xs) + max(xs)) / 2
+            cmds.append(label(ox + cx, oy + max(p[1] for p in pts) + 3.6, oz + min(p[2] for p in pts),
+                              groups.get(b, b), c, 2.2 * big, 400))
+    title = labels.get("title", name)
+    desc = labels.get("desc")
+    top = oy + h + 6
+    cmds.append(label(ox + w / 2 - 0.5, top + (3 if desc else 0), oz + l / 2 - 0.5, title, "white", 5 * big, 400))
+    if desc:
+        cmds.append(label(ox + w / 2 - 0.5, top, oz + l / 2 - 0.5, desc, "yellow", 2.5 * big, 500))
     return cmds
 
 
@@ -303,21 +343,21 @@ def main():
     designs = []
     for s in a.schems:
         name = os.path.splitext(os.path.basename(s))[0].lower()
-        size, tiles, ports = write_design(a.out, name, s, data_version)
-        designs.append((name, size, tiles, ports))
+        size, tiles, ports, labels = write_design(a.out, name, s, data_version)
+        designs.append((name, size, tiles, ports, labels))
         with open(os.path.join(fn_dir, name + ".mcfunction"), "w") as f:
             f.write(f"# agni-pnr: {name} ({size[0]}x{size[1]}x{size[2]}), min corner at ~2 ~1 ~2\n")
-            f.write("\n".join(place_cmds(name, size, tiles, ports, 2, 1, 2)) + "\n")
+            f.write("\n".join(place_cmds(name, size, tiles, ports, 2, 1, 2, labels)) + "\n")
             f.write(f'tellraw @s {{"text":"agni: placed {name}. Flip the levers under the green labels.","color":"yellow"}}\n')
         print(f"{name}: {size[0]}x{size[1]}x{size[2]}, {len(tiles)} tiles, "
               f"{len(ports.get('inputs', {}))} inputs, {len(ports.get('outputs', {}))} outputs")
     # all designs in rows, 10 blocks apart
     cmds, x, z, row_depth = [], 2, 2, 0
-    for name, size, tiles, ports in designs:
+    for name, size, tiles, ports, labels in designs:
         if x > 2 and x + size[0] > a.row_width:
-            x, z, row_depth = 2, z + row_depth + 12, 0
-        cmds += place_cmds(name, size, tiles, ports, x, 1, z)
-        x += size[0] + 10
+            x, z, row_depth = 2, z + row_depth + 20, 0
+        cmds += place_cmds(name, size, tiles, ports, x, 1, z, labels)
+        x += size[0] + 16
         row_depth = max(row_depth, size[2])
     with open(os.path.join(fn_dir, "all.mcfunction"), "w") as f:
         f.write("# agni-pnr: every design, in rows starting at ~2 ~1 ~2\n" + "\n".join(cmds) + "\n")
