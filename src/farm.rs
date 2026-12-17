@@ -186,24 +186,35 @@ pub fn run(a: &FarmArgs) -> Result<()> {
     let rows: Vec<Value> = jobs.iter().map(collect).collect();
     std::fs::write(out.join("results.json"), serde_json::to_string_pretty(&rows)?)?;
     print_table(&rows);
-    let base = a.baseline.clone().or(m.baseline.clone());
+    println!("results: {}", out.join("results.json").display());
+    let baseline = a.baseline.as_deref().or(m.baseline.as_deref());
+    check_results(&rows, baseline, a.update_baseline, &m.envelope)
+}
+
+fn check_results(rows: &[Value], baseline: Option<&Path>, update: bool, envelope: &Envelope) -> Result<()> {
+    let missing = rows.iter().filter(|row| row["status"] == "missing").count();
+    if missing > 0 {
+        bail!("{} of {} farm rows missing", missing, rows.len());
+    }
+
     let mut bad = 0;
-    if let Some(b) = &base {
-        if b.is_file() {
-            let old: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(b)?)?;
-            bad = diff(&old, &rows, &m.envelope);
-        } else {
-            println!("baseline {} does not exist yet", b.display());
+    if let Some(b) = baseline {
+        match std::fs::read_to_string(b) {
+            Ok(text) => {
+                let old: Vec<Value> = serde_json::from_str(&text)?;
+                bad = diff(&old, rows, envelope);
+            }
+            Err(e) if update && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading farm baseline {}", b.display())),
         }
-        if a.update_baseline {
+        if update {
             if let Some(p) = b.parent() {
                 std::fs::create_dir_all(p)?;
             }
-            std::fs::write(b, serde_json::to_string_pretty(&rows)?)?;
+            std::fs::write(b, serde_json::to_string_pretty(rows)?)?;
             println!("baseline written: {}", b.display());
         }
     }
-    println!("results: {}", out.join("results.json").display());
     if bad > 0 {
         bail!("{} regressions outside the envelope", bad);
     }
@@ -424,4 +435,36 @@ fn diff(old: &[Value], new: &[Value], env: &Envelope) -> usize {
         }
     }
     bad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_rows_fail_without_a_baseline() {
+        let rows = [json!({"status": "ok"}), json!({"status": "missing"})];
+        assert!(check_results(&rows, None, false, &Envelope::default()).is_err());
+    }
+
+    #[test]
+    fn configured_baseline_requires_explicit_bootstrap_and_complete_rows() {
+        let dir = std::env::temp_dir().join(format!("agni-farm-baseline-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("baseline.json");
+        let complete = [json!({"status": "ok"})];
+        let incomplete = [json!({"status": "missing"})];
+        let check = |rows: &[Value], update| check_results(rows, Some(&path), update, &Envelope::default());
+
+        assert!(check(&complete, false).is_err());
+        assert!(check(&incomplete, true).is_err());
+        assert!(!path.exists());
+        check(&complete, true).unwrap();
+        check(&complete, false).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(check(&incomplete, true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 }
