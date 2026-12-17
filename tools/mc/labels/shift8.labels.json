@@ -1,0 +1,20 @@
+{
+ "title": "8-bit shift register",
+ "desc": "each clock tick shifts din in at bit 0 and moves every bit up one",
+ "groups": {
+  "q": "STORED BITS"
+ },
+ "ports": {
+  "clk": "CLOCK",
+  "rst": "reset",
+  "din": "data in",
+  "q[0]": "bit 0",
+  "q[1]": "bit 1",
+  "q[2]": "bit 2",
+  "q[3]": "bit 3",
+  "q[4]": "bit 4",
+  "q[5]": "bit 5",
+  "q[6]": "bit 6",
+  "q[7]": "bit 7"
+ }
+}
