@@ -16,7 +16,7 @@ Use the design's `--config` so the cell library is the one the layout was built 
 | input | used for |
 |---|---|
 | the `.schem` (sign-off: the settled `<stem>.vanilla.schem` that is simulated and shipped) | every block: cells, dust, repeaters, supports, levers |
-| `<stem>.ports.json` | port pad positions, and the origin of each cell instance (`cells`, new field) |
+| `<stem>.ports.json` | port pad positions, the origin of each cell instance (`cells`, new field), and the pad lamps (`lamps`, only with the lamp keys) |
 | netlist + `CellLibrary::for_netlist` | the expected connectivity, cell templates, pin positions and strengths |
 
 The router's `RoutingResult` (wires, repeaters, net ownership) and the placer's `Placement` are
@@ -39,10 +39,12 @@ against the template, and a wrong origin shows up as a mismatch.
    beside a pin that re-shapes the pin dust so it no longer points into the torch block, a solid
    over a staircase, a routed wire on a cell's top dust.
 3. **Unexplained blocks** (`LVS.BLOCK.*`). Outside the cell templates only these may exist:
-   dust and repeaters (routing), a lever on an input pad, and `minecraft:stone` directly under
-   dust, a repeater, a comparator, a lever or a torch (exporter supports). Anything else (a
-   torch, a block of redstone, a piston, an observer, a stray stone) is flagged. Routing dust,
-   repeaters and levers must stand on a solid block.
+   dust and repeaters (routing), a lever on an input pad, `minecraft:stone` directly under
+   dust, a repeater, a comparator, a lever or a torch (exporter supports), and a
+   `minecraft:redstone_lamp` directly under a pad that the sidecar lists under `lamps`
+   (`export.output_lamps` / `input_lamps`, docs/pads.md). Anything else (a torch, a block of
+   redstone, a piston, an observer, a stray stone, a lamp anywhere else) is flagged. Routing
+   dust, repeaters and levers must stand on a solid block.
 4. **Conduction graph**. Every dust, repeater, comparator, torch and lever is a node. The edges
    are the DRC deck's static "can power" relation (`drc::Layout::out_edges`, MCHPRS semantics,
    table in `docs/rule_deck.md` "Model") plus comparator side inputs from dust. Edges are
@@ -72,6 +74,11 @@ against the template, and a wrong origin shows up as a mismatch.
    - `LVS.PORT` / `LVS.PIN`: a port bit without a pad, a pad of an unknown port, a pad that is not
      a lever (input) or dust (output), a pin position without an element of its cell, a netlist
      connection to a pin the template does not have.
+   - `LVS.LAMP`: a pad lamp can be lit by something the driver of its pad's net does not drive.
+     The sources are the DRC deck's `lamp_sources` (dust on top or pointing in, a diode facing
+     it, an adjacent torch or lever, whatever powers a solid next to it); each one other than
+     the pad itself must be reached from that driver and from no other. A listed lamp that is
+     missing, or not directly under its pad, is `LVS.PORT`.
    - `LVS.FLOAT` (info, does not fail): routing blocks no driver reaches.
    - `LVS.LEAK.SAME` (info): a cell's output driver (an interior element with a designed edge
      into an output pin node of its own cell, e.g. the NOT's torch) also powers a routing block
@@ -164,6 +171,7 @@ Fault injection (unit tests in `src/lvs/tests.rs`, and `lvs --edit` on real runs
 | dust beside an input pin, every cell block intact (adder4) | `LVS.CELL.CTX` only: 45/45 connections still "match" |
 | stray torch; support removed under routing dust (xor_gate) | `LVS.BLOCK.UNEXPLAINED`; `LVS.BLOCK.UNSUPPORTED` |
 | one repeater removed in the romseq ROM body (`--edit 9,1,31=minecraft:air`) | `LVS.CELL.MISMATCH` + `LVS.CELL.CTX` |
+| pad lamps (sevenseg as a digit, `src/pads_tests.rs`): lamp turned to stone; listed under the wrong pad; not listed; a stray lamp under routing dust; an undriven repeater facing a lamp | `LVS.PORT`; `LVS.PORT`; `LVS.BLOCK.UNEXPLAINED` x11; `LVS.BLOCK.UNEXPLAINED`; `LVS.LAMP` |
 
 **Found in existing layouts:** the constant-output pads (section 2, "Constant outputs"): on
 picorv32 p11, `eoi[0]`'s advertised pad held the clock wire and `trace_data[7..9]` a flop's

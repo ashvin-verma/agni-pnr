@@ -121,6 +121,7 @@ pub const RULES: &[RuleInfo] = &[
     rule!("DRC.PIN.3", Drc, Practice, "input pin not fed from due north at pin level / extra feeder"),
     rule!("DRC.PIN.2", Drc, Practice, "input pin E/W flank (y, y-1) holds a routed wire or support"),
     rule!("DRC.PIN.1", Drc, Practice, "foreign conductor inside an input pin's north approach column"),
+    rule!("DRC.PAD.1", Drc, Practice, "block above pad level in the open sky of a pinned pad (place.pads, place.pad_clearance)"),
     rule!("ERC.SHORT.1", Erc, Hard, "flat cardinal wire contact between different potentials"),
     rule!("ERC.SHORT.2", Erc, Hard, "staircase-diagonal wire contact (non-solid head) between potentials"),
     rule!("ERC.SHORT.3", Erc, Hard, "wire directly on wire between potentials (MCHPRS conducts)"),
@@ -130,6 +131,7 @@ pub const RULES: &[RuleInfo] = &[
     rule!("ERC.HOT.4", Erc, Hard, "wire weak-powers a solid that a foreign torch/repeater reads"),
     rule!("ERC.DRV.2", Erc, Hard, "torch directly powers an adjacent foreign wire/repeater"),
     rule!("ERC.DRV.3", Erc, Hard, "lever directly powers an adjacent foreign wire/repeater"),
+    rule!("ERC.LAMP.1", Erc, Hard, "pad lamp can be lit by a potential other than its pad's net (the display would lie)"),
     rule!("ERC.DIO.3", Erc, Hard, "repeater input driven by a foreign potential"),
     rule!("ERC.DIO.4", Erc, Hard, "repeater output drives a foreign conductor"),
     rule!("ERC.DIO.5", Erc, Hard, "repeater output faces the side of a foreign repeater (locks it)"),
@@ -168,6 +170,9 @@ pub const VANILLA_PALETTE: &[&str] = &[
     "minecraft:lever",
     "minecraft:redstone_block",
     "minecraft:glass",
+    // the support under a port pad with export.output_lamps / input_lamps: an opaque
+    // full block that conducts like stone, lit while anything powers it (docs/pads.md)
+    "minecraft:redstone_lamp",
 ];
 
 pub fn vanilla_block(s: &str) -> bool {
@@ -337,6 +342,11 @@ pub struct Layout {
     pre: Vec<(&'static str, Pos3, String)>,
     /// analog nets: net -> (dust budget, router-predicted sink strengths)
     pub analog: FxMap<u32, (i32, Vec<(Pos3, i32)>)>,
+    /// pad lamps (`export.output_lamps` / `input_lamps`): (lamp block, the pad's net)
+    pub lamps: Vec<(Pos3, u32)>,
+    /// open sky of the pinned pads (`place.pads`, `place.pad_clearance`):
+    /// (x, z) -> pad y; nothing may be above that level in the column
+    pub sky: FxMap<(i32, i32), i32>,
     next_internal: u32,
 }
 
@@ -386,6 +396,18 @@ impl Layout {
         placement: &Placement,
         routing: &RoutingResult,
         opts: &Opts,
+    ) -> Layout {
+        Self::from_flow_with(netlist, celllib, placement, routing, opts, crate::export::ExportOpts::from_config())
+    }
+
+    /// `from_flow` with the export options given.
+    pub fn from_flow_with(
+        netlist: &Netlist,
+        celllib: &CellLibrary,
+        placement: &Placement,
+        routing: &RoutingResult,
+        opts: &Opts,
+        export: crate::export::ExportOpts,
     ) -> Layout {
         let mut lay = Layout::new();
         // routed ownership + net/net overlap
@@ -443,7 +465,22 @@ impl Layout {
             }
         }
         // the exported block map
-        let placed = crate::export::assemble_layout(netlist, celllib, placement, routing);
+        let placed = crate::export::assemble_layout_with(netlist, celllib, placement, routing, export);
+        // lamps: the block and the net of the pad above it
+        let port_net: HashMap<String, u32> = netlist
+            .ports
+            .iter()
+            .flat_map(|p| {
+                let multi = p.net_ids.len() > 1;
+                p.net_ids.iter().enumerate().map(move |(i, n)| {
+                    (if multi { format!("{}[{}]", p.name, i) } else { p.name.clone() }, *n)
+                })
+            })
+            .collect();
+        for (name, lamp) in crate::export::lamp_blocks(netlist, placement, &placed, export) {
+            lay.lamps.push((lamp, port_net.get(&name).copied().unwrap_or(KEY_NONE)));
+        }
+        lay.sky = placement.open_sky(crate::config::get().place.pad_clearance).into_iter().collect();
         let mut cache: HashMap<&str, Blk> = HashMap::new();
         lay.cells.reserve(placed.len());
         for (p, b) in placed.iter() {
@@ -484,7 +521,7 @@ impl Layout {
                     }
                     DCell { blk: Blk::Repeater(dir_of(r.facing)), origin: O_ROUTED, key }
                 }
-                Placed::Support => DCell { blk: Blk::Solid, origin: O_SUPPORT, key: KEY_NONE },
+                Placed::Support | Placed::Lamp => DCell { blk: Blk::Solid, origin: O_SUPPORT, key: KEY_NONE },
             };
             lay.cells.insert(*p, dc);
         }
@@ -811,6 +848,30 @@ impl Layout {
         }
     }
 
+    /// Every element that can light a redstone lamp at `l` (MCHPRS
+    /// `redstone_lamp_should_be_lit`; vanilla: Minecraft Wiki, "Redstone Lamp"):
+    /// a neighbour that powers it directly (dust on top or pointing at it, a
+    /// diode facing it, a torch not attached to it, a lever), or whatever
+    /// powers a solid block next to it, weakly or strongly (`relay_sources`).
+    /// A lamp itself is such a solid: two lamps face to face light together.
+    pub(crate) fn lamp_sources(&self, l: Pos3, f: &mut dyn FnMut(Pos3)) {
+        for (i, n) in six(l).into_iter().enumerate() {
+            match self.blk(n) {
+                Blk::Solid => self.relay_sources(n, f),
+                // i: 0..3 = the cardinal direction from l to n, 4 = up, 5 = down
+                Blk::Wire => {
+                    if i == 4 || (i < 4 && self.sides(n) & (1 << opp(i as u8)) != 0) {
+                        f(n);
+                    }
+                }
+                Blk::Repeater(fa) | Blk::Comparator(fa) if step(n, opp(fa)) == l => f(n),
+                b @ (Blk::Torch | Blk::WallTorch(_)) if self.attach(n, b) != Some(l) => f(n),
+                Blk::Lever => f(n),
+                _ => {}
+            }
+        }
+    }
+
     /// All static power edges out of element p: f(dst, via_solid, kind).
     pub(crate) fn out_edges(&self, p: Pos3, f: &mut dyn FnMut(Pos3, Option<Pos3>, Edge)) {
         let b = self.blk(p);
@@ -1070,8 +1131,36 @@ pub fn check(lay: &Layout, opts: &Opts) -> Report {
     check_spacing(lay, &elems, &mut rep);
     check_pins(lay, opts, &mut rep);
     check_nets(lay, &mut rep);
+    check_pads(lay, &mut rep);
     rep.secs = t0.elapsed().as_secs_f64();
     rep
+}
+
+/// ERC.LAMP.1 / DRC.PAD.1 (docs/pads.md)
+fn check_pads(lay: &Layout, rep: &mut Report) {
+    for &(l, net) in &lay.lamps {
+        lay.lamp_sources(l, &mut |s| {
+            if lay.key(s) != net {
+                rep.add("ERC.LAMP.1", l, || {
+                    format!(
+                        "lamp of net {net} can be lit by {:?} at {s:?} ({})",
+                        lay.blk(s),
+                        fmt_key(lay.key(s))
+                    )
+                });
+            }
+        });
+    }
+    if lay.sky.is_empty() {
+        return;
+    }
+    for (p, c) in &lay.cells {
+        if let Some(&y) = lay.sky.get(&(p.x, p.z)) {
+            if p.y > y && c.blk != Blk::Air {
+                rep.add("DRC.PAD.1", *p, || format!("{:?} above pad level {} in the open sky of a pinned pad", c.blk, y));
+            }
+        }
+    }
 }
 
 /// DRC.VIA.1 / DRC.HR.1 / ERC.DRV.1 / DRC.REP.1

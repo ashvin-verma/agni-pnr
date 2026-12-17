@@ -27,6 +27,59 @@ pub struct PortsSidecar {
     /// constant output's pad, and other nets may route over the spot)
     #[serde(default)]
     pub const_outputs: std::collections::BTreeMap<String, bool>,
+    /// port bits whose pad stands on a redstone lamp (`export.output_lamps`,
+    /// `export.input_lamps`): schem-relative position of the lamp, the block
+    /// under the pad. Absent without lamps (older sidecars read the same).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub lamps: std::collections::BTreeMap<String, [i32; 3]>,
+}
+
+/// What the exporter adds besides cells, routes and supports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportOpts {
+    /// `export.output_lamps`
+    pub output_lamps: bool,
+    /// `export.input_lamps`
+    pub input_lamps: bool,
+}
+
+impl ExportOpts {
+    pub fn from_config() -> Self {
+        let e = &crate::config::get().export;
+        Self { output_lamps: e.output_lamps, input_lamps: e.input_lamps }
+    }
+    pub fn any(self) -> bool {
+        self.output_lamps || self.input_lamps
+    }
+}
+
+/// Pads that get a lamp under them: (port bit, pad position, is input). An
+/// output tied to a constant has no pad, so no lamp; inout ports get none.
+pub fn lamp_pads(netlist: &Netlist, placement: &Placement, opts: ExportOpts) -> Vec<(String, Pos3, bool)> {
+    let mut out = Vec::new();
+    if !opts.any() {
+        return out;
+    }
+    for port in &netlist.ports {
+        let input = match port.direction {
+            PortDir::Input if opts.input_lamps => true,
+            PortDir::Output if opts.output_lamps => false,
+            _ => continue,
+        };
+        let multi_bit = port.net_ids.len() > 1;
+        for bit_idx in 0..port.net_ids.len().max(1) {
+            let name = if multi_bit { format!("{}[{}]", port.name, bit_idx) } else { port.name.clone() };
+            let n = port.net_ids.get(bit_idx).copied();
+            if !input && (n == Some(crate::netlist::CONST0_NET) || n == Some(crate::netlist::CONST1_NET)) {
+                log::warn!("output {} is a constant: no pad, so no lamp", name);
+                continue;
+            }
+            if let Some(pos) = placement.port_positions.get(&name) {
+                out.push((name, *pos, input));
+            }
+        }
+    }
+    out
 }
 
 /// Emit `<schem>.ports.json` mapping every port-bit endpoint name to its
@@ -38,6 +91,7 @@ fn write_ports_sidecar(
     placement: &Placement,
     celllib: &CellLibrary,
     min: Pos3,
+    lamps: &[(String, Pos3)],
 ) -> Result<()> {
     let mut sidecar = PortsSidecar {
         inputs: HashMap::new(),
@@ -45,6 +99,7 @@ fn write_ports_sidecar(
         clock_pins: Vec::new(),
         cells: Default::default(),
         const_outputs: Default::default(),
+        lamps: lamps.iter().map(|(n, p)| (n.clone(), [p.x - min.x, p.y - min.y, p.z - min.z])).collect(),
     };
     for cell in &netlist.cells {
         if let Some(cp) = placement.cell_positions.get(&cell.id) {
@@ -116,17 +171,53 @@ pub enum Placed<'a> {
     Repeater { rep: usize },
     /// exporter-added support stone under a wire/repeater
     Support,
+    /// the support under a port pad, as a redstone lamp (`ExportOpts`): a
+    /// solid like the stone it replaces, lit while the pad's dust (or lever)
+    /// powers it
+    Lamp,
 }
 
 /// Assemble the final block map exactly as `export_schem` writes it:
 /// cell blocks, then routed wires (never overwriting a cell block), then
 /// repeaters (overwriting), then a stone support under every wire/repeater/
-/// cell comparator whose support cell is empty and is not a staircase headroom cell.
+/// cell comparator whose support cell is empty and is not a staircase headroom cell,
+/// then the lamps of `export.output_lamps` / `export.input_lamps`.
 pub fn assemble_layout<'a>(
     netlist: &Netlist,
     celllib: &'a CellLibrary,
     placement: &Placement,
     routing: &RoutingResult,
+) -> HashMap<Pos3, Placed<'a>> {
+    assemble_layout_with(netlist, celllib, placement, routing, ExportOpts::from_config())
+}
+
+/// The lamps `assemble_layout_with` places: (port bit, lamp position). A pad
+/// gets one when its own routed dust is on the pad and the block under it is
+/// the exporter's support stone.
+pub fn lamp_blocks(
+    netlist: &Netlist,
+    placement: &Placement,
+    block_map: &HashMap<Pos3, Placed<'_>>,
+    opts: ExportOpts,
+) -> Vec<(String, Pos3)> {
+    let mut out = Vec::new();
+    for (name, pad, _) in lamp_pads(netlist, placement, opts) {
+        let below = Pos3::new(pad.x, pad.y - 1, pad.z);
+        match (block_map.get(&pad), block_map.get(&below)) {
+            (Some(Placed::Wire { .. }), Some(Placed::Support | Placed::Lamp)) => out.push((name, below)),
+            (a, b) => log::warn!("no lamp under pad {} at {:?}: pad is {:?}, the block under it {:?}", name, pad, a, b),
+        }
+    }
+    out
+}
+
+/// `assemble_layout` with the export options given.
+pub fn assemble_layout_with<'a>(
+    netlist: &Netlist,
+    celllib: &'a CellLibrary,
+    placement: &Placement,
+    routing: &RoutingResult,
+    opts: ExportOpts,
 ) -> HashMap<Pos3, Placed<'a>> {
     let mut block_map: HashMap<Pos3, Placed<'a>> = HashMap::new();
 
@@ -183,7 +274,7 @@ pub fn assemble_layout<'a>(
             Placed::Cell { block, .. } => {
                 block.contains("redstone_wire") || block.contains("repeater") || block.contains("comparator")
             }
-            Placed::Support => false,
+            Placed::Support | Placed::Lamp => false,
         })
         .map(|(p, _)| *p)
         .collect();
@@ -197,6 +288,12 @@ pub fn assemble_layout<'a>(
             continue;
         }
         block_map.entry(below).or_insert(Placed::Support);
+    }
+    // lamps: the support under a pad becomes a redstone lamp
+    if opts.any() {
+        for (_, lamp) in lamp_blocks(netlist, placement, &block_map, opts) {
+            block_map.insert(lamp, Placed::Lamp);
+        }
     }
     block_map
 }
@@ -220,6 +317,7 @@ pub fn placed_block_string(p: &Placed<'_>, routing: &RoutingResult) -> String {
             format!("minecraft:repeater[delay={},facing={}]", rep.delay, facing)
         }
         Placed::Support => "minecraft:stone".into(),
+        Placed::Lamp => "minecraft:redstone_lamp[lit=false]".into(),
     }
 }
 
@@ -234,10 +332,23 @@ pub fn export_schem(
     placement: &Placement,
     routing: &RoutingResult,
 ) -> Result<Pos3> {
-    let mut block_map: HashMap<Pos3, String> = assemble_layout(netlist, celllib, placement, routing)
-        .iter()
-        .map(|(p, b)| (*p, placed_block_string(b, routing)))
-        .collect();
+    export_schem_with(path, netlist, celllib, placement, routing, ExportOpts::from_config())
+}
+
+/// `export_schem` with the export options given.
+pub fn export_schem_with(
+    path: &std::path::Path,
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    placement: &Placement,
+    routing: &RoutingResult,
+    opts: ExportOpts,
+) -> Result<Pos3> {
+    let placed = assemble_layout_with(netlist, celllib, placement, routing, opts);
+    let lamps = lamp_blocks(netlist, placement, &placed, opts);
+    let mut block_map: HashMap<Pos3, String> =
+        placed.iter().map(|(p, b)| (*p, placed_block_string(b, routing))).collect();
+    drop(placed);
     apply_cell_pads(&mut block_map, netlist, placement, routing);
 
     if block_map.is_empty() {
@@ -251,7 +362,7 @@ pub fn export_schem(
     );
     // Ports sidecar: schem-relative coordinates of every port bit, so the
     // MCHPRS harness can find pins without knowing our world offsets.
-    write_ports_sidecar(path, netlist, placement, celllib, min)?;
+    write_ports_sidecar(path, netlist, placement, celllib, min, &lamps)?;
     write_schem_blocks(path, &block_map)
 }
 
@@ -277,6 +388,7 @@ pub fn export_block_map(
         clock_pins: clock_pins.iter().map(rel).collect(),
         cells: Default::default(),
         const_outputs: Default::default(),
+        lamps: Default::default(),
     };
     std::fs::write(path.with_extension("ports.json"), serde_json::to_string_pretty(&sidecar)?)?;
     write_schem_blocks(path, block_map)

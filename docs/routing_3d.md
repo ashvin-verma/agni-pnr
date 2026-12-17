@@ -86,7 +86,8 @@ Evidence tags used below:
     35-160x too large, so the cells are spread before they are ordered. It hit the 8-layer
     picorv32+macro runs of section 5.4 (450 / 423 / 430 rt; 411 / 377 / 397 with one bin fewer), the
     SHA-256 4-layer runs of section 5.3, and dense pico_soc_rf in 2D (490 / 646 / 522 -> 337 / 347 /
-    359). Workaround: `place.gpl_args: ["--bins", "N"]` with N odd. The fix belongs in gpl.
+    359). Workaround: `place.gpl_args: ["--bins", "N"]` with N odd. The fix belongs in gpl
+    (made 2026-12-10: `docs/gpl.md`).
 13. **A macro body inside the stack is a wall, and the walls are cheap** (section 5.7). The
     connections a body forces round it are 0.2-1.3% of the wire and rarely on the worst path. gpl
     can avoid them (`place.wall_weight`, off by default): by median 70-84% fewer after routing,
@@ -1061,6 +1062,10 @@ dense matrix above is clean except pico_soc_rf 2D. No gpl change was made for th
 is editing gpl); the fix is small (an odd bin count on each axis, or calibrating on a spread sample
 of positions) and the workaround is `--bins`.
 
+**Fixed 2026-12-10** (branch gpl-restarts, `docs/gpl.md` section 1): gpl measures the density
+gradient with the clump on a bin centre, so the weight is right on every grid and `--bins` is not
+needed for it. The runs of this document were made before the fix.
+
 **Why density alone does not shorten the chain.** picorv32's worst path at 4 layers is the 64-bit
 counter carry chain: about 63 consecutive AND cells, one per bit, each with its bit's flop and
 increment gates (NAND, OR, NOR) on 4-pin nets; there are two such counters (133 and 129 rt of
@@ -1453,7 +1458,8 @@ and questions 7 to 10 are new.
    picorv32+macro at 8, dense pico_soc_rf in 2D; SERV in 2D mildly). (b) Calibrate on a spread sample
    instead of the clump, which also covers a clump smaller than a bin on an odd grid. (c) Leave it
    and document `--bins`. Recommended: (a) now, on the gpl branch, then re-baseline the farm; (b)
-   when gpl is next opened. No gpl change for it was made on this branch.
+   when gpl is next opened. No gpl change for it was made on this branch. **Done 2026-12-10**, a
+   variant of (b) that needs no change of grid: `docs/gpl.md` section 1.
 8. **Dense rows: which keys, and a default?** (a) Keep everything opt-in (as here). (b) Recommend the
    comparator MUX with `place.spacing_z_override: 6` at 4 layers and more: footprint 0.64-0.71x,
    blocks 0.71-0.87x, period 0.86-0.99x, 9 of 9 runs on the full bar, but hard-pass failures
@@ -1470,7 +1476,9 @@ and questions 7 to 10 are new.
    (c) Use it in the flow: a new key (say `place.tries: k`, not built) runs gpl k times and routes
    the placement with the best placement STA; 8 draws with no body inside span 220-267 rt, so best of 4 is worth about 5%
    of period for a minute of GPU. Recommended: (b) as practice now; (c) as a small experiment,
-   after the correlation is measured on SERV, SHA-256 and pico_tdma8n_rf.
+   after the correlation is measured on SERV, SHA-256 and pico_tdma8n_rf. **(c) is built** as
+   `place.starts` (k placements in one GPU batch, not k runs) and the correlation is measured:
+   `docs/gpl.md` sections 5.3 and 6.
 10. **The macro floor's packing factor** (`place.macro_pack`, 0.5). pico_soc_rf at 4 layers with
    0.7: footprint 0.46M against 0.53M (-12%) at 359 against 354 rt, full bar on three seeds
    (section 5.7). Moving a macro inside buys that design nothing; packing the plane under the
@@ -1503,6 +1511,6 @@ and questions 7 to 10 are new.
   multi-macro designs, and change the default only if every run meets the full bar.
 - **gpl density weight (question 7):** fix it in gpl before further placement measurements. It
   is part of the gpl restarts work (warm-restart schedule and multi-start inside gpl, after the
-  Partcl challenge entries).
+  Partcl challenge entries). Both are in `docs/gpl.md` (branch gpl-restarts).
 - **Timing-aware tier partition (question 2, d):** dropped. The 8-layer penalty was the gpl
   density defect.

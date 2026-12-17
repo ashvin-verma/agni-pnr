@@ -59,7 +59,7 @@ large designs, and in `export-vanilla`). All are free in QoR: no router behaviou
 |---|---|---|---|
 | VAN.SUP.2 | HARD | wall torch attached to a non-solid block | on |
 | VAN.STACK.1 | HARD | dust directly on dust, any nets | on |
-| VAN.BLK.1 | HARD | a cell or macro block outside `VANILLA_PALETTE` (air, stone, sandstone, redstone wire, repeater, comparator, redstone torch / wall torch, lever, redstone block, glass) | on |
+| VAN.BLK.1 | HARD | a cell or macro block outside `VANILLA_PALETTE` (air, stone, sandstone, redstone wire, repeater, comparator, redstone torch / wall torch, lever, redstone block, glass, and since 2026-12-17 the redstone lamp: the block under a pad with `export.output_lamps` / `input_lamps`, an opaque block that conducts like stone [W: Redstone_Lamp], docs/pads.md) | on |
 | VAN.PRI.1 | HARD | a diode facing a diode that faces back at it | on |
 | VAN.PRI.2 | PRACTICE | lock race tied on priority | on (reported) |
 | VAN.BURN.1 | PRACTICE | static torch burnout bound (all sources toggle every cycle) | on (reported) |

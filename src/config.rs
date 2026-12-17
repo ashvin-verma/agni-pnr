@@ -41,6 +41,7 @@ pub struct Config {
     pub place: Place,
     pub macros: Macros,
     pub route: Route,
+    pub export: Export,
     pub signoff: Signoff,
     pub test: Test,
     pub diag: Diag,
@@ -116,6 +117,14 @@ section!(
         /// placement STA (docs/routing_3d.md section 5.7)
         /// on by default since 2026-12-10: it only acts with 3+ layers and a body inside
         wall_weight: f64 = 1.0,
+        /// gpl `--starts` (`flow`): placements made at once in one batch on the GPU, start r
+        /// seeded seed + 1000 r; the one with the best placement STA period is routed. 1 = off
+        /// (docs/gpl.md)
+        starts: u32 = 1,
+        /// gpl `--restarts` (`flow`): warm restarts after convergence (back to the best state,
+        /// density weight lowered, step annealed by a cosine; the best state by placement STA
+        /// period is kept). 0 = off (docs/gpl.md)
+        restarts: u32 = 0,
         /// extra gpl.py arguments (`flow`)
         gpl_args: Vec<String> = Vec::new(),
         /// reuse a saved positions.json instead of running the placer (`flow`)
@@ -145,6 +154,52 @@ section!(
         /// as its own depth class (cell depth + spacing_z) instead of the deepest cell of the
         /// design; the die, gpl's cell mass and the legalizer follow. Off = one row pitch
         row_classes: bool = false,
+        /// pinned pads (docs/pads.md): port bit -> [x, z] in placement coordinates (x east
+        /// from the die's west edge, z south from the first cell row), either a map here or
+        /// the path of a JSON file holding that map. A pinned pad leaves the port row (the
+        /// row closes up), sits on layer 0 and must be on or north of the port row
+        /// (z <= -5). A pinned output pad reserves only its own block, so pads can stand
+        /// close together (a display); a pinned input pad keeps the row's escape lane.
+        /// Nothing is routed above a pinned pad. Unset = every pad on the port row
+        pads: Option<Pads> = None,
+        /// blocks around a pinned output pad (x and z) in which nothing is routed above pad
+        /// level, so that a display of lamps is not walled in by wires; 0 = only the column
+        /// above the pad itself. Read only with `place.pads`
+        pad_clearance: i32 = 3,
+    }
+);
+
+/// `place.pads`: the map itself, or the path of a JSON file with the map.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Pads {
+    File(String),
+    Map(std::collections::BTreeMap<String, [i32; 2]>),
+}
+
+impl Pads {
+    /// Port bit -> (x, z). A file is read on every call (`placer::pinned_pads` caches).
+    pub fn load(&self) -> Result<std::collections::BTreeMap<String, (i32, i32)>> {
+        let m = match self {
+            Pads::Map(m) => m.clone(),
+            Pads::File(f) => {
+                let text = std::fs::read_to_string(f).with_context(|| format!("place.pads: reading {}", f))?;
+                serde_json::from_str(&text)
+                    .with_context(|| format!("place.pads: {} must be a JSON map of port bit -> [x, z]", f))?
+            }
+        };
+        Ok(m.into_iter().map(|(k, v)| (k, (v[0], v[1]))).collect())
+    }
+}
+
+section!(
+    /// What the exporter adds to the schematic (docs/pads.md).
+    Export {
+        /// the support block under every output pad is a redstone lamp: lit while the
+        /// output is 1 (constant outputs have no pad and get none)
+        output_lamps: bool = false,
+        /// the same under every input pad (the lever's block): lit while the lever is on
+        input_lamps: bool = false,
     }
 );
 
@@ -873,11 +928,21 @@ fn set_path(root: &mut Value, path: &str, v: Value) -> Result<()> {
     unreachable!()
 }
 
+/// Keys whose value is taken whole (a free-form map, not a section to merge into).
+const OPAQUE: &[&str] = &["place.pads"];
+
 fn merge(dst: &mut Value, src: Value, at: &str) -> Result<()> {
     match src {
         Value::Object(m) => {
             for (k, v) in m {
                 let path = if at.is_empty() { k.clone() } else { format!("{}.{}", at, k) };
+                if OPAQUE.contains(&path.as_str()) {
+                    let d = dst
+                        .as_object_mut()
+                        .with_context(|| format!("config key '{}': parent is not a section", path))?;
+                    d.insert(k, v);
+                    continue;
+                }
                 if k.contains('.') {
                     // Hammer-style flattened key
                     set_path(dst, &path, v)?;
@@ -937,6 +1002,15 @@ impl Config {
         if !(1..=8).contains(&self.place.layers) {
             bail!("place.layers = {}: 1 to 8", self.place.layers);
         }
+        if !(1..=64).contains(&self.place.starts) {
+            bail!("place.starts = {}: 1 to 64", self.place.starts);
+        }
+        if self.place.restarts > 16 {
+            bail!("place.restarts = {}: 0 to 16", self.place.restarts);
+        }
+        if (self.place.starts > 1 || self.place.restarts > 0) && self.place.macro_place == GplMacroPlace::Sa {
+            bail!("place.macro_place: sa places one placement: not with place.starts > 1 or place.restarts > 0");
+        }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {
             bail!("place.target_util = {}: expected 0 (old rule) or a fraction in (0, 1]", self.place.target_util);
@@ -960,6 +1034,14 @@ impl Config {
         }
         if self.signoff.period.policy == PeriodPolicy::Fixed && self.signoff.period.period_rt.is_none() {
             bail!("signoff.period.policy = fixed needs signoff.period.period_rt");
+        }
+        if let Some(p) = &self.place.pads {
+            // the file must exist and parse; names and positions are checked against the
+            // netlist by the placer
+            p.load()?;
+        }
+        if !(0..=16).contains(&self.place.pad_clearance) {
+            bail!("place.pad_clearance: {} is out of range (0..=16)", self.place.pad_clearance);
         }
         Ok(())
     }
@@ -1016,7 +1098,14 @@ impl Config {
 
     /// Hash of the sections that decide the routed layout (for checkpoints).
     pub fn layout_hash(&self) -> u64 {
-        let s = serde_json::to_string(&(&self.synthesis, &self.flow, &self.place, &self.macros, &self.route)).unwrap();
+        // a `place.pads` file counts by its contents, not by its path
+        let mut place = self.place.clone();
+        if let Some(p @ Pads::File(_)) = &self.place.pads {
+            if let Ok(m) = p.load() {
+                place.pads = Some(Pads::Map(m.into_iter().map(|(k, (x, z))| (k, [x, z])).collect()));
+            }
+        }
+        let s = serde_json::to_string(&(&self.synthesis, &self.flow, &place, &self.macros, &self.route)).unwrap();
         fnv(s.as_bytes())
     }
 
@@ -1184,5 +1273,49 @@ mod tests {
         assert!(!resolve(&[], &[], &env_of(&[("AGNI_VANILLA", "0")])).unwrap().cfg.signoff.vanilla_rules);
         assert!(resolve(&[], &[], &env_of(&[("AGNI_VANILLA", "1")])).unwrap().cfg.signoff.vanilla_rules);
         assert!(resolve(&[], &["place.macro_pack=0".into()], &env_of(&[])).is_err());
+    }
+
+    #[test]
+    fn pads_and_lamps_keys() {
+        // off by default
+        assert!(d0().place.pads.is_none() && !d0().export.output_lamps && !d0().export.input_lamps);
+        // a map in the file (port names with brackets), taken whole; a second file replaces it
+        let dir = std::env::temp_dir();
+        let a = dir.join("agni_cfg_pads_a.yaml");
+        std::fs::write(&a, "place:\n  pads:\n    \"seg[0]\": [4, -12]\n    y: [8, -9]\nexport:\n  output_lamps: true\n").unwrap();
+        let b = dir.join("agni_cfg_pads_b.yaml");
+        std::fs::write(&b, "place:\n  pads: {\"seg[1]\": [0, -20]}\n").unwrap();
+        let r = resolve(&[a.clone()], &[], &env_of(&[])).unwrap().cfg;
+        assert!(r.export.output_lamps);
+        let m = r.place.pads.as_ref().unwrap().load().unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["seg[0]"], (4, -12));
+        let r = resolve(&[a, b], &[], &env_of(&[])).unwrap().cfg;
+        let m = r.place.pads.as_ref().unwrap().load().unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["seg[1]"], (0, -20));
+        // a JSON file by path; a missing or malformed file is an error at resolve time
+        let j = dir.join("agni_cfg_pads.json");
+        std::fs::write(&j, "{\"a[3]\": [0, -9], \"b\": [2, -9]}").unwrap();
+        let set = format!("place.pads={}", j.display().to_string().replace('\\', "/"));
+        let r = resolve(&[], &[set], &env_of(&[])).unwrap().cfg;
+        assert_eq!(r.place.pads.as_ref().unwrap().load().unwrap()["a[3]"], (0, -9));
+        assert!(resolve(&[], &["place.pads=no/such/file.json".into()], &env_of(&[])).is_err());
+        std::fs::write(&j, "{\"a\": [0]}").unwrap();
+        let set = format!("place.pads={}", j.display().to_string().replace('\\', "/"));
+        assert!(resolve(&[], &[set], &env_of(&[])).is_err());
+        // the pads change the layout hash (a file by its contents), the lamps do not
+        let with = resolve(&[], &["place.pads={y: [8, -9]}".into()], &env_of(&[])).unwrap().cfg;
+        assert_ne!(with.layout_hash(), d0().layout_hash());
+        std::fs::write(&j, "{\"y\": [8, -9]}").unwrap();
+        let set = format!("place.pads={}", j.display().to_string().replace('\\', "/"));
+        let file = resolve(&[], &[set.clone()], &env_of(&[])).unwrap().cfg;
+        assert_eq!(file.layout_hash(), with.layout_hash());
+        std::fs::write(&j, "{\"y\": [8, -10]}").unwrap();
+        assert_ne!(resolve(&[], &[set], &env_of(&[])).unwrap().cfg.layout_hash(), with.layout_hash());
+        assert!(resolve(&[], &["place.pad_clearance=-1".into()], &env_of(&[])).is_err());
+        let lamps = resolve(&[], &["export.output_lamps=true".into()], &env_of(&[])).unwrap().cfg;
+        assert_eq!(lamps.layout_hash(), d0().layout_hash());
+        assert_ne!(lamps.hash(), d0().hash());
     }
 }
