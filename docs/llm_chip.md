@@ -402,18 +402,19 @@ per token) the chip is 87 times faster per token with 16 times the weights.
 | file | |
 |---|---|
 | `signoff/pico_lm.schem`, `signoff/pico_lm.ports.json` | the signed-off run's vanilla export (settled state) and its sidecar: levers `clk` and `resetn`, 334 output pads, 334 lamps |
-| `signoff/pico_lm.labels.json` | names for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`): title, how to start it, one area label over the lamp line |
+| `signoff/pico_lm.labels.json` | names for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`): title, how to start it, one area label over the lamp line. Its text names the clock lever `run` of section 6.1; in this file the clock is the lever `clk`, one on / off per step |
+| `signoff/pico_lm.forceload.mcfunction` | 49 `forceload add` commands, relative to the paste point (the formula of `clockgen.py merge`) |
 | `signoff/metrics.json`, `signoff/flow.log` | the run's QoR and log |
-| `free_l4a/pico_lm.schem` (+ `.ports.json`, `.labels.json`, `.forceload.mcfunction`) | the same chip with its clock generator attached: levers `run` and `resetn`; section 6.1 |
+| `free_l4a/pico_lm.schem` (+ `.ports.json`, `.labels.json`, `.forceload.mcfunction`) | the same chip with its clock generator attached: levers `run` and `resetn`. Written by the run of section 6.1, which has not happened yet |
 
 - **Where to stand.** The lamp line is in the north-west of the build: 24 blocks wide (x 257 ..
   281 of the schematic), 212 long (z 8 .. 220), lamps at y 12 with their pads on top, nothing
   above them. Stand west of it and face east, or fly over it: the oldest character is at the
   north end (left), the newest next to the chip (right), the top of a glyph is east (away from
   you). The four layers of the chip rise 44 blocks behind the south end.
-- **Chunks.** 10,573 chunks have to stay loaded (97 x 109); the export writes the `forceload`
-  commands. Nobody here has run a vanilla server with that many force-loaded chunks of
-  redstone (docs/vanilla_compat.md lists it as open); a slow server only slows the clock.
+- **Chunks.** 10,573 chunks have to stay loaded (97 x 109): the `.forceload.mcfunction` file.
+  Nobody here has run a vanilla server with that many force-loaded chunks of redstone
+  (docs/vanilla_compat.md lists it as open); a slow server only slows the clock.
 - **Clock.** Sign-off drives `clk` from a harness: 544 rt per cycle, 146 rt high. In a vanilla
   world a generator has to do that; section 6.1.
 - **Reset.** `resetn` off for at least 12 clocks (4 for the CPU, 8 more shift the lamp line
@@ -429,22 +430,22 @@ per token) the chip is 87 times faster per token with 16 times the weights.
 (`tools/mc/clockgen.py`, docs/vanilla_clock.md there) for the run's period and high time,
 checks it alone (60 periods, a stop and a restart, then every lever move at every 8th phase),
 attaches it to the run's vanilla schematic and runs the result in MCHPRS with nothing but the
-two levers: the clock lever at tick 20, the reset lever 14 clocks later in the middle of a
-cycle, then the whole demo. `lm_free_check.py` checks the clock at the pad in every cycle, every
+two levers: the clock lever at tick 20, the reset lever 14 clocks later, 123 rt after a clock
+edge, then the whole demo. `lm_free_check.py` checks the clock at the pad in every cycle, every
 port of every cycle against the RTL vectors, every lamp against its pad, the text against the
 integer reference and the final lamps against the font.
 
 **Not run yet** (2026-12-17 08:30): the job is in the machine's queue behind 66 others; its log
-will be `D:/agni-ops/llm/runs/free_l4a.log`. Until it has passed, the chip on a generator's
-clock and the reset lever at a free phase are unproven for this design; the generator itself
-is proven on its own in docs/vanilla_clock.md and was run here on a two-character cut of the
-lamp line (111 rt / 21 rt: wave and torture pass, merge clean).
+will be `D:/agni-ops/llm/runs/free_l4a.log` and ends in `FREE RUN PASS` or the first cycle
+that differs. Until it has passed, this chip on a generator's clock is unproven; the generator
+itself is proven on its own in docs/vanilla_clock.md and was run here on a two-character cut
+of the lamp line (111 rt / 21 rt: wave and torture pass, merge clean).
 
-Starting it in a world is section 5 of docs/vanilla_clock.md: force-load, paste, `run` on, wait
-12 clocks (11 minutes at 20 TPS; `/tick sprint` shortens it), `resetn` on. `resetn` goes straight to
-the flops, as in every design here. Sign-off applies it 55 rt after a clock edge; a lever
-flipped within about 40 rt after an edge, or in the last 200 rt before one, can reach some
-flops a clock earlier than others. picorv32 was run through every phase on `pico_disp`
+Starting it in a world is section 5 of docs/vanilla_clock.md: force-load, paste, `run` on,
+wait 12 clocks (11 minutes at 20 TPS; `/tick sprint` shortens it), `resetn` on. `resetn` goes
+straight to the flops, as in every design here. Sign-off applies it 55 rt after a clock edge
+(hold bound 39 rt, longest input path 203 rt); a lever flipped within 40 rt after an edge, or
+in the last 200 rt before one, can reach some flops a clock earlier than others. picorv32 was run through every phase on `pico_disp`
 (docs/vanilla_clock.md); this chip's engine was not, and a one-flop synchroniser on `resetn`
 would settle it.
 
