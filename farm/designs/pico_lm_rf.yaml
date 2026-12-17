@@ -3,7 +3,8 @@
 # sampler) + an 8-character lamp line of 5 x 7 glyphs on pinned pads. The CPU register file is
 # a register-file macro; first-layer, output-layer, font and program ROMs are ROM macros.
 # Netlist from `sh examples/llm/run.sh`; pad map, ROMs and firmware from lm_export.py.
-# Signed off with `--set place.layers=4` and flat (docs/llm_chip.md section 4).
+# Signed off with `--set place.layers=4` (docs/llm_chip.md section 4.2); a flat run was stopped
+# in routing without a result.
 design:
   top: pico_lm
   netlist: examples/llm/pico_lm_rf_synth.json

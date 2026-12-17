@@ -283,7 +283,8 @@ the sampler is not decoration. T = 0.8 was picked by eye from 0.4 .. 1.0 on that
 - `run.sh` synthesises with the ROMs and the CPU register file kept as memories and runs the
   gate netlist under the same testbench: its vectors must equal the RTL's byte for byte.
 - `lmdisp.v` / `lmdisp_tb.v` / `farm/designs/lmdisp.yaml`: the lamp line alone, vectors from the
-  Python font table.
+  Python font table. Routed as a two-character cut (CHECK PASS) and used for the hard-pass
+  probes of section 4.1; not signed off at 8 characters.
 
 ## 4. Place, route, sign-off
 

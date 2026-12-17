@@ -4,6 +4,8 @@
 # `sh examples/llm/run.sh lmdisp`.
 # About 640 nets: flow.large_nets puts it on the large-design defaults, the ones the chip
 # itself (farm/designs/pico_lm_rf.yaml) is routed with.
+# Used for hard-pass probes of lamp fields (docs/llm_chip.md section 4.1). Not signed off at 8
+# characters; a two-character cut (NCH = 2) passes CHECK, and the chip does.
 design:
   top: lmdisp
   netlist: examples/llm/lmdisp_synth.json
