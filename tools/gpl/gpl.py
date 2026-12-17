@@ -508,7 +508,7 @@ def main():
                                   log=log, terminals=True)[:n]
         return fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=seed, log=log)[:n]
 
-    # layer of every cell, per placement (all the same list unless --start-fm)
+    # layer of every cell, per placement: each start its own FM seed (--start-fm 0: all the first list)
     seed_of = lambda r: a.seed + r * a.start_stride
     parts = [partition(a.seed, lambda m: print(m, flush=True))]
     for r in range(1, K):
