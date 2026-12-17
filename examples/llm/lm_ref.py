@@ -117,3 +117,26 @@ class Ref:
             hit += int(np.argmax(s) == t)
             ctx = [t] + ctx[:-1]
         return nll / len(ids), hit / len(ids)
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser(description="Score a model on the validation text with integers only and write a sample.")
+    ap.add_argument("model")
+    ap.add_argument("--prompt", default="alice ")
+    ap.add_argument("--n", type=int, default=200)
+    ap.add_argument("--temp", type=float, default=0.8, help="sampler temperature; 0 = arg max")
+    ap.add_argument("--seed", type=lambda s: int(s, 0), default=LFSR_RESET)
+    a = ap.parse_args()
+    ref = Ref(a.model)
+    _, val = corpus.load()
+    nll, top1 = ref.evaluate(corpus.encode(val))
+    print(f"{ref.rows} x {ref.h} + 32 x {ref.h} = {ref.A.size + ref.U.size} ternary weights, {ref.nf} lookups, context {ref.k}")
+    print(f"validation ({len(val)} symbols): {nll:.5f} nats = {nll / math.log(2):.3f} bits per symbol, top-1 {100 * top1:.2f}%")
+    noise = noise_table(ref.alpha, a.temp) if a.temp > 0 else None
+    out, _, _ = ref.generate(corpus.encode(a.prompt), a.n, a.seed, noise)
+    print(f"\"{a.prompt}\" + \"{corpus.decode(out)}\"")
+
+
+if __name__ == "__main__":
+    main()

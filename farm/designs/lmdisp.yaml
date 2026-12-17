@@ -1,7 +1,8 @@
-# The LM chip's lamp line on its own (examples/llm/lmdisp.v, docs/llm_chip.md): an 8-symbol
-# register, one 32 x 35 font ROM macro per character, 280 lamps on pinned pads. Vectors from
-# the font table (lm_export.py). Netlist from `sh examples/llm/run.sh lmdisp`.
-# About 390 nets: flow.large_nets puts it on the large-design defaults, the ones the chip
+# The LM chip's lamp line on its own (examples/llm/lmdisp.v, docs/llm_chip.md): 8 characters of
+# 5 x 7 pixel flops, one 32 x 35 font ROM macro, 280 lamps on pinned pads in a line that runs
+# north from the die. Vectors from the font table (lm_export.py). Netlist from
+# `sh examples/llm/run.sh lmdisp`.
+# About 640 nets: flow.large_nets puts it on the large-design defaults, the ones the chip
 # itself (farm/designs/pico_lm_rf.yaml) is routed with.
 design:
   top: lmdisp

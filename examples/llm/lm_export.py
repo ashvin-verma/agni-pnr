@@ -201,14 +201,17 @@ def disp_tv(nch, text):
 
 
 def labels(ref, nch, prompt_text, n_total, text):
+    """Names for the data pack tool. `run` is the lever of the clock generator (free_run.sh);
+    a schematic without one has the `clk` lever instead."""
     return {
         "title": "LM chip: a neural network writes text",
-        "desc": f"picorv32 + a ternary character model ({ref.A.size + ref.U.size} weights in ROM). RESET off for 4 clocks ({nch + 4} "
-                f"also clear the lamps), then on, and run the clock: the lamps show the last {nch} symbols (stand west of the lamp line and face east). Prompt \"{prompt_text}\", then it writes on.",
-        "groups": {"clk": "CLOCK", "resetn": "RESET (off = reset)", "out": "OUT (check points)", "nstores": "stores",
-                   "tok": "symbol (5 bits)", "ntok": "symbols written"},
-        "areas": {f"the last {nch} symbols": ["px[*"]},
-        "ports": {"clk": "clock: one on/off = one step", "resetn": "off = reset, on = run", "trap": "CPU trap"},
+        "desc": f"picorv32 + a ternary character model ({ref.A.size + ref.U.size} weights in ROM). Levers: CLOCK on, wait {nch + 4} clocks, "
+                f"then RESET on. The lamps show the last {nch} symbols: stand west of the lamp line and face east. "
+                f"Prompt \"{prompt_text}\", then it writes on, one symbol per {ref.nf + 35} clocks. CLOCK off pauses it.",
+        "groups": {"out": "OUT (check points)", "nstores": "stores", "tok": "symbol (5 bits)", "ntok": "symbols written"},
+        "areas": {f"the last {nch} symbols": ["px[[]*"]},
+        "ports": {"run": "CLOCK (on = run, off = pause)", "clk": "clock: one on/off = one step",
+                  "resetn": "RESET (on = go, off = reset)", "trap": "CPU trap"},
     }
 
 
