@@ -92,7 +92,7 @@ class Machine:
             else:
                 ins.append(("act", dict(row=0, len=B, dst=0, wr=0, out=1, sh=0)))
         ins.append(("halt", {}))
-        assert len(tiles) <= 16 and len(biases) <= 4
+        assert len(tiles) <= 8 and len(biases) <= 4
 
         # ---- static schedule. d = dispatch cycle; an MM issues row k in cycle d + 1 + k, an ACT
         # reads accumulator row k in cycle d + 1 + k. Cycle numbers count from the boot NOP's dispatch.
@@ -155,7 +155,7 @@ class Machine:
     def write(s, name):
         n = s.n
         def hexfile(path, words, bits):
-            with open(path, "w", encoding="ascii") as f:
+            with open(path, "w", encoding="ascii", newline="\n") as f:
                 for w in words:
                     f.write(f"{int(w) & ((1 << bits) - 1):0{(bits + 3) // 4}x}\n")
         hexfile(f"{name}_i.hex", s.code + [OP_HALT << 8 | 1] * (16 - len(s.code)), ILW)
@@ -170,7 +170,7 @@ class Machine:
         enc = {0: 0, 1: 1, -1: 3}
         for rr in range(n // s.rpr):
             words = []
-            for k in range(16):
+            for k in range(8):
                 v = 0
                 if k < len(s.tiles):
                     for q in range(s.rpr):
@@ -184,11 +184,11 @@ class Machine:
             for l in range(4):
                 words.append(sum((int(s.biases[l][8 * rr + j]) & 255) << (8 * j) for j in range(8)) if l < len(s.biases) else 0)
             hexfile(f"{name}_b{rr:02}.hex", words, 64)
-        with open(f"{name}.exp", "w", encoding="ascii") as f:
+        with open(f"{name}.exp", "w", encoding="ascii", newline="\n") as f:
             for cyc, k, c, sc in s.expect:
                 f.write(f"{cyc} {k} {c} {sc & 255}\n")
             f.write(f"{s.done_cycle} 255 255 255\n")
-        with open(f"{name}_mem.exp", "w", encoding="ascii") as f:
+        with open(f"{name}_mem.exp", "w", encoding="ascii", newline="\n") as f:
             for r in range(B):
                 f.write(f"{sum(int(s.ub[r, j]) << (s.dw * j) for j in range(n)):0{n * s.dw // 4}x}\n")
             for r in range(B):

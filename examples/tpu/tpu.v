@@ -15,7 +15,7 @@
 // Memories: ROMs (tp_rom: $readmemh, synchronous read) become ROM macros; the unified buffer and
 // the accumulators (tp_rf: 32 x 32 2R1W, write-first) become register-file macros
 // (synthesis.memories.regfile: macro). Every macro pin is driven by a flop and every macro output
-// ends in a flop or one mux, and every instruction field is registered before it is decoded: no
+// ends in a flop or one mux; the dispatch strobes and the units' busy flags are flops: no
 // controller path is longer than a counter or an AW-bit adder.
 //
 // Instructions (ILW = 40 bits, tpu_prog.py assembles and schedules them):
@@ -24,7 +24,7 @@
 //   MM  (matrix multiply one tile): [10] sel (0 host ROM, 1 unified buffer), [17:11] src (first
 //       source row), [23:18] len (1..32 vectors), [28:24] dst (first accumulator row), [29] first
 //       (row = bias + sum; else row += sum), [31:30] bsel (bias set, with first), [32] ldw (load
-//       weight tile wset ahead of the first vector), [36:33] wset
+//       weight tile wset ahead of the first vector), [35:33] wset (8 tiles)
 //   ACT (activate / write out): [14:10] row (first accumulator row), [23:18] len, [28:24] dst
 //       (first unified-buffer row), [29] wr (write clamp(acc >> sh, 0, 2^DW - 1) to the unified
 //       buffer), [30] out (argmax of the row to the host port), [32:31] sh
@@ -67,9 +67,12 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
   reg [ILW-1:0] ir;
   reg [7:0] cnt;
   reg halted;
-  wire go = cnt == 8'd0 && !halted;
-  wire go_mm = go && ir[9:8] == 2'd1;
-  wire go_act = go && ir[9:8] == 2'd2;
+  // the dispatch strobes are registered (decoded the cycle before): each is one flop's fan-out
+  reg go, go_mm, go_act;
+  wire pre = !rst && !go && !halted && cnt == 8'd1;
+  always @(posedge clk) begin
+    go <= pre; go_mm <= pre && ir[9:8] == 2'd1; go_act <= pre && ir[9:8] == 2'd2;
+  end
   always @(posedge clk)
     if (rst) begin
       pc <= {IAB{1'b0}}; cnt <= 8'd1; ir[9:8] <= 2'd0; halted <= 1'b0;   // boots with a NOP
@@ -86,19 +89,21 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
   reg [4:0] mm_dst;
   reg [5:0] mm_rem;
   reg mm_sel, mm_first, mm_tok, mm_ftok;
-  reg [3:0] ksel;                        // weight tile (weight ROM address)
+  reg [2:0] ksel;                        // weight tile (weight ROM address): 8 tiles
   reg [1:0] bsel;                        // bias set (bias ROM address)
-  wire issue = mm_rem != 6'd0;
+  reg issue;                             // = (mm_rem != 0), kept as a flop
   always @(posedge clk)
     if (rst) begin
-      mm_rem <= 6'd0; mm_tok <= 1'b0; mm_ftok <= 1'b0;
+      mm_rem <= 6'd0; issue <= 1'b0; mm_tok <= 1'b0; mm_ftok <= 1'b0;
     end else if (go_mm) begin
       mm_sel <= ir[10]; mm_src <= ir[17:11]; mm_rem <= ir[23:18]; mm_dst <= ir[28:24]; mm_first <= ir[29];
+      issue <= |ir[23:18];
       mm_tok <= ir[32]; mm_ftok <= ir[29];
       if (ir[29]) bsel <= ir[31:30];
-      if (ir[32]) ksel <= ir[36:33];
+      if (ir[32]) ksel <= ir[35:33];
     end else if (issue) begin
       mm_src <= mm_src + 1'b1; mm_dst <= mm_dst + 1'b1; mm_rem <= mm_rem - 6'd1; mm_tok <= 1'b0; mm_ftok <= 1'b0;
+      issue <= mm_rem != 6'd1;
     end
 
   // the cycle after the issue: the source row is on the memory outputs
@@ -141,7 +146,7 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
     for (i = 0; i < NWR; i = i + 1) begin : wrom
       localparam [7:0] C1 = 8'd48 + i / 10;
       localparam [7:0] C0 = 8'd48 + i % 10;
-      tp_rom #(.AB(4), .W(64), .FILE({PFX, "_w", C1, C0, ".hex"})) rom (.clk(clk), .a(ksel), .q(wq[64 * i +: 64]));
+      tp_rom #(.AB(3), .W(64), .FILE({PFX, "_w", C1, C0, ".hex"})) rom (.clk(clk), .a(ksel), .q(wq[64 * i +: 64]));
     end
     for (i = 0; i < NBR; i = i + 1) begin : brom
       localparam [7:0] C1 = 8'd48 + i / 10;
@@ -195,13 +200,16 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
   reg [5:0] a_rem;
   reg a_wr, a_out;
   reg [1:0] a_sh;
-  wire a_issue = a_rem != 6'd0;
+  reg a_issue;                           // = (a_rem != 0), kept as a flop
   always @(posedge clk)
-    if (rst) a_rem <= 6'd0;
-    else if (go_act) begin
+    if (rst) begin
+      a_rem <= 6'd0; a_issue <= 1'b0;
+    end else if (go_act) begin
       a_row <= ir[14:10]; a_rem <= ir[23:18]; a_dst <= ir[28:24]; a_wr <= ir[29]; a_out <= ir[30]; a_sh <= ir[32:31];
+      a_issue <= |ir[23:18];
     end else if (a_issue) begin
       a_row <= a_row + 1'b1; a_dst <= a_dst + 1'b1; a_rem <= a_rem - 6'd1;
+      a_issue <= a_rem != 6'd1;
     end
   // stage s = s cycles after the row was presented; the row is in r1 at stage 2
   localparam PS = 2 + LV;                // the result reaches the host port at this stage
