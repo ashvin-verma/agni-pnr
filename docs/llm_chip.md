@@ -331,7 +331,8 @@ Every one is reported as a sealed pocket, and more room does not cure it. Read i
 all (`sink_pocket_sealed`, and `guide_path` for connections over 96 blocks, which sink repair
 uses too) start at the sink's **north** neighbour. That is the entry rule of a cell input pin.
 A pinned output pad may be entered from any side (docs/pads.md) and the detailed search does
-so, but a pad whose north cell a neighbour's wire has taken is never handed to it. Sink
+so, but a pad whose north side is closed is never handed to it, and a neighbour's wire in the
+lane two blocks north closes it (the cell between them is then next to a foreign wire). Sink
 repair then routes the pad by ripping that wire: 30 of 30 on a two-character cut (82 s), and
 all 217 hard-pass failures of the chip below. It works, and it is where the route time goes.
 A patch that starts those searches from all four sides of a pinned pad, and changes nothing
@@ -493,8 +494,9 @@ books are cached in (default `examples/llm/corpus_cache`, not in git).
   repair recovers them. The cause read from the code is that the reverse searches enter a
   pinned pad from the north only. A patch that enters it from all four sides in
   `sink_pocket_sealed`, `guide_path` and `diag_sink_flood` (50 lines, inert without pinned
-  pads) is kept outside the branch, `D:/agni-ops/llm/padfix.patch`. It is not measured
-  (a build and two unit runs are queued) and needs the regression set before it goes anywhere.
+  pads) is kept outside the branch, `D:/agni-ops/llm/padfix.patch`. It is not built and not measured:
+  `D:/agni-ops/llm/jobs/padfix_probe.sh` builds it and runs the 8-character lamp line with it,
+  and it needs the regression set before it goes anywhere.
 - **The CPU is idle while the engine writes.** picorv32 starts a burst and polls; a symbol
   never touches it. A 20-instruction sequencer would do and saves the CPU, the program ROM
   and the register file, but no clocks.
