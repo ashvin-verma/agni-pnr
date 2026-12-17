@@ -19,7 +19,11 @@ blocks. Sources, licence and the exact configuration: `examples/vortex/PROVENANC
   16 blocks, reads 24 result words back and checks them on the die. RTL (sv2v + iverilog) and the
   synthesized netlist (slang + Yosys) agree on every output of all 5,351 cycles. The same kernels
   written in Rust build with the rustc target the repository already uses and pass on the RTL.
-- **Flow:** PENDING (first runs: routed clean flat and at 4 layers, sign-off stopped at LVS on a pin tied to 1; rerun on the fixed netlist not finished when this was committed, section 7).
+- **Flow:** INCOMPLETE as of this commit. On the fixed netlist, flat and at 4 layers: 0 HARD DRC,
+  0 router violations, LVS PASS, 0 hold violations, the at-speed run in MCHPRS equal to the
+  vectors on every port and every state bit over all 5,352 cycles (period 663 rt flat, 403 rt at
+  4 layers), 0 burnouts. Both runs were cut off in the last check (the every-pin run), so there is
+  no sign-off verdict yet; the reruns are section 7.
 
 ## 1. Candidates and licences
 
@@ -235,12 +239,13 @@ with an input tied to 0, a flop with D tied to 0). The flow has no tie cells; a 
 fails LVS (`LVS.CONST1`, the first flow runs stopped there after routing clean), and none of the
 earlier designs had one. `run.sh` now runs `opt`, ABC and `opt` once more after the first ABC
 pass, and `netlist_check.py` fails the build on a cell type outside the library or a pin tied
-to 1.
+to 1. After it no cell input is tied to a constant at all.
 
-First netlist (before that fix): 24,786 cells (AND 4,951, NAND 3,214, OR 1,442, NOR 817, XOR 812,
-NOT 442, MUX 5,473, DFFE 5,636, DFF 1,997) + the ROM and RAM macros, 24,884 nets, 45 port bits.
-Vortex alone is 26,130; inside the SoC the inputs the wrapper ties off (the command-processor
-port, the DCR read/write select) let some logic fall away.
+Netlist: **24,563 cells** (AND 4,802, NAND 3,472, OR 1,308, NOR 791, XOR 774, NOT 391, MUX 5,394,
+DFFE 5,636, DFF 1,995) + the ROM and RAM macros, 24,661 nets, 45 port bits. (The first netlist,
+with the constant-fed gates, was 24,786 cells.) Vortex alone is 26,130; inside the SoC the inputs
+the wrapper ties off (the command-processor port, the DCR read/write select) let some logic fall
+away.
 
 **Simulation.** RTL (sv2v + iverilog) and the synthesized netlist both read back the 24 expected
 words and raise `done` and `pass` at cycle 5,343 of 5,351 (540 instructions over 16 blocks: about
@@ -264,7 +269,20 @@ both configurations; sign-off stops at LVS on that pin, before any simulation:
 | place + route | 1,346 s | 1,081 s | 0.80 |
 | peak RSS | 3.17 GB | 2.24 GB | 0.71 |
 
-Fixed netlist: PENDING.
+Fixed netlist, runs of 2026-12-10. Both were cut off by a session loss during the last check
+(the every-pin run), so they have no verdict line; everything before it was measured:
+
+| | flat | `place.layers: 4` |
+|---|---|---|
+| blocks | 9.09M | 7.95M |
+| HARD DRC / router violations | **0 / 0** | **0 / 0** |
+| LVS | **PASS** (59,866 of 59,866 connections) | **PASS** |
+| hold (129,586 flop pairs) | **0 violations**, worst slack 16 | **0**, worst slack 16 |
+| clock: raw STA / sign-off period P / every pin settled | 602 / **663** / 919 rt (high 78, apply 29) | 366 / **403** / 542 rt (high 71, apply 18) |
+| at-speed run at P, 5,352 cycles | ports: 0 of 230,007 checks wrong; state: 0 of 52.3M reads wrong | same: 0 / 0 |
+| burnout, 200 cycles measured | **0** (most 4 turn-offs per torch in 30 rt; vanilla burns at 8) | **0** (most 3) |
+| every-pin run | not finished | not finished |
+| place + route + deck + LVS | 1,259 s | 1,217 s |
 
 ## 8. Recommendation
 
