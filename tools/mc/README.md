@@ -40,3 +40,25 @@ python tools/mc/schem2pack.py out/pack --jar "%APPDATA%/.minecraft/versions/26.4
   and rewrites the overworld generator in `world_gen_settings.dat` to `minecraft:flat` (bedrock,
   3 stone, a white concrete floor at y -60). Copy the pack to `<world>/datapacks/agni` afterwards.
   `nbtedit.py` is the lossless NBT reader/writer both scripts use.
+
+## A clock for a clocked design
+
+A clocked design's `clk` pad is a lever that sign-off flips at the published period and high time.
+`clockgen.py` builds the vanilla clock generator that does it in the world (a repeater ring holding
+one pulse, four torches, one lever) and attaches it to the pad. Circuit, timing, the checks and the
+MCHPRS proof: `docs/vanilla_clock.md`.
+
+```sh
+python tools/mc/clockgen.py gen --period P --high H --design RUN/X_maze_clocked.vanilla.schem -o clock.raw.schem
+agni-pnr sim-world --schem clock.raw.schem --settle-out clock.schem
+python tools/mc/clockgen.py merge RUN/X_maze_clocked.vanilla.schem clock.schem -o X.schem
+```
+
+- `P` and `H` are `qor.period` and `qor.high` of the run's `metrics.json`.
+- `X.schem` + `X.ports.json` go to `schem2pack.py` like any design. The levers are `run` (the clock)
+  and the design's other inputs; `clk` is listed as an output (gold label) where the clock enters.
+- `clockgen.py wave TRACE --period P --high H` checks a `sim-world --watch clk` trace tick by tick.
+- `examples/rom/free_run.sh RUN OUT` does all of it for `pico_disp` and proves the result in MCHPRS
+  (`labels/pico_disp.labels.json` is copied next to the merged schematic).
+- Starting it in the world: `run` on, wait three clock periods, then `resetn` on. After `run` off,
+  wait a minute before `run` on again.
