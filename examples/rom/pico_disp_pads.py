@@ -90,14 +90,15 @@ def picture(m, lit=None, view="north"):
 def labels(m):
     # fnmatch globs: "[[]" is a literal "["
     areas = {NAMES[d]: [f"seg[[]{i}]" for i in range(21 * d, 21 * d + 21)] for d in (3, 2, 1, 0)}
-    ports = {"run": "CLOCK (on = run)", "resetn": "RESET (on = go)", "clk": "clock", "trap": "trap"}
+    ports = {"run": "CLOCK (on = run, off = pause)", "resetn": "RESET (on = go, off = back to ----)", "clk": "clock", "trap": "trap"}
     for d in range(4):
         for s in range(7):
             for k in range(3):
                 ports[f"seg[{3 * (7 * d + s) + k}]"] = f"{NAMES[d].lower()} {'abcdefg'[s]}"
     return {
         "title": "picorv32 + decimal display",
-        "desc": "RISC-V CPU counting 0000, 0001, ... on four lamp digits. Levers: CLOCK on, wait 2 minutes, then RESET on",
+        "desc": ("RISC-V CPU counting 0000, 0001, ... on four lamp digits. Levers: CLOCK on, wait 2 minutes, then RESET on. "
+                 "CLOCK off pauses the count, on again continues it: flip it whenever you like"),
         "areas": areas,
         "ports": ports,
     }

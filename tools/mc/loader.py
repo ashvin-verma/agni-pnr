@@ -2,8 +2,8 @@
 chunks, then places the design's tiles a few at a time over many ticks (one function that places
 a hundred tiles stalls the game, and a tile whose chunks are not loaded is not placed).
 
-    loader.py PACK DESIGN --corner X Y Z [--name cpu] [--forceload F.mcfunction]
-              [--batch 12] [--gap 10] [--start 300] [--view-lamps PORTS.json] [--done TEXT]
+    loader.py PACK DESIGN --corner X Y Z [--name cpu] [--forceload F.mcfunction] [--ports PORTS.json]
+              [--batch 12] [--gap 10] [--start 300] [--view-lamps] [--done TEXT]
 
 PACK/data/agni/function/DESIGN.mcfunction is schem2pack's own function (the tiles relative to the
 player, then the labels). This writes, next to it:
@@ -13,6 +13,11 @@ player, then the labels). This writes, next to it:
                              and down), to the lowest of a few viewpoints from which every lamp is
                              in plain sight (rays cast through the schematic next to PORTS.json)
   NAME_build_<i>.mcfunction  --batch tiles each, --gap ticks apart; the last one adds the labels
+                             (replacing those of an earlier run) and says where the levers are.
+                             With --ports and a clock generator in the design (clockgen.py merge
+                             writes its box into the sidecar), every tile the generator touches
+                             is in the first batch: its blocks land in one tick, in their settled
+                             state, so its latch cannot see half a circuit
   DESIGN_forceload.mcfunction  a copy of --forceload (written by export-vanilla / clockgen.py merge)
 
 --corner is where the schematic's minimum corner goes, in world coordinates (chunk-aligned x and z
@@ -75,7 +80,8 @@ def main():
     ap.add_argument("--batch", type=int, default=12, help="tiles per function")
     ap.add_argument("--gap", type=int, default=10, help="game ticks between two batches")
     ap.add_argument("--start", type=int, default=300, help="game ticks between force-loading and the first batch")
-    ap.add_argument("--view-lamps", help="the design's ports sidecar: move the player north of its lamps, looking south at them")
+    ap.add_argument("--ports", help="the design's ports sidecar (the schematic next to it)")
+    ap.add_argument("--view-lamps", action="store_true", help="move the player north of the lamps of --ports, looking south at them")
     ap.add_argument("--done", default="Flip the levers under the green labels.", help="what to do next, said when the last tile is placed")
     a = ap.parse_args()
 
@@ -95,13 +101,25 @@ def main():
     if a.forceload:
         shutil.copyfile(a.forceload, os.path.join(fn, f"{a.design}_forceload.mcfunction"))
         head.append(f"execute positioned {cx} {cy} {cz} run function agni:{a.design}_forceload")
-    batches = [tiles[i:i + a.batch] for i in range(0, len(tiles), a.batch)]
+    first = []
+    side = json.load(open(a.ports)) if a.ports else {}
+    box = side.get("clock", {}).get("box")
+    if box:
+        org = [tuple(int(v) - o for v, o in zip(pat.fullmatch(t).groups(), off)) for t in tiles]   # (x, y, z) of each tile
+        step = min(v for q in org for v in (q[0], q[2]) if v > 0) if len(tiles) > 1 else 1 << 30
+        hit = lambda q: q[0] <= box[1][0] and q[0] + step > box[0][0] and q[2] <= box[1][2] and q[2] + step > box[0][2]
+        first = [t for t, q in zip(tiles, org) if hit(q)]
+        tiles = first + [t for t in tiles if t not in first]
+    batches = [tiles[:max(a.batch, len(first))]]
+    rest = tiles[len(batches[0]):]
+    batches += [rest[i:i + a.batch] for i in range(0, len(rest), a.batch)]
     secs = (a.start + a.gap * (len(batches) - 1)) / 20
     head.append('tellraw @a {"text":"agni: force-loading the area of ' + a.design + f'; {len(tiles)} tiles follow, about {secs:.0f} s.","color":"yellow"}}')
     head.append(f"schedule function agni:{a.name}_build_0 {a.start}t")
     view = ""
     if a.view_lamps:
-        eye, target, n, total = viewpoint(a.view_lamps)
+        assert a.ports, "--view-lamps needs --ports"
+        eye, target, n, total = viewpoint(a.ports)
         head.append("tp @s " + " ".join(f"{v + c:g}" for v, c in zip(eye, a.corner))
                     + " facing " + " ".join(f"{v + c:g}" for v, c in zip(target, a.corner)))
         view = f"; the player is put at {head[-1][6:]}, {n} of {total} lamps in sight"
@@ -116,8 +134,15 @@ def main():
             out.append('title @a actionbar {"text":"placing ' + a.design + f': {done} of {len(tiles)} tiles","color":"yellow"}}')
             out.append(f"schedule function agni:{a.name}_build_{i + 1} {a.gap}t")
         else:
-            out += [at + l for l in labels]
-            out.append('tellraw @a ' + json.dumps({"text": f"{a.design} placed. {a.done}", "color": "green"}))
+            # the labels carry a tag of their own, so that running the build again replaces them
+            tag = f"agni_{a.design}"
+            if all(l.count('Tags:["agni"]') == 1 for l in labels):
+                out.append(f"kill @e[type=minecraft:text_display,tag={tag}]")
+                out += [at + l.replace('Tags:["agni"]', f'Tags:["agni","{tag}"]') for l in labels]
+            else:
+                out += [at + l for l in labels]
+            levers = "".join(f" Lever {n}: {x + cx} {y + cy} {z + cz}." for n, (x, y, z) in sorted(side.get("inputs", {}).items()))
+            out.append('tellraw @a ' + json.dumps({"text": f"{a.design} placed. {a.done}{levers}", "color": "green"}))
         with open(os.path.join(fn, f"{a.name}_build_{i}.mcfunction"), "w", newline="\n", encoding="utf-8") as f:
             f.write("\n".join(out) + "\n")
     # stale batches of an earlier, larger build
@@ -131,7 +156,8 @@ def main():
                     f"(if a tile is missing, run /function agni:{a.name}_build_0 again); "
                     "/function agni:clear_labels removes the labels.", "color": "yellow"}) + "\n")
     print(f"{fn}: {a.name}.mcfunction + {len(batches)} build functions ({len(tiles)} tiles, {len(labels)} labels), "
-          f"minimum corner {cx} {cy} {cz}, about {secs:.0f} s to place{view}")
+          f"minimum corner {cx} {cy} {cz}, about {secs:.0f} s to place{view}"
+          + (f"; the clock generator's {len(first)} tiles are in the first batch" if first else ""))
 
 
 if __name__ == "__main__":

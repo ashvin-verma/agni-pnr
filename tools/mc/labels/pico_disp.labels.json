@@ -1,6 +1,6 @@
 {
  "title": "picorv32 + decimal display",
- "desc": "RISC-V CPU counting 0000, 0001, ... on four lamp digits. Levers: CLOCK on, wait 2 minutes, then RESET on",
+ "desc": "RISC-V CPU counting 0000, 0001, ... on four lamp digits. Levers: CLOCK on, wait 2 minutes, then RESET on. CLOCK off pauses the count, on again continues it: flip it whenever you like",
  "areas": {
   "THOUSANDS": [
    "seg[[]63]",
@@ -96,8 +96,8 @@
   ]
  },
  "ports": {
-  "run": "CLOCK (on = run)",
-  "resetn": "RESET (on = go)",
+  "run": "CLOCK (on = run, off = pause)",
+  "resetn": "RESET (on = go, off = back to ----)",
   "clk": "clock",
   "trap": "trap",
   "seg[0]": "ones a",
