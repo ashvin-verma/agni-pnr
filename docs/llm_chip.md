@@ -333,7 +333,9 @@ sealed by the lamps routed before them. Between two rows of lamps one wire fits 
 and a wire in that lane closes it for every other net; a row of seven lamps has two such lanes,
 shared with its neighbours, and five inner lamps. The rest have to come up from the one level underneath, through the same
 lanes. The hard pass routes nets in order of length and never takes a wire back, so the lanes
-go to whoever comes first. Sink repair then routes each sealed pad by ripping the wires in its
+go to whoever comes first. The order shows in the failures: of the unit's 642 nets the first
+333 (short, no lamps) all route; of the next groups of 111, 14% and 72% fail; of the last 87,
+95%. Sink repair then routes each sealed pad by ripping the wires in its
 way: 30 of 30 on a two-character cut (82 s), all 217 hard-pass failures of the chip below, at
 about 3 s per sink. It works, and it is where the route time goes.
 
@@ -342,9 +344,9 @@ search (`guide_path`) in `src/router/mod.rs` start their reverse searches at the
 neighbour, the entry rule of a cell pin, while a pinned output pad may be entered from any side
 (docs/pads.md). A build that starts them from all four sides of a pinned pad
 (`D:/agni-ops/llm/padfix.patch`, not in this branch) fails 172 nets where the stock binary
-fails 178 on the chip's lamp line, and repairs at the same 3 s per sink: the pads are sealed
-from every side. What a lamp field needs is an escape order (inner lamps first, as in a BGA
-breakout), not a wider door.
+fails 178 on the chip's lamp line, and repairs no faster (47 sinks in 290 s): the pads are
+sealed from every side. What a lamp field needs is an escape order (inner lamps first, as in
+a BGA breakout); more ways into a pad do not help.
 
 ### 4.2 The chip
 
