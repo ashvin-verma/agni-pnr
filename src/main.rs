@@ -13,6 +13,8 @@ mod router;
 mod run;
 mod sim;
 mod vec_lockstep;
+#[cfg(test)]
+mod pads_tests;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -677,6 +679,10 @@ pub(crate) fn lattice_pnr(
     celllib: &celllib::CellLibrary,
     cli: &Cli,
 ) -> Result<lattice::flow::FlowResult> {
+    anyhow::ensure!(
+        config::get().place.pads.is_none() && !export::ExportOpts::from_config().any(),
+        "place.pads and the export.*_lamps keys are for the maze fabric: the lattice fabric places its own pads"
+    );
     let cfg = lattice::flow::FlowConfig { anneal: cli.anneal, ..Default::default() };
     let r = lattice::flow::run(nl, celllib, &cfg)?;
     println!("{}", r.summary());
@@ -1150,6 +1156,10 @@ fn run_sim_mc(
     let tb = sim::parse_test_vectors(testbench_path)?;
     let mut total = 0;
     let mut passed = 0;
+    // pad lamps (export.output_lamps / input_lamps): wrong states, and which
+    // lamps the vectors showed lit and dark
+    let mut lamp_wrong = 0usize;
+    let mut lamp_seen: std::collections::BTreeMap<String, (bool, bool)> = Default::default();
 
     for (i, tv) in tb.vectors.iter().enumerate() {
         let inputs: Vec<(&str, bool)> = tv.inputs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
@@ -1161,6 +1171,12 @@ fn run_sim_mc(
         total += 1;
         if pass {
             passed += 1;
+        }
+        for (name, on, lit) in mc.lamp_states() {
+            lamp_wrong += (on != lit) as usize;
+            let e = lamp_seen.entry(name).or_insert((false, false));
+            e.0 |= lit;
+            e.1 |= !lit;
         }
 
         let status = if pass { "PASS" } else { "FAIL" };
@@ -1190,6 +1206,19 @@ fn run_sim_mc(
 
     println!("{}", mc.burn.line("sim-mc run, interpreted engine"));
     println!("{}/{} passed (in MCHPRS)", passed, total);
+    if !lamp_seen.is_empty() {
+        let both = lamp_seen.values().filter(|v| v.0 && v.1).count();
+        println!(
+            "pad lamps: {} lamps, {} wrong states over {} vectors (a wrong lamp fails its vector); {} seen both lit and dark",
+            lamp_seen.len(),
+            lamp_wrong,
+            total,
+            both
+        );
+        run::metric("lamps", lamp_seen.len());
+        run::metric("lamp_errors", lamp_wrong);
+        run::metric("lamps_toggled", both);
+    }
     run::metric("vectors", format!("{}/{}", passed, total));
     run::metric("burnouts", mc.burn.burnouts);
     if mc.burn.burnouts > 0 {

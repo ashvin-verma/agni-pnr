@@ -1,0 +1,17 @@
+# calc demo (docs/pads.md): A + B on two 7-segment digits of redstone lamps.
+# place.engine is read by `flow`; sim-mc and export-vanilla take --anneal.
+#   agni-pnr flow --config examples/demo/calc.yaml --run-dir RUN         (route, sign-off, all 256 vectors in MCHPRS)
+#   agni-pnr export-vanilla --anneal --config examples/demo/calc.yaml -n examples/demo/calc_synth.json -o OUT/calc.schem
+design:
+  top: calc
+  netlist: examples/demo/calc_synth.json
+place:
+  engine: anneal
+  pads: examples/demo/calc.pads.json    # written by gen_calc.py
+export:
+  output_lamps: true
+  input_lamps: true
+test:
+  kind: settle
+  vectors: examples/demo/calc.tv
+  settle_ticks: 128

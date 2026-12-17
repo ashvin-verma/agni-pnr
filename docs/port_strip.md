@@ -10,7 +10,8 @@ SERV on gpl seed 2, flat (2D, defaults), ended with 3 unrouted nets (109, 110, 1
 sink repair. All three are at the port row. Seeds 1 and 3 route; so does seed 2 on four stacked
 layers.
 
-The port row is at `PORT_ROW_Z` = -5, pads 4 apart. The first cell row starts at z = 0. The rows
+The port row is at `PORT_ROW_Z` = -5, pads 4 apart (pads pinned elsewhere by `place.pads`:
+docs/pads.md). The first cell row starts at z = 0. The rows
 z < 0 are the **port strip**: the only place a pad can be reached from, and where the input pins
 of the first cell row (z = 0, entered from the north through their z-1 / z-2 stubs) are reached
 from.

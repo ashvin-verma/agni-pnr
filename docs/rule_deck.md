@@ -69,7 +69,8 @@ Net-level checks (LVS-style):
 
 ## Rule summary
 
-32 rules: DRC 12 (5 HARD, 7 PRACTICE), ERC 20 (19 HARD, 1 INFO).
+32 rules: DRC 12 (5 HARD, 7 PRACTICE), ERC 20 (19 HARD, 1 INFO); plus DRC.PAD.1 (PRACTICE) and
+ERC.LAMP.1 (HARD) for pinned pads and pad lamps (docs/pads.md, 2026-12-17).
 MCHPRS ground truth (18 micro-tests):
 
 * 13 HARD rules are **verified** by violating/compliant pairs: HR.1, SHORT.1,
@@ -102,6 +103,7 @@ MCHPRS ground truth (18 micro-tests):
 | DRC.PIN.1 | PRACTICE | Pin stub / contact enclosure: no foreign routed conductor in an input pin's north approach column `(x, y-1..y+1, z-1 .. z-(D+1))`. | **D** = `AGNI_DRC_STUB_DEPTH` (default 2). Router: `AGNI_PIN_STUB_DEPTH`, code default 1 | Routability, like a contact pitch or enclosure rule: a pin has one exit, due north. With a D-deep private stub, isolation keeps foreign wire off z-(D+1), but a foreign E-W wire at z-(D+2) still seals the owner's approach. The default check depth of 3 = D+1 flags exactly that seal. | `pin_claim_cells` 2096-2104 (stub ±1, both sides), 2133-2142 (input extension), `pin_stub_depth` 2192-2200 | not a physical rule (no MCHPRS meaning) |
 | DRC.PIN.2 | PRACTICE | Input-pin air guards: the E/W flanks at pin y and y-1 hold no routed wire or support. | GUARD_DX=±1, GUARD_DY={0,-1} | Any flank connection bends the pin (ERC.SHAPE.1). | claims 2129-2132; CK `[pin-leaf]` 3812-3840 | reason verified (SHAPE.1) |
 | DRC.PIN.3 | PRACTICE | An input pin is a leaf entered flat from due north. It has no other routed feeder. | – | Same as PIN.2. | A* 5146-5157, leaf 614-618; CK `[north-entry]` / `[no-through-pin]` 3790-3811 | reason verified (SHAPE.1) |
+| DRC.PAD.1 | PRACTICE | No block above pad level in the open sky of a pinned pad: the pad's own column, and for an output pad every column within `place.pad_clearance`. | `place.pad_clearance` (3) | A display of lamps must not be covered or walled in; a lever must stay reachable (docs/pads.md). | router: those cells are closed (`route_guarded`, after the pin claims) | not a physical rule; `pads_tests::digit_drc_and_faults` |
 
 ### ERC (electrical)
 
@@ -117,6 +119,7 @@ MCHPRS ground truth (18 micro-tests):
 | ERC.DRV.1 | HARD | A lever cannot power an up-diagonal, so the first hop off an input lever must not climb. | – | G7. | A* `5135-5143` (forbids **any** dy≠0) | **verified** `gt_lever_first_hop`: 0 vs 13. Router side over-conservative: a down-diagonal is live (`gt_lever_down_diagonal`, 14; audit R8) |
 | ERC.DRV.2 | HARD | A torch directly powers no adjacent foreign wire or diode. | 6 faces minus attach | G8. | via SP.4 | **verified** `gt_torch_adjacent`: 13 vs 0 |
 | ERC.DRV.3 | HARD | A lever directly powers no adjacent foreign wire or diode. | 6 faces | G7. | via the port isolation ring | existing `lever_wire_power` (lever drives adjacent dust) |
+| ERC.LAMP.1 | HARD | Everything that can light a pad lamp (`export.output_lamps` / `input_lamps`) is on the pad's net: dust on top of it or pointing at it, a diode facing it, an adjacent torch or lever, and whatever powers a solid next to it. | 6 faces | The lamp is the display; lit by another net it shows a wrong value while every pad still reads right. | pads of different nets never touch (`pin_pads`), and the isolation ring covers the block under a pad | **verified** `pads_tests::lamp_in_mchprs`: a lamp beside a dust-powered lamp or stone lights; fault in `digit_drc_and_faults` |
 | ERC.DIO.3 | HARD | A repeater's input is driven only by its own net. | – | – | planner facing; `verify_physical` (`sim/mc.rs`) | existing `probe_repeater_orientation` |
 | ERC.DIO.4 | HARD | A repeater's output drives only its own net. | – | – | same; CK `[repeater-crossing]` 4050-4090 | same |
 | ERC.DIO.5 | HARD | A repeater never faces into the side of a foreign repeater (that locks it). | – | G6. | none | assumed (lock semantics underpin the verified `gate_dff`) |
@@ -139,7 +142,7 @@ the point); their ground truth is public documentation (Minecraft Wiki, tags as 
 |---|---|---|---|---|---|
 | VAN.SUP.2 | HARD | A wall torch's attach block is solid. | Vanilla pops it. | celllib by construction | [W: Redstone_Torch#Breaking] |
 | VAN.STACK.1 | HARD | No dust directly on dust, any nets (same net included). | MCHPRS conducts dust-on-dust; in vanilla the upper dust is unsupported. Complements SHORT.3 (different potentials only) and SUP.1. | router: VIA.1 + exporter supports | [U] dust on dust (in-game test); MCHPRS side [prim] `cross_wire_stack_negative` |
-| VAN.BLK.1 | HARD | Every cell/macro block is in `VANILLA_PALETTE`. | Pistons, observers, containers, cauldrons etc. behave differently or not at all in MCHPRS. | celllib | [M] `prim_engine_quirks` (MCHPRS side) |
+| VAN.BLK.1 | HARD | Every cell/macro block is in `VANILLA_PALETTE`. The palette includes `minecraft:redstone_lamp`, the block under a pad with the lamp keys (docs/pads.md). | Pistons, observers, containers, cauldrons etc. behave differently or not at all in MCHPRS. | celllib | [M] `prim_engine_quirks` (MCHPRS side) |
 | VAN.PRI.1 | HARD | No diode faces a diode that faces back at it. | MCHPRS gives a diode facing any diode Highest priority; vanilla excludes the head-on case. | celllib, router (repeaters only face dust) | [S] `repeater.rs` vs [W: Tick#Order_and_priority] |
 | VAN.PRI.2 | PRACTICE | A lock race is not tied on priority (the locked repeater does not also face a diode). | A tie is decided by insertion order, i.e. by update order, which differs. | – | [S] / [W: Tick#Order_and_priority] scheduling order; update order [U] |
 | VAN.BURN.1 | PRACTICE | Static torch burnout bound: at most 14 event slots in any 30 rt at each torch. | Vanilla burns a torch out at 8 turn-offs in 60 game ticks. The static bound ignores logical masking (a screen); the per-cycle workload bound (`BurnDyn`, sign-off error with `AGNI_VANILLA=1`) and the measurement VAN.BURN.2 (`TorchMonitor`, sign-off error wherever the interpreted engine runs) decide. | – | [W: Redstone_Torch#Behavior]; measured margins in vanilla_compat.md |
