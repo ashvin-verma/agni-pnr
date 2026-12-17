@@ -13,6 +13,7 @@ mod router;
 mod run;
 mod sim;
 mod vec_lockstep;
+mod world_cmd;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -215,6 +216,10 @@ enum Commands {
     SimMcLockstep(vec_lockstep::LockstepArgs),
     /// picorv32 bus model driving the routed design inside MCHPRS
     SimCpuMc(clocked_cmds::CpuMcArgs),
+    /// Run a schematic as it stands in MCHPRS: scripted lever flips, port
+    /// levels recorded; no netlist and no harness clock (a design on its own
+    /// clock generator, tools/mc/clockgen.py)
+    SimWorld(world_cmd::WorldArgs),
     /// Route-only benchmark: parse + place + route, print routing stats, no
     /// export/sim. Fast experiment loop for capacity work. Honors the
     /// AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
@@ -333,6 +338,7 @@ fn command_name(cli: &Cli) -> String {
         Some(Commands::SimMcClocked(_)) => "sim-mc-clocked",
         Some(Commands::SimMcLockstep(_)) => "sim-mc-lockstep",
         Some(Commands::SimCpuMc(_)) => "sim-cpu-mc",
+        Some(Commands::SimWorld(_)) => "sim-world",
         Some(Commands::RouteBench { .. }) => "route-bench",
         Some(Commands::Drc { .. }) => "drc",
         Some(Commands::Lvs { .. }) => "lvs",
@@ -427,6 +433,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             let cli = Cli { anneal: a.anneal, command: None, netlist: None, ..cli };
             clocked_cmds::run_sim_cpu_mc(&a, &cli)
         }
+        Some(Commands::SimWorld(a)) => world_cmd::run(&a),
         Some(Commands::Test {
             verilog,
             testbench_v,
