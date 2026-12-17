@@ -305,11 +305,6 @@ def main():
                          "density only (tools/gpl/walls.py)")
     ap.add_argument("--wall-margin", type=float, default=8.0,
                     help="--wall-w: a connection counts as inside a footprint until it reaches this far out of it")
-    ap.add_argument("--wall-fm", type=int, default=0,
-                    help="--wall-w: 1 = the layer partition pulls a net cut by an earlier split to adjacent layers "
-                         "(terminal propagation), so fewer nets skip a layer and can have a body between their ends; "
-                         "0 (default) = the partition is the one without --wall-w. Measured, no gain "
-                         "(docs/routing_3d.md 5.6)")
     ap.add_argument("--wall-start-it", type=int, default=100,
                     help="--wall-w: first iteration with the term (the first placement STA is at 100)")
     ap.add_argument("--macro-place", choices=["sa", "push"], default="push",
@@ -396,13 +391,8 @@ def main():
             for j, i in enumerate(body):
                 fixed_t[n + j] = body[i]
                 fm_mass.append(body_mass[i])
-            if a.wall_w > 0 and body and a.wall_fm:
-                # bodies as walls: fewer nets that skip a layer (fm.py, terminal propagation)
-                part = fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
-                                      log=lambda m: print(m, flush=True), terminals=True)[:n]
-            else:
-                part = fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
-                                      log=lambda m: print(m, flush=True))[:n]
+            part = fm.partition_k(n + len(body), nets_c, fm_mass, fixed_t, tiers, tol=a.fm_tol, seed=a.seed,
+                                  log=lambda m: print(m, flush=True))[:n]
             if body:
                 print(f"[gpl] macros per pin layer: {[sum(1 for t in mac_layer.values() if t == l) for l in range(tiers)]}"
                       f", {len(body)} bodies inside the stack", flush=True)

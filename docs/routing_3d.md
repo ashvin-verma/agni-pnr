@@ -89,9 +89,14 @@ Evidence tags used below:
     359). Workaround: `place.gpl_args: ["--bins", "N"]` with N odd. The fix belongs in gpl.
 13. **A macro body inside the stack is a wall, and the walls are cheap** (section 5.7). The
     connections a body forces round it are 0.2-1.3% of the wire and rarely on the worst path. gpl
-    can avoid them (`place.wall_weight`, off by default): by median 70-84% fewer after routing,
-    and a period inside seed noise. What a body inside costs is room in its layer, not detours, so
-    `auto` keeps its rule: a macro goes inside only for a die 10% smaller.
+    can avoid them (`place.wall_weight`, on by default since 2026-12-10): by median 70-84% fewer
+    after routing, and a period inside seed noise. What a body inside costs is room in its layer,
+    not detours, so `auto` keeps its rule: a macro goes inside only for a die 10% smaller.
+14. **A tighter macro floor does not pay as a default** (section 5.8). `place.macro_pack` 0.6 to
+    0.8 instead of 0.5 at 4 layers: nothing on pico_sa_rf; 13% less footprint for a few percent
+    of period on pico_soc_rf; and on pico_tdma8n_rf (20 macros) the greedy macro slots fail on
+    the tighter die, which then grows by 10% per side on 6 of 16 placements at 0.6 and on most
+    at 0.7 and 0.8. The default stays 0.5; the limit is the macro legalizer, not the factor.
 
 ## 1. The current model
 
@@ -1285,7 +1290,8 @@ It acts in the placement, not in the layer partition. The partition was tried as
 adjacent layers and fewer nets skip a layer). Over 8 seeds of pico_soc_rf the connections that
 straddle a body fall on 5 seeds and rise on 3 (median 1,036 -> 767, mean 1,024 -> 984), on
 pico_tdma8n_rf the layer span of the cut is not smaller (2,121 / 2,258 / 2,218 against 1,958 /
-2,342 / 1,590), and placement STA is not better (next table). It stays in the code, off.
+2,342 / 1,590), and placement STA is not better (next table). The flag was removed on 2026-12-10
+(section 5.8); the "partition" rows below are the measurements made with it.
 
 **Placement level, 8 seeds each** (pico_soc_rf, 4 layers, gpl alone; "with detours" adds the
 forced detours of the final placement to the placement STA; median, range in brackets):
@@ -1309,7 +1315,8 @@ In placement STA with the detours counted it recovers 7 of the 11 rt one body co
 
 **Routed, seeds 1 / 2 / 3 (median)**, 4 layers, all on the full bar (0 failed nets, 0 HARD, 0
 router violations, 0 hold violations, both sign-off runs clean, CHECK PASS, 0 burnouts, LVS PASS).
-"term + partition" = `--wall-w 1 --wall-fm 1`; "term" = `place.wall_weight: 1` as shipped.
+"term + partition" = `--wall-w 1` with the partition variant (`--wall-fm 1`, since removed); "term" =
+`place.wall_weight: 1` as shipped.
 
 pico_soc_rf (5,671 cells, ROM + register file):
 
@@ -1396,13 +1403,138 @@ are config keys now). The question was whether the term lets `auto` admit more m
 A cheaper die lever showed up on the way: pico_soc_rf with no body inside and `place.macro_pack:
 0.7` has a footprint of 0.46M instead of 0.53M (-12%) at 359 rt against 354, on the full bar on
 three seeds. Its die is bound by the macro floor, and the floor's packing factor (0.5) is loose.
+Section 5.8 measures that lever on three designs; it does not hold up as a default.
+
+### 5.8 The macro floor's packing factor (`place.macro_pack`): measured, the default stays 0.5
+
+Measured 2026-12-10 to 2026-12-16 on master 2efbd19 (question 10 of section 6). With two or more
+macros in a plane the die is at least (padded macro footprints) / `place.macro_pack`
+(`placer::effective_area`), and `auto` (section 5.5) uses the same floor to decide which macros
+go inside the stack. The question: does 0.6, 0.7 or 0.8 instead of 0.5 give a smaller footprint
+at 4 layers without costing period?
+
+It does not, as a default. Summary:
+
+- **pico_sa_rf:** the key does nothing. The die is set by the utilisation target at every value.
+- **pico_soc_rf:** 0.6, 0.7 and 0.8 give one and the same die, 13% smaller in footprint. It
+  costs period: the routed median is 373 rt against 349 on seeds 1-3 (359 against 354 on the
+  earlier draw of section 5.7), and two of those six runs are above 400 rt where no run at 0.5 is
+  above 360.
+- **pico_tdma8n_rf:** the die as exported shrinks by 3.7% (0.6) to 8.5% (0.8), but the macro
+  legalizer then fails to find a slot for a register file and grows the die by 10% per side: on 1
+  of 16 placements at 0.5, 6 of 16 at 0.6, 6 of 8 at 0.7 and 5 of 8 at 0.8. Averaged over the
+  seeds, every tighter setting ends on a larger die than 0.5.
+
+**Method.** 4 layers, `macros.stack: auto`, everything else at its default (`place.wall_weight`
+1). Each setting was screened on 8 or more gpl-only seeds (question 9), and every one of those
+placements was also legalized by the flow (`place.init` with `test.kind: none` and
+`diag.route_first_n: 1`), because gpl alone cannot see the die growth. Then 0.5 and the one or
+two best settings were routed on seeds 1-3. pico_tdma8n_rf ran with `place.gpl_args: ["--bins",
+"47"]` at every setting alike: its natural bin grid at 0.6 is 50 x 38, the even x even case of
+question 7, and the grids of the other settings are not. A cross-check at 0.5 on the natural grid
+(51 x 38) gives the same placement STA (285 rt, 256-384, against 280, 254-400).
+
+**The problems** (die per layer, macros `auto` moves inside, padded utilisation):
+
+| design | `macro_pack` | die | area | inside the stack | padded util |
+|---|---|---|---|---|---|
+| pico_soc_rf (2 macros) | 0.5 | 720 x 720 | 518k | 0 | 0.713 |
+| | 0.6, 0.7, 0.8 | 688 x 672 | 462k (-10.8%) | 0 | 0.799 |
+| pico_sa_rf (6 macros) | 0.5 to 0.8 | 1152 x 1152 | 1.327M | 0 | 0.799 |
+| pico_tdma8n_rf (20 macros) | 0.5 | 1296 x 1280 | 1.659M | 5 | 0.779 |
+| | 0.6 | 1264 x 1264 | 1.598M (-3.7%) | 4 | 0.792 |
+| | 0.65 | 1280 x 1264 | 1.618M (-2.5%) | 3 | 0.766 |
+| | 0.7 | 1248 x 1248 | 1.558M (-6.1%) | 3 | 0.795 |
+| | 0.8 | 1232 x 1232 | 1.518M (-8.5%) | 2 | 0.799 |
+
+On pico_soc_rf the floor stops binding just above 0.55: from there the die is the utilisation
+target's. On pico_tdma8n_rf a tighter floor keeps more macros under the stack, and the die is not
+monotonic in the key (0.65 is larger than 0.6: one macro fewer goes inside).
+
+**Screen** (placement STA of gpl alone, median and range; "grew" = placements for which the
+flow's legalizer grew the die; the mean die area is after that growth):
+
+| design | `macro_pack` | seeds | placement STA (rt) | mean | grew | mean die area | legalized HPWL (median) |
+|---|---|---|---|---|---|---|---|
+| pico_soc_rf | 0.5 | 24 | 240 (218-282) | 242 | 0 of 8 | 518k | 423k |
+| | 0.6 to 0.8 | 24 | 244 (216-325) | 249 | 0 of 8 | 462k (-10.8%) | 419k |
+| pico_sa_rf | any | 8 | 272 (233-309) | 274 | 0 of 8 | 1.327M | 1.216M |
+| pico_tdma8n_rf | 0.5 | 16 | 282 (254-400) | 294 | 1 of 16 | 1.682M | 1.758M |
+| | 0.6 | 16 | 296 (230-359) | 290 | 6 of 16 | 1.752M (+4.1%) | 1.810M |
+| | 0.65 | 8 | 274 (253-300) | 275 | 2 of 8 | 1.703M (+1.3%) | 1.827M |
+| | 0.7 | 8 | 286 (255-341) | 289 | 6 of 8 | 1.914M (+13.8%) | 1.871M |
+| | 0.8 | 8 | 274 (239-289) | 270 | 5 of 8 | 1.777M (+5.6%) | 1.873M |
+
+- At the placement level tighter packing is not slower on pico_tdma8n_rf (0.8 has the best
+  median and the narrowest range), and on pico_soc_rf it is 1.5% slower by median and 2.8% by
+  mean, with two slow seeds (1 and 5: 287 and 325 rt) that the larger die does not have.
+- The legalizer undoes it. Every failure is the same message: no room for a 388 x 259 register
+  file beside the other macros. The macro slots are greedy (the largest macro first at its gpl
+  position, each later one at the nearest free slot: docs/multi_macro.md), so the first macros
+  fragment the plane. A legal packing exists at every setting: at 0.8 the 18 macros under the
+  stack are 76% of the die, and three columns of four register-file slots hold the ten register
+  files and the eight small ROMs. Two growth steps (1504 to 1536 blocks a side) happened on 4 of
+  the 56 placements. HPWL after legalization rises with the setting while gpl's own HPWL does
+  not (1.45M to 1.50M at every setting).
+- The routed flows below grew on exactly the seeds the screen had flagged (the layer partition
+  is the same for a seed every time; the GPU placement is not).
+
+**Routed, seeds 1 / 2 / 3 (median)**, all 18 runs on the full bar (0 failed nets, 0 HARD, 0 router
+violations, 0 hold violations, both sign-off runs clean, CHECK PASS, 0 burnouts, LVS PASS):
+
+| design | `macro_pack` | period (rt) | reg2reg | die | footprint | blocks | routed wire | peak RSS (MB) |
+|---|---|---|---|---|---|---|---|---|
+| pico_soc_rf | 0.5 | 360 / 349 / 327 (**349**) | 259 / 260 / 229 | 720 x 720 | 534k / 527k / 532k | 1.64M / 1.59M / 1.61M | 610k / 588k / 594k | 465 / 455 / 453 |
+| | 0.8 (= 0.6 = 0.7) | 412 / 349 / 373 (**373**) | 318 / 261 / 260 | 688 x 672 | 463k / 462k / 462k | 1.59M / 1.58M / 1.62M | 586k / 583k / 600k | 443 / 437 / 445 |
+| pico_sa_rf | 0.5 (= 0.6 to 0.8) | 433 / 338 / 428 (**428**) | 339 / 248 / 335 | 1152 x 1152 | 1.32M / 1.33M / 1.33M | 3.82M / 3.81M / 3.79M | 1.58M / 1.58M / 1.57M | 1170 / 1179 / 1181 |
+| pico_tdma8n_rf | 0.5 | 511 / 428 / 499 (**499**) | 403 / 308 / 360 | 1296 x 1280, seed 3: 1440 x 1408 | 1.69M / 1.68M / 2.04M | 7.13M / 7.08M / 7.21M | 2.23M / 2.21M / 2.28M | 1629 / 1626 / 1730 |
+| | 0.6 | 512 / 456 / 402 (**456**) | 403 / 340 / 291 | 1264 x 1264, seed 1: 1392 x 1392 | 1.94M / 1.62M / 1.61M | 7.44M / 7.38M / 7.04M | 2.39M / 2.36M / 2.19M | 2102 / 2019 / 1653 |
+| | 0.8 | 431 / 403 / 497 (**431**) | 304 / 294 / 373 | 1504 x 1504 / 1360 x 1360 / 1232 x 1232 | 2.25M / 1.87M / 1.54M | 7.54M / 7.39M / 7.14M | 2.44M / 2.37M / 2.24M | 2168 / 2082 / 1596 |
+
+- pico_soc_rf: footprint -13%, blocks and wire -1%, period +7% by median. With the three runs
+  per setting of section 5.7 (356 / 354 / 346 and 402 / 351 / 359) the six runs per setting give
+  352 against 366 rt by median and 349 against 374 by mean. That is inside the range of one
+  setting (327-360 and 349-412), but it has the same sign in both draws and in the 24-seed
+  screen, and seed 1 is slow on the smaller die both times (402, 412).
+- pico_tdma8n_rf: the period is not worse on the tighter dies (medians 499, 456, 431 inside a
+  range of 402-512), but the footprint is not smaller either. On seeds 1-3 one run per setting
+  grew at 0.5 and 0.6 and two at 0.8; the three-seed means are 1.81M, 1.72M and 1.89M, and the
+  16-seed screen says the 0.6 result is a lucky draw (6 of 16 grow, mean die +4.1%). Blocks and
+  routed wire are 2-5% higher at 0.6 and 0.8 by mean. Peak memory is 1.6-1.7 GB on five of the
+  nine runs and 2.0-2.2 GB on four, three of those on a grown die.
+- Times are not compared: 10 to 20 flows ran side by side.
+
+**Verdict.** `place.macro_pack` stays 0.5. The rule was: change it only if every routed run
+meets the bar and the footprint drops with no period loss beyond seed noise. Every run meets the
+bar, but the footprint drops on one design of three, and that design pays period for it. The
+key stays what it was, an override: `place.macro_pack: 0.6` (or more) on a design with a few
+macros whose die is floor-bound, such as pico_soc_rf at 4 layers, buys 13% of footprint for a
+few percent of period (routed medians +7% and +1% on the two draws of seeds 1-3, +2 to 3% at
+the placement level over 24 seeds). Flat designs were not measured here; the one flat data point
+is rombank32b at 0.7 (docs/macro_placement.md: a smaller die and a shorter period on two seeds).
+
+**What would make tighter packing pay** is the macro legalizer, not the factor. On
+pico_tdma8n_rf the die as exported at 0.8 is 8.5% smaller and its placements are the fastest of
+the screen; the greedy slots throw that away on 5 seeds of 8, and they already cost a 22% larger
+die on 1 seed of 16 at 0.5 (and on 2 of the 9 routed runs of section 5.7). gpl's own macro
+legalizer (`place.macro_place: sa`, docs/macro_placement.md: greedy from three orders, then shelf
+packing) found legal slots at 0.8 on rombank32b in 2D, but it knows one plane only: with bodies
+inside the stack it would ask for all 20 footprints to be disjoint. Making it aware of the two planes, or
+giving the Rust slots a second strategy before the die grows, is the next step for this lever
+(question 10).
+
+`--wall-fm` (the partition variant of section 5.7) is removed from `tools/gpl/gpl.py`, and
+`tools/gpl/fm.py` is back to the partition without terminal propagation. gpl's output is
+bit-identical on a single-thread CPU run in 2D and at 4 layers with two bodies inside
+(`--wall-w 1`, seed 1: the same positions hash before and after).
 
 ## 6. Open questions (a direction is needed)
 
 State on 2026-12-09. Questions 2 and 4 of the study are answered by sections 5.3 to 5.5 (4 and 8
 layers measured on seeds 1-3; macros are ordinary members of the stack). Question 2 below is
 rewritten after phase 3 (section 5.6), question 3 (the walls) was built and measured in section 5.7,
-and questions 7 to 10 are new.
+and questions 7 to 10 are new. Question 10 was measured on 2026-12-16 (section 5.8) and is
+rewritten below.
 
 1. **Is the stack ready to be the recommended flow for large designs?** It stays opt-in here. (a) Keep
    it opt-in and publish the numbers. (b) Recommend `place.layers: 4` for wire-bound and macro-floored
@@ -1431,7 +1563,8 @@ and questions 7 to 10 are new.
    `diag.wall_report` shows forced connections on its worst path. (b) On whenever a body is inside
    the stack: cleaner routes, no measured period effect either way. (c) Remove the term and keep
    only the report, which is what showed that the walls are cheap. Recommended: (a), and drop
-   `--wall-fm` (the partition variant) in a cleanup: it showed nothing over 8 seeds. What a body
+   `--wall-fm` (the partition variant) in a cleanup: it showed nothing over 8 seeds (decided: (b),
+   section 8; `--wall-fm` was removed on 2026-12-16). What a body
    inside costs is room in its layer (pico_soc_rf with both inside needs a die 19% larger for the
    reg2reg of none inside), and that is a die-sizing question for `auto`, not a wirelength term.
 4. **Glass in routed vias?** Unchanged from the study: (a) never, (b) glass risers after a
@@ -1471,12 +1604,21 @@ and questions 7 to 10 are new.
    the placement with the best placement STA; 8 draws with no body inside span 220-267 rt, so best of 4 is worth about 5%
    of period for a minute of GPU. Recommended: (b) as practice now; (c) as a small experiment,
    after the correlation is measured on SERV, SHA-256 and pico_tdma8n_rf.
-10. **The macro floor's packing factor** (`place.macro_pack`, 0.5). pico_soc_rf at 4 layers with
-   0.7: footprint 0.46M against 0.53M (-12%) at 359 against 354 rt, full bar on three seeds
-   (section 5.7). Moving a macro inside buys that design nothing; packing the plane under the
-   stack tighter does. (a) Keep 0.5. (b) Measure 0.6-0.8 at 4 layers on the multi-macro designs
-   (pico_soc_rf, pico_sa_rf, pico_tdma8n_rf; `auto` uses the same floor, so the macros it moves
-   inside change with it) and move the default if the bar holds. Recommended: (b).
+10. **The macro floor's packing factor** (`place.macro_pack`, 0.5). Measured in section 5.8 at
+   0.6, 0.65, 0.7 and 0.8 on pico_soc_rf, pico_sa_rf and pico_tdma8n_rf at 4 layers; all 18
+   routed runs are on the full bar and the default stays 0.5. pico_sa_rf does not react.
+   pico_soc_rf gets a footprint 13% smaller for a few percent of period (routed medians 373
+   against 349 rt and 359 against 354). On pico_tdma8n_rf the greedy macro slots fail on the
+   tighter die and the die grows by 10% per side on 6 of 16 placements at 0.6 and on 5 or 6 of
+   8 at 0.7 and 0.8 (1 of 16 at 0.5), so the mean die is larger, not smaller. What is open is
+   the macro legalizer: (a) Leave it; 0.5 hides the problem on all but 1 seed in 16. (b) Make
+   gpl's macro legalizer (`place.macro_place: sa`: three greedy orders, then shelf packing)
+   aware of the two planes of the stack, pin the macros there, and measure 0.7-0.8 again: on
+   pico_tdma8n_rf the exported die at 0.8 is 8.5% smaller and its placements have the best
+   placement STA of the screen (274 rt against 282 at 0.5). (c) Give the Rust slots a second strategy
+   (other orders, shelf packing) before the die grows; smaller, but the cells do not follow the
+   macros as they do in (b). Recommended: (b), after the gpl restarts branch is merged (it
+   restructures `tools/gpl/gpl.py`).
 
 ## 7. Decisions (2026-12-09)
 
