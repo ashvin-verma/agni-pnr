@@ -1,6 +1,6 @@
 {
  "title": "picorv32 + decimal display",
- "desc": "RISC-V CPU counting 0000, 0001, ... on four 7-segment digits. Levers: CLOCK on, wait three clock ticks, then RESET on",
+ "desc": "RISC-V CPU counting 0000, 0001, ... on four 7-segment digits. Levers: CLOCK on, wait 2 minutes, then RESET on",
  "groups": {
   "seg": "4 digits x 7 segments (a..g), 3 pads each"
  },
