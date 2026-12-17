@@ -13,7 +13,8 @@
 //!    owned by the instance; two instances owning one position is an error.
 //! 2. Every block outside the cells must be explained: routing dust and
 //!    repeaters (on a solid), levers on input pads, stone directly under a
-//!    redstone component. Anything else is flagged.
+//!    redstone component, a redstone lamp directly under a pad the sidecar
+//!    lists in `lamps`. Anything else is flagged.
 //! 3. Conduction graph: the DRC deck's static "can power" relation
 //!    (`drc::Layout::out_edges`, MCHPRS semantics) over every redstone
 //!    element, plus comparator side inputs. Directed: repeaters conduct only
@@ -29,6 +30,8 @@
 //!    the strength it delivers (opens are found conservatively).
 //! 6. Compare with the netlist: opens, weak arrivals, shorts, contention,
 //!    floating routing (info).
+//! 7. Pad lamps: everything that can light a lamp (`drc::Layout::lamp_sources`)
+//!    must be reached from the driver of the pad's net and from no other.
 
 #[cfg(test)]
 mod tests;
@@ -196,7 +199,8 @@ pub const RULES: &[(&str, &str)] = &[
     ("LVS.CELL.CTX", "the instance's internal conduction in the world differs from the template's in isolation"),
     ("LVS.PIN", "pin position holds no redstone element of the cell"),
     ("LVS.PORT", "port bit without a pad, pad of an unknown port, or wrong pad block"),
-    ("LVS.BLOCK.UNEXPLAINED", "block outside every cell that is not routing dust/repeater, an input lever or a support"),
+    ("LVS.BLOCK.UNEXPLAINED", "block outside every cell that is not routing dust/repeater, an input lever, a support or a pad lamp"),
+    ("LVS.LAMP", "a pad lamp can be lit by something the driver of its pad's net does not drive"),
     ("LVS.BLOCK.UNSUPPORTED", "routing dust/repeater/lever without a solid block under it"),
     ("LVS.LEAK.IN", "something outside a cell powers the cell's interior (not through a pin)"),
     ("LVS.LEAK.OUT", "a cell's interior powers something outside the cell (not through a pin)"),
@@ -482,6 +486,21 @@ pub fn check(nl: &Netlist, lib: &CellLibrary, world: &World, sidecar: &PortsSide
         }
     }
     let input_pad: std::collections::HashSet<Pos3> = port_pads.iter().filter(|x| x.2).map(|x| x.1).collect();
+    // pad lamps: the sidecar names the pads that stand on one; the lamp is the
+    // block directly under that pad
+    let mut lamp_at: FxMap<Pos3, &str> = FxMap::default();
+    for (name, q) in &sidecar.lamps {
+        let q = Pos3::new(q[0], q[1], q[2]);
+        match port_pads.iter().find(|x| &x.0 == name) {
+            Some(pad) if pad.1 == Pos3::new(q.x, q.y + 1, q.z) => {
+                lamp_at.insert(q, name.as_str());
+            }
+            Some(pad) => rep.add("LVS.PORT", || {
+                format!("lamp of {name} at {}: not directly under its pad {}", fmt_p(q), fmt_p(pad.1))
+            }),
+            None => rep.add("LVS.PORT", || format!("sidecar lamp {name}: no such pad")),
+        }
+    }
 
     // ---- 2. layout + unexplained blocks
     let mut lay = Layout::new();
@@ -510,8 +529,10 @@ pub fn check(nl: &Netlist, lib: &CellLibrary, world: &World, sidecar: &PortsSide
         let ok = match blk {
             Blk::Wire | Blk::Repeater(_) => true,
             Blk::Lever => input_pad.contains(&p),
+            Blk::Solid if pal_canon[id as usize] == "minecraft:redstone_lamp" => lamp_at.contains_key(&p),
             Blk::Solid => {
                 pal_canon[id as usize] == "minecraft:stone"
+                    && !lamp_at.contains_key(&p)
                     && matches!(
                         lay.blk(above),
                         Blk::Wire | Blk::Repeater(_) | Blk::Comparator(_) | Blk::Lever | Blk::Torch
@@ -880,6 +901,47 @@ pub fn check(nl: &Netlist, lib: &CellLibrary, world: &World, sidecar: &PortsSide
                     format!(
                         "driver {} (net {:?}) reaches {} (net {:?})",
                         pins[d as usize].name, dn, pr.name, pr.net
+                    )
+                });
+            }
+        }
+    }
+    // ---- 7. pad lamps: lit by the pad's net and nothing else
+    for (&l, &name) in &lamp_at {
+        if world.get(l).map(canon).as_deref() != Some("minecraft:redstone_lamp") {
+            rep.add("LVS.PORT", || {
+                format!("lamp of {name} at {}: the world has {}", fmt_p(l), world.get(l).unwrap_or("air"))
+            });
+            continue;
+        }
+        let Some(&pi) = port_index.get(name) else { continue }; // pad already reported
+        let pad = &pins[pi as usize];
+        // an input port drives its own net; an output port's lamp follows the net's driver
+        let want = if !pad.input {
+            Some(pi)
+        } else {
+            pad.net
+                .and_then(|n| nl.nets.iter().find(|x| x.id == n))
+                .and_then(|n| n.driver.as_ref())
+                .and_then(|(c, p)| endpoint(*c, p))
+        };
+        let mut srcs: Vec<Pos3> = Vec::new();
+        lay.lamp_sources(l, &mut |s| srcs.push(s));
+        srcs.sort_by_key(|p| (p.y, p.z, p.x));
+        srcs.dedup();
+        for s in srcs {
+            let Some(&e) = eid.get(&s) else { continue };
+            if e == pad.elem {
+                continue; // the pad itself: its connection is checked as OPEN / SHORT
+            }
+            let f = first[e as usize];
+            if f == NONE || Some(f) != want {
+                rep.add("LVS.LAMP", || {
+                    format!(
+                        "lamp of {name} at {}: can be lit by {}, driven by {}",
+                        fmt_p(l),
+                        elem_desc(e),
+                        if f == NONE { "no located driver".to_string() } else { pins[f as usize].name.clone() }
                     )
                 });
             }

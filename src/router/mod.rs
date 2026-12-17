@@ -400,6 +400,15 @@ struct OccupancyGrid {
     /// no routed wire directly on a cell block (see `passability`);
     /// AGNI_CELL_TOP_GUARD=0 turns it off (diagnostics only)
     cell_top_guard: bool,
+    /// pinned output pads (`place.pads`, docs/pads.md). A pad on the port row
+    /// keeps a private lane (z-2..z+1 of its column) because the row's pads
+    /// stand shoulder to shoulder, and a pinned input pad (a lever, whose first
+    /// hop must be flat) keeps the same. A pinned output pad stands where the
+    /// designer put it, often in a tight group (the lamps of a display), and
+    /// reserves only itself and its support block. Isolation still keeps every
+    /// foreign wire one block away from both. Above pad level the open sky of
+    /// the pinned pads is closed (`Placement::open_sky`, `route_guarded`).
+    slim_pads: HashSet<Pos3>,
 }
 
 impl OccupancyGrid {
@@ -425,6 +434,7 @@ impl OccupancyGrid {
             bodies: Vec::new(),
             analog_nets: HashSet::new(),
             cell_top_guard: crate::config::get().route.cell_top_guard,
+            slim_pads: HashSet::new(),
         }
     }
 
@@ -2274,6 +2284,13 @@ fn route_guarded(
     if sc.cost > 0 {
         grid.strip = grid.strip_z.map(|z_end| Strip { z_end, reach: sc.reach, cost: sc.cost });
     }
+    // pinned output pads (`place.pads`): the pad and its support are the whole
+    // reservation (`pin_claim_cells`)
+    for (name, kind) in &placement.pinned {
+        if let (Some(&p), crate::placer::PinnedPad::Output) = (placement.port_positions.get(name), kind) {
+            grid.slim_pads.insert(p);
+        }
+    }
     for port_pos in cell_port_positions {
         grid.mark_cell_port(port_pos);
     }
@@ -2507,6 +2524,35 @@ fn route_guarded(
         claim_pin_access(&mut grid, ne, &top_level_ports);
         grid.mark(ne.source, ne.net_id);
     }
+    // pinned pads: open sky (`Placement::open_sky`). Every free cell above pad
+    // level in those columns is closed up to the grid top, so no wire and no
+    // support block covers a pinned pad or walls in a display (a lamp under the
+    // pad is seen from above and from the side; a lever stays reachable). Wires
+    // reach a pinned pad at pad level or from below, never down a staircase.
+    // Done after the pin claims: a cell pin's or a row pad's own reservation
+    // inside the zone stays its own.
+    if !placement.pinned.is_empty() {
+        let r = crate::config::get().place.pad_clearance;
+        let top = grid.bounds.max_y();
+        let mut closed = 0usize;
+        for (&(x, z), &pad_y) in &placement.open_sky(r) {
+            for y in pad_y + 1..=top {
+                if let Some(i) = grid.index(Pos3::new(x, y, z)) {
+                    if grid.occ(i) == 0 {
+                        grid.set_occ(i, CELL_BLOCKER);
+                        closed += 1;
+                    }
+                }
+            }
+        }
+        log::info!(
+            "pinned pads: {} ({} outputs, clearance {}), {} cells above pad level closed",
+            placement.pinned.len(),
+            grid.slim_pads.len(),
+            r,
+            closed
+        );
+    }
 
     // Structured spine pre-routing candidates (AGNI_CLOCK_SPINE=1): clock
     // nets (sink on a DFF "C" port) with >= AGNI_SPINE_MIN_SINKS sinks, and
@@ -2661,6 +2707,10 @@ fn pin_claim_cells(
         out.push((pos, ClaimKind::Plain));
         if sup {
             out.push((Pos3::new(pos.x, pos.y - 1, pos.z), ClaimKind::Plain));
+        }
+        // a pinned output pad (`place.pads`) reserves itself and its support only
+        if grid.slim_pads.contains(&pos) {
+            return;
         }
         // Private escape stub. Cell pins sit on a cell's north (inputs) or
         // south (outputs) edge, flanked E/W and on the interior side by

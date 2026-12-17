@@ -316,6 +316,7 @@ impl FlowResult {
             cell_positions: HashMap::new(),
             port_positions: HashMap::new(),
             probe_positions: vec![],
+            pinned: Default::default(),
         };
         for (i, c) in self.fabric.cells.iter().enumerate() {
             let sh = self.fabric.wraps[&c.cell_type].shift;
