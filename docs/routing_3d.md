@@ -2,7 +2,8 @@
 
 Status: the tier stack (phase 1), the stack-aware search (phase 2) and macros inside the stack are
 implemented and measured (sections 5.3 to 5.5). Stacking is opt-in (`place.layers: 3..8`); the default
-path is unchanged.
+path is unchanged. Phase 3 (denser rows, branch `dense-rows`) is measured in section 5.6: opt-in, the
+default path is unchanged.
 Branch `route3d-design`.
 Date: study 2026-12-08, implementation 2026-12-09. Baseline: master fdb36c2 (picorv32+macro p11 route
 state hash `6c0f20dd73808367`, reproduced with the final binary; the 7-design suite routes bit for bit).
@@ -64,9 +65,34 @@ Evidence tags used below:
 9. **Macros are ordinary members of the stack** (section 5.5): a macro's body can fill the layer under
    its pins (`macros.stack`). pico_tdma8n_rf (20 macros) at 4 layers: footprint 0.29x of 2D where the
    macro floor was 0.49x, period 0.84x, full bar and LVS.
-10. **Where it does not pay yet** (section 6): the period of logic-deep designs at 8 layers
-    (picorv32+macro 1.06-1.11x of 2D: the min-cut partition bounces the carry chain between layers),
-    and a macro body inside the stack is a wall the placer does not know about.
+10. **Where it does not pay yet** (section 6): a macro body inside the stack is a wall the placer
+    does not know about. The 8-layer period of picorv32+macro (1.06-1.11x of 2D in section 5.4) was
+    read as the min-cut partition bouncing the carry chain between layers; it was mostly gpl's
+    density weight (item 12), and with that worked around 8 layers is at 2D's period.
+11. **Denser rows (phase 3, section 5.6).** Nothing physical stands behind the row pitch of 22: it is
+    the deepest cell (the 14-deep MUX) plus a measured channel of 8. Dense rows are a footprint
+    lever: footprint 0.63-0.71x, blocks 0.71-0.93x and period 0.86-1.01x where they route, for
+    1.2-2.9x the hard-pass failures; in 2D the port row becomes the limit (SERV does not route).
+    Rows by depth class (`place.row_classes`, built, off) are not the way there: 5 of their 6
+    SHA-256 runs did not finish routing and the sixth is 1.19x in period, while the comparator MUX
+    with `place.spacing_z_override: 6` gives the same footprint with one pitch and routes it. The
+    period lever is to place a deep bit-slice chain as a column, each gate in the row under its
+    driver: with picorv32's two 64-bit counters pinned that way on dense uniform rows the period at
+    4 layers is 302 / 304 / 304 rt on seeds 1-3 (0.80x of the 4-layer runs of section 5.3, 0.76x of
+    2D) and the chain's wire goes from 172 to 71-80 rt. That is an experiment
+    (`tools/route3d/chain_stack.py`), not yet a feature.
+12. **gpl's density weight is miscalibrated on some dies** (section 5.6; on master too). With an even
+    number of bins on both axes the initial clump sits on a bin corner and the weight comes out
+    35-160x too large, so the cells are spread before they are ordered. It hit the 8-layer
+    picorv32+macro runs of section 5.4 (450 / 423 / 430 rt; 411 / 377 / 397 with one bin fewer), the
+    SHA-256 4-layer runs of section 5.3, and dense pico_soc_rf in 2D (490 / 646 / 522 -> 337 / 347 /
+    359). Workaround: `place.gpl_args: ["--bins", "N"]` with N odd. The fix belongs in gpl
+    (made 2026-12-10: `docs/gpl.md`).
+13. **A macro body inside the stack is a wall, and the walls are cheap** (section 5.7). The
+    connections a body forces round it are 0.2-1.3% of the wire and rarely on the worst path. gpl
+    can avoid them (`place.wall_weight`, off by default): by median 70-84% fewer after routing,
+    and a period inside seed noise. What a body inside costs is room in its layer, not detours, so
+    `auto` keeps its rule: a macro goes inside only for a die 10% smaller.
 
 ## 1. The current model
 
@@ -430,6 +456,10 @@ p11 keeps route hash `6c0f20dd73808367`.
 
 Status on 2026-12-09: phase 1 is measured (section 5.3), phase 2 is done (section 5.4), and from
 phase 4 the macros are inside the stack (section 5.5); the clock trunk and the tier pitch are open.
+Phase 3 is measured (section 5.6): denser rows are built and are a footprint lever (0.63-0.71x), not
+a period lever; the chain half meets the period and wire thresholds on picorv32+macro as an
+experiment (chain columns pinned before placement) and misses the hard-pass one (1.7x); the
+timing-driven legaliser of the table is not built.
 The table is the plan as written on 2026-12-08, thresholds included.
 
 | phase | what | size | go / no-go |
@@ -738,6 +768,13 @@ picorv32's deepest path (the 65-hop carry chain) between layers: 5, 9 and 16 lay
 1-3, 72-204 levels of staircase, against 0-1 changes at 4 layers (`tools/route3d/deep_path.py`). See
 open question 2.
 
+**Correction (section 5.6).** The three 8-layer picorv32+macro placements above came from a gpl bin
+grid of 20 x 14, on which gpl's density weight is miscalibrated (lambda0 6.1-7.8e-9 against 8e-11;
+gpl stopped at iteration 191). With `place.gpl_args: ["--bins", "19"]` the same seeds give
+411 / 377 / 397 rt on the full bar, 0.94-1.03x of 2D (median 0.99x), with the same partition and the
+same 5, 9 and 16 layer changes. On those routes the chain's hops that change layer cost 1.4-1.9 rt
+each, its hops that stay on a layer 2.2-2.5 rt: the layer changes are not what bounds the period.
+
 **Odd N.** SERV at 3 layers, seed 1: full bar, LVS PASS, die 816 x 800, box 822 x 36 x 801, 1,481,733
 blocks, period 236 rt, route 140 s, 449 MB.
 
@@ -788,7 +825,8 @@ y origin changes.
 - DRC, LVS, STA, hold and the sign-off are unchanged: they read the routed blocks.
 
 **`auto` moves a macro inside only when it pays**: each macro must shrink the die by 2% and all of
-them together by 10% (`STACK_STEP_GAIN`, `STACK_MIN_GAIN` in `src/placer/mod.rs`). A body inside
+them together by 10% (`macros.stack_step_gain`, `macros.stack_min_gain`; section 5.6 measures them
+again and keeps them). A body inside
 the stack costs routability and period, so a small gain is a loss. pico_soc_rf at 4 layers is the
 evidence: without the thresholds `auto` moved one of its two macros inside for a 0.7% smaller die,
 and the period on seeds 1-3 was 412 / 398 / 347 rt against 341 / 335 / 350 with both under the
@@ -823,8 +861,8 @@ of this design is not settled by one run; the footprint is.
 **What it costs, and what still limits it.**
 
 - A body is a wall one layer thick. Nets between the cells above it and the cells below it go round
-  the footprint, and gpl does not know that (open question 3). pico_soc_rf shows the cost when the
-  die does not shrink in exchange.
+  the footprint, and by default gpl does not know that. Section 5.6 measures it: under 1.3% of the
+  wire, and not what makes pico_soc_rf slower with a body inside.
 - Two planes only. Pin layer 1 is unused (its bodies would stand in the strips of the macros under
   the stack), and the macros inside the stack keep disjoint footprints whatever their pin layer (a
   macro's strips are on the levels of the next layer's bodies). The die cannot go below the larger
@@ -836,10 +874,540 @@ of this design is not settled by one run; the footprint is.
 - `auto` works on the die estimate only. It does not look at which macros talk to which cells; the
   largest go inside first.
 
+### 5.6 Phase 3: denser rows (`place.row_classes`)
+
+Branch `dense-rows`. Off by default; with the key off the die, the gpl problem and the legaliser are
+the old code path (p11 route state hash `6c0f20dd73808367`, suite routes identical).
+
+**What sets the row pitch and the x spacing today.** "Physical" = a redstone rule with an MCHPRS
+test behind it (sections 1.2 and 2, `src/sim/prim_tests.rs`); "model" = a simplification of the
+placer; "measured" = a number chosen by experiment, with the experiment that bounds it.
+
+| what | value today | kind | what it costs, and what bounds it |
+|---|---|---|---|
+| Row pitch = deepest standard cell + `spacing_z`, the same for every row (`placer::std_row_pitch`) | 14 (MUX) + 8 = 22 | model | 86-94% of the cells are 4 or 7 deep (picorv32+macro: 3,021 cells 4 deep, 2,238 7 deep, 329 14 deep); each of them reserves 22. Rows by depth class: padded mass 0.64x (picorv32+macro), 0.75x (SERV), 0.71x (SHA-256), 0.64x (pico_soc_rf) |
+| The deepest cell is the MUX (9 x 14); the comparator MUX is 5 x 8 (`synthesis.cells.mux: cmp`, 1 rt slower, drive 9 instead of 10) | 14 | model (library default) | With the comparator MUX every row is 8 or 10 deep: pitch 16 (picorv32) or 18 (DFFE designs), padded mass 0.71-0.82x with no placer change |
+| Channel between rows, `place.spacing_z` | 8 | measured | Holds the 2-deep output stubs of the row north, the 2-deep input stubs of the row south (`route.pin_stub_depth`, `route.src_stub_depth`: 3/1, 2/3 and 3/2 were worse, 1/1 sealed pins) and what is left at the pin level: 4 blocks = 2 tracks at pitch 2. 6 (one track) routes picorv32+macro with fewer hard-pass failures (31 against 49 in 2D); 4 (no track; with x 4) did not finish the hard pass in 42 CPU-minutes |
+| Gap between cells in a row, `place.spacing_x` | 8 | measured | 6 costs hard-pass failures and time on picorv32+macro 2D (58 against 49, 323 s against 267 s); 6 / 6: 62 failures, 459 s |
+| Wire isolation: no foreign conductor in the 4 cardinal neighbours at dy -1, 0, +1; a support under every wire | track pitch 2 | physical | Sets how many tracks a channel holds. Not changed here |
+| Input pins are entered flat from the north, outputs leave south; E/W air guards and y-1 supports at every pin; no routed wire directly on a cell block | - | physical | Why a channel is needed at all at the pin level: every net starts and ends in it. Not changed here |
+| Repeater-free reach = driver strength - sink minimum | 9-14 blocks (AND/NOR/XOR/NOT drive 15, NAND/DFF 14, OR 13, MUX 10) | physical | The hop to the next row with the pins in one column is pitch - depth + 1 + \|dx\|: 19 (NAND) or 16 (AND) at pitch 22, so **every gate-to-gate hop costs at least 1 rt today**; 9-13 at pitch 16, where the same hop costs 0 |
+| Cell orientation: inputs on the north edge, output on the south edge | - | model (library) | Only a sink in the next row south can be reached without a repeater. A sink in the same row is a U-turn of about 21 blocks (1 rt), a sink north of its driver \|dz\| + 14 |
+| Die = padded mass / `place.target_util` | 0.8 | measured (2026-12-02) | Unchanged; the denser rows shrink the mass, not the utilisation |
+| Port row: one port bit every `place.port_pitch` blocks | 4 | measured | picorv32+macro in 2D is 1648 wide whatever the rows are (409 port bits): only its z shrinks, and its worst 2D paths are two nets that cross the die in x (166 rt / 1336 blocks and 122 rt / 1242 blocks on seed 1). At 4 layers the ports are dealt over the layers and the die is free |
+
+So nothing physical stands behind 22: the pitch is a placer simplification plus one library cell. The
+channel (8) and the gap (8) are measured numbers with little room under them (z 6 works, x 6 costs,
+4 does not route), and they are the pin-access rules of section 1.2, which this phase does not touch.
+No new spacing rule was introduced: an 8-deep channel is what every MUX cell already has behind it
+today, so no new MCHPRS primitive test was needed.
+
+**Thresholds, set before the first dense run** (the table of section 4 gave the last three):
+
+| | threshold |
+|---|---|
+| T0 | every reported run passes the full bar |
+| T1 | footprint <= 0.80x of the run of the same design, seed and layer count |
+| T2 | blocks <= 1.0x and peak RSS <= 1.0x (median) |
+| T3 | hard-pass failures <= 1.5x (median) |
+| T4 | route time <= 1.5x (median) |
+| T5 | period: median <= 1.0x on every design, <= 0.85x on picorv32+macro |
+| T6 | wire on picorv32+macro's worst path <= 0.6x (4 layers: 172 -> about 100 rt) |
+| T7 | default path byte-identical (p11 hash, suite routes, `cargo test --release`) |
+
+Prediction written down with them: T5's 0.85x and T6 fail on density alone, because a denser die
+scales the chain's wire by the linear shrink (0.8x at 0.64x area) and the chain's hops are not
+N-to-S aligned.
+
+**What was built.**
+
+- **`place.row_classes`** (`src/config.rs`, `src/placer/mod.rs`, `src/placer/import.rs`). The depth
+  classes of a design are its distinct standard-cell depths, a depth one block under a class joining
+  it (7 and 8 share rows of 8). `padded_mass` counts (w + spacing_x) x (class depth + spacing_z), so
+  the die follows; `place-export` gives every cell its `pitch` and gpl's cell mass uses it (three
+  lines in `tools/gpl/gpl.py`); `abacus_legalize` plans the rows of each layer per class
+  (`plan_class_rows`): each class gets the rows that hold its cells at one common fill, each row
+  wants the mean target z of its share of the class's cells, and all rows are put along z in that
+  order without overlap at the least squared displacement. A cell then takes the nearest row of its
+  class (a deeper row only if its class is full). Macros close rows as before. Not supported with the
+  slot annealer (`--refine-temp > 0`), which assumes one pitch.
+- Tests (`placer::import::tests`): `depth_classes_join_one_block_apart`,
+  `class_rows_lie_where_the_cells_are`, `row_classes_legalize_a_netlist` (legal, one class per row,
+  channels kept; with the key off every row is a multiple of the pitch).
+- `signoff.timing_report` also prints every hop of the worst path (`TIMING hop`: dx, dz, routed
+  length, rt of wire) and how many hops cost 0 or 1 rt.
+- `tools/route3d/chain_stack.py` and `tools/gpl/gpl.py --pin FILE`: an experiment (chain columns,
+  below), not part of the flow. `--pin` holds the named cells at given origins, and on a given
+  layer, for the whole gpl run (17 lines, reached through `place.gpl_args`); the tool writes the
+  pin file for the deepest paths of a `place-export` problem.
+
+**How the runs were made.** `agni-pnr flow` on the four designs of section 5.3, gpl seeds 1-3, 2D and
+`place.layers: 4`, against the run of the same design, seed and layer count from section 5.3
+(`stack_p1` for 2D, the final search for 4 layers). Every run counted below passes the full bar and
+LVS; a run that does not is named. Place-and-route seconds are wall times on a machine that ran up
+to 12 jobs at once: the same p11 route (equal hash) took 224 s and 413 s in two runs of this study,
+so read the time ratios as upper bounds. Hard-pass failures do not depend on load.
+
+**Existing keys first** (picorv32+macro, 2D, seed 1; all full bar):
+
+| run | die | footprint | blocks | period (rt) | hard-pass failed | place-and-route (s) |
+|---|---|---|---|---|---|---|
+| defaults | 1648 x 1120 | 1,855,196 | 2,046,863 | 421 | 49 | 267 |
+| `place.spacing_z_override: 6` | 1648 x 1008 | 1,656,306 | 1,934,991 | 395 | 31 | 262 |
+| `place.spacing_x: 6` | 1648 x 928 | 1,524,600 | 1,935,867 | 435 | 58 | 323 |
+| both 6 | 1648 x 848 | 1,394,288 | 1,926,757 | 423 | 62 | 459 |
+| both 4 | 1648 x 608 | not routed in 42 CPU-minutes (stopped) | | | | |
+| `synthesis.cells.mux: cmp` | 1648 x 800 | 1,328,288 | 1,799,901 | 403 | 50 | 551 |
+| comparator MUX and spacing_z 6 | 1648 x 704 | 1,171,017 | 1,711,001 | 387 | 63 | 405 |
+
+The comparator MUX with spacing_z 6 is a uniform row pitch of 14 (16 with DFFE cells): the same
+footprint as rows by depth class, from two keys that exist. In 2D none of this moves picorv32's
+period: x is bound by the port row and the worst paths are the two die-crossing nets.
+
+**Rows by depth class: the matrix.** `place.row_classes: true` with `synthesis.cells.mux: cmp`
+(classes 4 and 8; 4, 8 and 10 with DFFE cells). "a -> b" = the baseline run -> the dense run.
+
+| design | layers | seed | footprint | blocks | period (rt) | peak RSS (MB) | place-and-route (s) | hard-pass failed | bar |
+|---|---|---|---|---|---|---|---|---|---|
+| picorv32+macro | 1 | 1 | 1,855,196 -> 1,190,371 (0.64x) | 2,046,863 -> 1,830,357 (0.89x) | 421 -> 384 (0.91x) | 731 -> 524 (0.72x) | 267 -> 432 (1.62x) | 49 -> 58 | pass |
+| picorv32+macro | 1 | 2 | 1,852,950 -> 1,190,160 (0.64x) | 2,032,579 -> 1,790,151 (0.88x) | 399 -> 400 (1.00x) | 732 -> 522 (0.71x) | 295 -> 631 (2.14x) | 45 -> 53 | pass |
+| picorv32+macro | 1 | 3 | 1,854,600 -> 1,193,466 (0.64x) | 2,037,441 -> 1,799,799 (0.88x) | 387 -> 411 (1.06x) | 731 -> 524 (0.72x) | 278 -> 801 (2.89x) | 42 -> 52 | pass |
+| picorv32+macro | 4 | 1 | 464,868 -> 298,080 (0.64x) | 1,522,975 -> 1,308,425 (0.86x) | 380 -> 330 (0.87x) | 417 -> 379 (0.91x) | 188 -> 333 (1.77x) | 28 -> 51 | pass |
+| picorv32+macro | 4 | 2 | 461,480 -> 296,474 (0.64x) | 1,521,833 -> 1,299,307 (0.85x) | 341 -> 348 (1.02x) | 413 -> 373 (0.90x) | 181 -> 377 (2.09x) | 18 -> 53 | pass |
+| picorv32+macro | 4 | 3 | 457,380 -> 297,009 (0.65x) | 1,528,059 -> 1,305,231 (0.85x) | 398 -> 410 (1.03x) | 408 -> 346 (0.85x) | 165 -> 336 (2.03x) | 32 -> 44 | pass |
+| pico_soc_rf | 1 | 1 | 1,864,590 -> 1,181,520 (0.63x) | 1,956,652 -> 1,968,906 (1.01x) | 394 -> 490 (1.24x) | 747 -> 640 (0.86x) | 190 -> 314 (1.65x) | 17 -> 32 | pass |
+| pico_soc_rf | 1 | 2 | 1,857,765 -> 1,180,440 (0.64x) | 1,897,156 -> 1,927,246 (1.02x) | 365 -> 646 (1.77x) | 746 -> 640 (0.86x) | 204 -> 337 (1.65x) | 15 -> 37 | pass |
+| pico_soc_rf | 1 | 3 | 1,867,320 -> 1,179,347 (0.63x) | 1,937,966 -> 1,890,742 (0.98x) | 347 -> 522 (1.50x) | 750 -> 636 (0.85x) | 201 -> 463 (2.31x) | 12 -> 32 | pass |
+| pico_soc_rf, `--bins 45` | 1 | 1 | 1,864,590 -> 1,180,426 (0.63x) | 1,956,652 -> 1,704,638 (0.87x) | 394 -> 337 (0.86x) | 747 -> 534 (0.71x) | 190 -> 180 (0.95x) | 17 -> 27 | pass |
+| pico_soc_rf, `--bins 45` | 1 | 2 | 1,857,765 -> 1,180,452 (0.64x) | 1,897,156 -> 1,675,976 (0.88x) | 365 -> 347 (0.95x) | 746 -> 534 (0.72x) | 204 -> 218 (1.07x) | 15 -> 50 | pass |
+| pico_soc_rf, `--bins 45` | 1 | 3 | 1,867,320 -> 1,179,380 (0.63x) | 1,937,966 -> 1,694,796 (0.87x) | 347 -> 359 (1.03x) | 750 -> 529 (0.71x) | 201 -> 240 (1.19x) | 12 -> 33 | pass |
+| pico_soc_rf | 4 | 1 | 525,624 -> 353,961 (0.67x) | 1,638,628 -> 1,480,810 (0.90x) | 333 -> 346 (1.04x) | 468 -> 402 (0.86x) | 179 -> 311 (1.74x) | 21 -> 32 | pass |
+| pico_soc_rf | 4 | 2 | 528,528 -> 353,961 (0.67x) | 1,591,682 -> 1,476,488 (0.93x) | 351 -> 343 (0.98x) | 456 -> 433 (0.95x) | 198 -> 241 (1.21x) | 33 -> 44 | pass |
+| pico_soc_rf | 4 | 3 | 530,700 -> 355,180 (0.67x) | 1,603,596 -> 1,498,944 (0.93x) | 339 -> 341 (1.01x) | 458 -> 443 (0.97x) | 136 -> 327 (2.41x) | 23 -> 40 | pass |
+| SERV | 1 | 1 | - | - | - | - | 815 | 38 -> 62 | **1 net unrouted** |
+| SERV | 1 | 2 | - | - | - | - | 1419 | 45 -> 66 | **3 nets unrouted** |
+| SERV | 1 | 3 | - | - | - | - | 2066 | 38 -> 61 | **4 nets unrouted** |
+| SERV | 4 | 1 | 509,792 -> 355,782 (0.70x) | 1,316,461 -> 1,224,117 (0.93x) | 196 -> 213 (1.09x) | 425 -> 372 (0.88x) | 126 -> 289 (2.29x) | 17 -> 37 | pass |
+| SERV | 4 | 2 | 505,520 -> 357,588 (0.71x) | 1,333,511 -> 1,236,453 (0.93x) | 211 -> 207 (0.98x) | 422 -> 375 (0.89x) | 117 -> 361 (3.10x) | 14 -> 46 | pass |
+| SERV | 4 | 3 | 504,810 -> 353,410 (0.70x) | 1,321,831 -> 1,234,991 (0.93x) | 213 -> 208 (0.98x) | 420 -> 371 (0.88x) | 110 -> 262 (2.38x) | 9 -> 40 | pass |
+| SHA-256 | 1 | 1 | - | - | - | - | - | - | not routed (stopped) |
+| SHA-256 | 1 | 2 | - | - | - | - | - | - | not routed (stopped) |
+| SHA-256 | 1 | 3 | - | - | - | - | - | - | not routed (stopped) |
+| SHA-256 | 4 | 1 | 1,139,466 -> 797,445 (0.70x) | 4,709,887 -> 3,752,263 (0.80x) | 487 -> 579 (1.19x) | 1,129 -> 1,024 (0.91x) | 749 -> 994 (1.33x) | 44 -> 87 | pass |
+| SHA-256 | 4 | 2 | - | - | - | - | - | - | not routed (stopped) |
+| SHA-256 | 4 | 3 | - | - | - | - | - | - | not routed (stopped) |
+
+Medians over the seeds where both runs pass:
+
+| design | layers | seeds | footprint | blocks | period | peak RSS | place-and-route | hard-pass failed |
+|---|---|---|---|---|---|---|---|---|
+| picorv32+macro | 1 | 3 | 0.64x | 0.88x | 399 -> 400 (1.00x) | 0.72x | 2.27x | 45 -> 53 (1.18x) |
+| picorv32+macro | 4 | 3 | 0.64x | 0.86x | 380 -> 348 (0.92x) | 0.90x | 1.86x | 28 -> 51 (1.82x) |
+| pico_soc_rf | 1 | 3 | 0.63x | 0.99x | 365 -> 522 (1.43x) | 0.86x | 1.68x | 15 -> 32 (2.13x) |
+| pico_soc_rf, `--bins 45` | 1 | 3 | 0.63x | 0.87x | 365 -> 347 (0.95x) | 0.71x | 1.09x | 15 -> 33 (2.20x) |
+| pico_soc_rf | 4 | 3 | 0.67x | 0.92x | 339 -> 343 (1.01x) | 0.95x | 1.74x | 23 -> 40 (1.74x) |
+| SERV | 4 | 3 | 0.70x | 0.93x | 211 -> 208 (0.99x) | 0.88x | 2.48x | 14 -> 40 (2.86x) |
+| SHA-256 | 4 | 1 | 0.70x | 0.80x | 487 -> 579 (1.19x) | 0.91x | 1.33x | 44 -> 87 (1.98x) |
+
+- **Footprint 0.63-0.71x, blocks 0.80-0.93x, peak RSS 0.71-0.97x** on every run that routes
+  (blocks 0.98-1.02x on pico_soc_rf 2D with gpl's default bin grid; see below).
+- **The period does not follow**: 1.00x (picorv32+macro 2D), 0.92x (4 layers), 1.01x (pico_soc_rf 4
+  layers), 0.99x (SERV 4 layers), 1.19x on the one SHA-256 run that finished. A die 0.64x in area is
+  0.8x in length, and the hops of the worst path are not shorter in rt: the chain still has 0 hops
+  with 0 rt of wire (17 with 1 rt, 65 hops, 159 rt against 172).
+- **Routability is the price.** Hard-pass failures 1.2-2.9x. **SERV in 2D does not route** (1, 3 and 4
+  nets left on seeds 1-3; the baseline leaves 3 on seed 2). The sink left on seed 1 is a port pad in
+  the port row (net 117, pad at z -5): SERV's 273 port bits take 1092 of the dense die's 1168 blocks
+  of width (78% of the baseline die, 93% of this one). This is the port-row failure of section 6
+  question 6, made the common case. **SHA-256: one of six runs finished** (4 layers seed 1: 87
+  hard-pass failures against 44, period 1.19x); the other five (2D seeds 1-3, 4 layers seeds 2-3)
+  were still in sink repair after 80-105 CPU-minutes and were stopped.
+- **With the standard MUX it is worse** (seed 1 only): picorv32+macro 4 layers 383 rt (1.01x,
+  footprint 0.66x; with `--bins 21`, see below), SERV 4 layers 236 (1.20x, on an even x even gpl
+  grid), pico_soc_rf 2D 422 (1.07x) pass; SERV 2D leaves 1 net;
+  picorv32+macro 2D (91 hard-pass failures against 49; the nets left are input-port nets with no path
+  at all) and SHA-256 4 layers did not finish in 64 and 52 CPU-minutes. A row class of its own for
+  the 14-deep MUX (or the 10-deep DFFE) also puts all cells of one type side by side.
+- pico_soc_rf 2D is listed twice. On gpl's default bin grid the three seeds give 490 / 646 / 522 rt;
+  with one bin fewer in x (`place.gpl_args: ["--bins", "45"]`) 337 / 347 / 359. That is the next
+  finding, and it is not about rows.
+
+**gpl's density weight is miscalibrated when both bin counts are even** (found here, present on
+master). `gpl.py` starts every cell in a clump at the die centre and sets the initial density weight
+to 0.05 x |wirelength gradient| / |density gradient|. With an even number of bins in x and in z the
+clump sits on a bin corner, where the density field is flat by symmetry, the density gradient is
+near zero and the weight comes out 35-160x too large. The cells are then blown apart before
+wirelength and timing have ordered them: overflow at iteration 100 is 0.14-0.29 instead of
+0.72-0.92, gpl stops after 180-260 iterations instead of 330-410, HPWL is 4-25% higher and the
+placement's own STA period 12-150% longer. The bin counts follow from the die, so any change of die
+size can move a design in or out:
+
+| run | bins | lambda0 | overflow at it 100 | iterations | HPWL | what it did to the route |
+|---|---|---|---|---|---|---|
+| pico_soc_rf 2D dense, s1-3 | 46 x 44 | 1.9-2.7e-9 | 0.27-0.29 | 241-261 | 467-508k | period 490 / 646 / 522, blocks 1.89-1.97M |
+| the same, `--bins 45` | 45 x 44 | 5.3e-11 | 0.82-0.84 | 381 | 401-409k | period 337 / 347 / 359, blocks 1.68-1.70M, place-and-route 0.52-0.65x |
+| picorv32+macro 4 layers, rows by class, standard MUX, s1 | 22 x 16 | 9.5e-9 | 0.14 | 181 | 344k | period 464, die grown one step |
+| the same, `--bins 21` | 21 x 16 | 1.0e-10 | 0.77 | 331 | 306k | period 383, no growth |
+| picorv32+macro 4 layers, comparator MUX, s1 | 24 x 24 | 6.5e-9 | 0.22 | 211 | 349k | period 466 |
+| the same, `--bins 23` | 23 x 23 | 4.1e-11 | 0.86 | 381 | 336k | period 357 |
+| **baseline** SHA-256 4 layers, s1-3 (section 5.3) | 42 x 32 | 1.0-2.2e-9 | 0.21-0.26 | 241-261 | 1.17-1.42M | period 487 / 474 / 522, blocks 4.2-4.7M |
+| the same, s1, `--bins 41` | 41 x 32 | 2.1e-11 | 0.86 | 381 | 1.16M (-18%) | period 475, blocks 3.98M (-15%), hard-pass 34 against 44; 1 torch burnout, so not a passing run |
+| **baseline** picorv32+macro 8 layers, s1-3 (section 5.4) | 20 x 14 | 6.1-7.8e-9 | 0.16-0.17 | 191 | 330-335k | period 450 / 423 / 430, the "1.06-1.11x of 2D" |
+| the same, `--bins 19` | 19 x 14 | 8.3-8.4e-11 | 0.74-0.75 | 331-341 | 297-309k | period **411 / 377 / 397**, full bar, blocks 1.38M (-4%) |
+| baseline SERV 2D, s1-3 | 52 x 42 | 2.1e-10 | 0.51-0.52 | 311-321 | 431-476k | mildly affected (clump as wide as a bin) |
+
+Every other run of section 5.3 and of the 8-layer table of section 5.4 has an odd count on one
+axis, or 64 x 64 bins with a clump wider than a bin (SHA-256 2D), and a lambda0 of 1-6e-11. The
+dense matrix above is clean except pico_soc_rf 2D. No gpl change was made for this (another branch
+is editing gpl); the fix is small (an odd bin count on each axis, or calibrating on a spread sample
+of positions) and the workaround is `--bins`.
+
+**Fixed 2026-12-10** (branch gpl-restarts, `docs/gpl.md` section 1): gpl measures the density
+gradient with the clump on a bin centre, so the weight is right on every grid and `--bins` is not
+needed for it. The runs of this document were made before the fix.
+
+**Why density alone does not shorten the chain.** picorv32's worst path at 4 layers is the 64-bit
+counter carry chain: about 63 consecutive AND cells, one per bit, each with its bit's flop and
+increment gates (NAND, OR, NOR) on 4-pin nets; there are two such counters (133 and 129 rt of
+gates), and the next deepest paths have 89, 73, 73, 72, 72 and 64 rt. gpl places the chain's
+consecutive gates 23-29 blocks apart in every direction (`deep_path.py`), and the routed hop is 37
+blocks: 2.4 rt per hop. A hop costs 0 rt only to a sink in the next row south with the pins in one
+column (table above). Rows by depth class make that worse for a chain of one cell type: the next
+row south is usually the other class, so two consecutive AND cells are two rows apart at best, a
+22-block hop (1 rt). Uniform rows of pitch 14-16 allow it for every pair of cells.
+
+**Chain columns: the lever that works** (experiment; `tools/route3d/chain_stack.py`, `gpl.py --pin`).
+The cells of a deep path are pinned before placement as a column: each cell in the row under its
+driver, pins aligned, the column continuing at the top of the next one when it reaches the last
+row; each path on one layer (so the partition cannot split it). gpl then places everything else
+around the pinned cells, which brings each bit's flop and gates next to its chain cell.
+
+```
+agni-pnr place-export --config D.yaml --set synthesis.cells.mux=cmp --set place.spacing_z_override=6 \
+    --set place.layers=4 --netlist N.json --out problem.json
+python tools/route3d/chain_stack.py problem.json - pins.json 2        # the 2 deepest disjoint paths
+agni-pnr flow --config D.yaml --set synthesis.cells.mux=cmp --set place.spacing_z_override=6 \
+    --set place.layers=4 --set 'place.gpl_args=["--pin","pins.json"]'
+```
+
+Uniform dense rows (comparator MUX and spacing_z 6: pitch 14, or 16 with DFFE cells) without and
+with the columns, at 4 layers:
+
+| design | rows | layers | seed | footprint | blocks | period (rt) | peak RSS (MB) | place-and-route (s) | hard-pass failed | bar |
+|---|---|---|---|---|---|---|---|---|---|---|
+| picorv32+macro | dense | 4 | 1 | 464,868 -> 297,528 (0.64x) | 1,522,975 -> 1,294,081 (0.85x) | 380 -> 368 (0.97x) | 417 -> 342 (0.82x) | 188 -> 212 (1.13x) | 28 -> 49 | pass |
+| picorv32+macro | dense | 4 | 2 | 461,480 -> 294,813 (0.64x) | 1,521,833 -> 1,244,559 (0.82x) | 341 -> 328 (0.96x) | 413 -> 375 (0.91x) | 181 -> 277 (1.53x) | 18 -> 42 | pass |
+| picorv32+macro | dense | 4 | 3 | 457,380 -> 296,460 (0.65x) | 1,528,059 -> 1,234,431 (0.81x) | 398 -> 346 (0.87x) | 408 -> 370 (0.91x) | 165 -> 473 (2.86x) | 32 -> 38 | pass |
+| pico_soc_rf | dense | 4 | 1 | 525,624 -> 351,026 (0.67x) | 1,638,628 -> 1,422,994 (0.87x) | 333 -> 322 (0.97x) | 468 -> 429 (0.92x) | 179 -> 289 (1.62x) | 21 -> 31 | pass |
+| SERV | dense | 4 | 1 | 509,792 -> 349,232 (0.69x) | 1,316,461 -> 1,117,377 (0.85x) | 196 -> 195 (0.99x) | 425 -> 372 (0.88x) | 126 -> 355 (2.82x) | 17 -> 43 | pass |
+| SHA-256 | dense | 4 | 1 | 1,139,466 -> 812,700 (0.71x) | 4,709,887 -> 3,349,171 (0.71x) | 487 -> 419 (0.86x) | 1,129 -> 782 (0.69x) | 749 -> 571 (0.76x) | 44 -> 75 | pass |
+| picorv32+macro | dense + columns | 4 | 1 | 464,868 -> 299,193 (0.64x) | 1,522,975 -> 1,295,627 (0.85x) | 380 -> 302 (0.79x) | 417 -> 381 (0.91x) | 188 -> 288 (1.54x) | 28 -> 45 | pass |
+| picorv32+macro | dense + columns | 4 | 2 | 461,480 -> 296,460 (0.64x) | 1,521,833 -> 1,282,313 (0.84x) | 341 -> 304 (0.89x) | 413 -> 377 (0.91x) | 181 -> 256 (1.42x) | 18 -> 47 | pass |
+| picorv32+macro | dense + columns | 4 | 3 | 457,380 -> 297,540 (0.65x) | 1,528,059 -> 1,285,267 (0.84x) | 398 -> 304 (0.76x) | 408 -> 350 (0.86x) | 165 -> 249 (1.51x) | 32 -> 50 | pass |
+| pico_soc_rf | dense + columns | 4 | 1 | 525,624 -> 352,086 (0.67x) | 1,638,628 -> 1,517,132 (0.93x) | 333 -> 371 (1.11x) | 468 -> 442 (0.94x) | 179 -> 287 (1.60x) | 21 -> 31 | pass |
+
+Medians over the seeds where both runs pass:
+
+| design | rows | layers | seeds | footprint | blocks | period | peak RSS | place-and-route | hard-pass failed |
+|---|---|---|---|---|---|---|---|---|---|
+| picorv32+macro | dense | 4 | 3 | 0.64x | 0.82x | 380 -> 346 (0.91x) | 0.90x | 1.53x | 28 -> 42 (1.50x) |
+| pico_soc_rf | dense | 4 | 1 | 0.67x | 0.87x | 333 -> 322 (0.97x) | 0.92x | 1.62x | 21 -> 31 (1.48x) |
+| SERV | dense | 4 | 1 | 0.69x | 0.85x | 196 -> 195 (0.99x) | 0.88x | 2.82x | 17 -> 43 (2.53x) |
+| SHA-256 | dense | 4 | 1 | 0.71x | 0.71x | 487 -> 419 (0.86x) | 0.69x | 0.76x | 44 -> 75 (1.70x) |
+| picorv32+macro | dense + columns | 4 | 3 | 0.64x | 0.84x | 380 -> 304 (0.80x) | 0.91x | 1.42x | 28 -> 47 (1.68x) |
+| pico_soc_rf | dense + columns | 4 | 1 | 0.67x | 0.93x | 333 -> 371 (1.11x) | 0.94x | 1.60x | 21 -> 31 (1.48x) |
+
+- **picorv32+macro at 4 layers: 302 / 304 / 304 rt on seeds 1-3**, against 380 / 341 / 398 for the
+  section 5.3 runs (median 0.80x) and 368 / 328 / 346 for the same dense rows without pins (0.88x),
+  at the same footprint (0.64x), blocks (0.84-0.85x) and peak RSS. Full bar and LVS on all three.
+- **The chain's wire, seed 1: 172 rt (section 5.3) -> 152 (dense rows) -> 77-80 and 71-76 for the two
+  counters (dense rows + columns)**, 0.46x. They are now endpoints 46 and 164 of the timing report;
+  the worst paths are a 54-gate path with 131 rt of wire and 13-gate paths over long nets, all within
+  8 rt of each other, which is why the three seeds land on the same period.
+- What is left of the chain's wire is the return from the bottom of a column to the top of the next
+  (33 rows = 462 blocks, about 31 rt per return; every cell has its inputs north and its output
+  south, so a path that advances 14 blocks per gate must come back north at wire speed) and the
+  hops into and out of the chain.
+- **It is not a feature yet.** The columns stand at a fixed place (die centre, the middle layers)
+  that ignores macros: on pico_soc_rf (4 layers, seed 1) the legaliser did not keep the columns
+  (one column jumps from z 132 to z 462, 41 of the chain's 64 hops cost 1 rt; presumably rows
+  closed by a macro, not analysed) and the period is 371 rt against 322 without pins (333 in
+  section 5.3). Pinning the four deepest paths instead of the two counters is worse than two (328
+  against 302): the other paths are not bit slices and have 30-60-pin nets.
+  Moving the chain into columns after gpl instead of before it does nothing (364 against 368;
+  35 of 67 hops then cost 0 rt, but the cells gpl had placed around the old positions stay behind,
+  and four hops to them cost 150 rt; hard-pass failures 93 against 49).
+
+**The ladder on picorv32+macro** (seeds 1 / 2 / 3; all 24 runs pass the full bar and LVS; "dense" =
+comparator MUX and spacing_z 6; the dense 8-layer die of 384 does not legalise and grows one step to
+432):
+
+| rows | layers | footprint | blocks | period (rt) | median | hard-pass failed |
+|---|---|---|---|---|---|---|
+| today's (section 5.3) | 1 | 1.85M | 2.03-2.05M | 421 / 399 / 387 | 399 | 49 / 45 / 42 |
+| today's (section 5.3) | 4 | 457-465k | 1.52-1.53M | 380 / 341 / 398 | 380 | 28 / 18 / 32 |
+| today's (section 5.4; gpl grid 20 x 14) | 8 | 241-243k | 1.43-1.45M | 450 / 423 / 430 | 430 | 20 / 30 / 23 |
+| today's, `--bins 19` | 8 | 240-242k | 1.38M | 411 / 377 / 397 | 397 | 19 / 26 / 30 |
+| dense | 4 | 295-298k | 1.23-1.29M | 368 / 328 / 346 | 346 | 49 / 42 / 38 |
+| dense + columns | 4 | 296-299k | 1.28-1.30M | **302 / 304 / 304** | **304** | 45 / 47 / 50 |
+| dense, `--bins 15` | 8 | 194-198k | 1.21-1.25M | 306 / 403 / 296 | 306 | 47 / 50 / 49 |
+| dense + columns, `--bins 15` | 8 | 198-200k | 1.25-1.28M | 317 / 297 / 311 | 311 | 42 / 40 / 49 |
+
+- **The 8-layer penalty of section 5.4 was the density weight, not the partition.** With an odd bin
+  grid the same seeds give 411 / 377 / 397 rt (median 0.99x of 2D, where section 5.4 has 1.06-1.11x),
+  and the partition is the same one: the chain still changes layer 5, 9 and 16 times.
+- **A layer change is not what makes a chain hop slow.** On the worst path of those three runs the
+  hops that change layer cost 1.4-1.9 rt of wire each (5, 8 and 13 hops, 7-25 rt in all), the hops
+  that stay on a layer 2.2-2.5 rt each (52-62 hops, 126-155 rt): the ends of a layer-changing hop
+  are closer in plan (19-26 blocks against 34-38). A partition that kept the chain on one layer
+  would turn those hops into ordinary ones and save nothing; the cost is the 34-38 blocks of an
+  ordinary hop.
+- **Dense rows at 8 layers** (footprint 0.11x of 2D): 306 / 403 / 296 rt. On seeds 1 and 3 the
+  chain is 5-9 rt under the worst path (118-127 rt of wire), on seed 2 it is the worst path (143 rt
+  of wire, the clock 27 rt against it): without columns the chain is where gpl happens to leave it.
+  With the two counters as columns (3 columns of 22 rows, layers 3 and 4): 317 / 297 / 311. The
+  columns do not buy period at 8 layers (the worst paths are others: 37-62 gates with single nets of
+  16-33 rt), they remove the bad seed.
+- Against the 8-layer runs of section 5.4 the dense die is 0.80-0.83x in footprint (the growth
+  step), 0.84-0.89x in blocks, and its peak RSS is 337-547 MB against 378-429.
+
+**Verdicts** (T1 to T5 on the 4-layer runs, each against the section 5.3 run of its seed; rows by
+depth class also in 2D).
+
+| | rows by depth class + comparator MUX (`place.row_classes`) | uniform dense rows (comparator MUX, spacing_z 6) | + chain columns (experiment) |
+|---|---|---|---|
+| T0 full bar | **no**: SERV 2D 0 of 3, SHA-256 1 of 6 | yes on what was run: 9 of 9 at 4 and 8 layers (picorv32+macro x 6; pico_soc_rf, SERV, SHA-256 on seed 1). In 2D only picorv32+macro seed 1 was run (passes) | 7 of 7 pass the bar (picorv32+macro x 6, pico_soc_rf) |
+| T1 footprint <= 0.80x | yes, 0.63-0.71x | yes, 0.64-0.71x | yes, 0.64-0.67x |
+| T2 blocks, RSS <= 1.0x | yes (0.80-0.99x, 0.71-0.97x) | yes (0.71-0.87x, 0.69-0.92x) | yes (0.84-0.93x, 0.86-0.94x) |
+| T3 hard-pass failures <= 1.5x | **no**, 1.2-2.9x | **no**: picorv32+macro 28 -> 42 (1.50x), pico_soc_rf 21 -> 31, SERV 17 -> 43 (2.5x), SHA-256 44 -> 75 (1.7x) | **no**, 28 -> 47 (1.7x) |
+| T4 route time <= 1.5x | **no** as measured (1.2-3.1x, under load) | not judged (0.76-2.9x, under load) | not judged (1.4-1.6x, under load) |
+| T5 period <= 1.0x everywhere, <= 0.85x on picorv32+macro | **no**: 0.92x on picorv32+macro 4 layers, 1.00x in 2D, 1.19x on SHA-256 | **no**: 0.91x on picorv32+macro 4 layers; pico_soc_rf 0.97x, SERV 0.99x, SHA-256 0.86x (one seed each) | **yes on picorv32+macro 4 layers: 0.80x** (0.79 / 0.89 / 0.76 by seed); **no** on pico_soc_rf, 1.11x with the columns broken up |
+| T6 worst-path wire <= 0.6x | **no**, 159 rt (0.92x) | **no**, 152 rt (0.88x) | **yes**, 71-80 rt (0.41-0.47x), seed 1 |
+| T7 default path | yes | yes (existing keys) | yes (`--pin` and the tool are opt-in) |
+
+SHA-256 on uniform dense rows (4 layers, seed 1): 419 rt against 487, footprint 812,700 (0.71x),
+3,349,171 blocks (0.71x), 75 hard-pass failures against 44, 571 s against 749, peak RSS 782 MB
+against 1,129. Part of that is the bin grid: the section 5.3 placement is on the even grid (475 rt
+and 3.98M blocks with `--bins 41`, a run that is not counted: 1 torch burnout).
+
+Default path with the final binary: p11 route state hash `6c0f20dd73808367` (period 474, full bar,
+LVS PASS); `agni-pnr farm farm/suite.yaml`: 7 of 7 pass and route identically to
+`farm/baselines/suite.json`; `cargo test --release`: 178 passed, 15 ignored.
+
+**Conclusions.**
+
+1. `place.row_classes` is a **no-go as a default** and not the recommended way to a dense die. It
+   reaches 0.63-0.71x footprint, but two keys that already exist reach the same footprint with one
+   row pitch, route SHA-256 where rows by class mostly do not, and leave a chain stackable. It
+   stays in the branch, off, as the measured alternative.
+2. **Dense rows alone are a footprint lever, not a period lever** (as predicted): footprint
+   0.64-0.71x, blocks 0.71-0.87x, period 0.86-0.99x, hard-pass failures 1.5-2.5x, and in 2D the
+   port row becomes the binding constraint (SERV).
+3. **Dense uniform rows plus chain columns pass the period and wire thresholds on picorv32+macro**
+   (0.80x, chain wire 0.46x) and miss the hard-pass one (1.7x). Making that a feature means
+   choosing the paths (bit slices only), putting the columns where the rows are free, and letting
+   them move; see question 2 of section 6.
+4. **Fix gpl's density weight before anything else is measured.** It costs nothing, it is worth
+   more than rows by class on the runs it touches (pico_soc_rf dense 2D: period -34%, blocks -12%;
+   SHA-256 4 layers: blocks -15%; picorv32+macro 8 layers: period -8%), and it moves baselines.
+5. **The timing-aware partition is not the lever it was taken for**: the chain's layer changes cost
+   less per hop than its hops that stay on a layer, and 8 layers is at 2D's period without it.
+
+### 5.7 Macro bodies as walls: the measured cost and the placer term (`place.wall_weight`)
+
+Section 5.5 left one cost unmeasured: a body inside the stack is a wall one layer thick, and gpl
+placed cells over and under it as if it were not there. This section measures the walls on routed
+designs, adds a term for them to gpl and measures again.
+
+Result in short: the term does what it was built for (by median 70-84% fewer connections forced
+round a body after routing), and the period does not move outside seed noise, because the forced
+detours were under 1.3% of the wire and almost never on the worst path. `place.wall_weight` is off
+by default and `auto` keeps its thresholds.
+
+GPU gpl is not reproducible at a fixed seed (only the layer partition is), so "the same seed" is a
+second draw of the same distribution: compare medians, not pairs. One configuration of pico_soc_rf
+spans 334 to 414 rt over three seeds.
+
+**What a wall forces** (`diag.wall_report: true`, `src/sim/walls.rs`, log lines `WALLS`). Every
+driver -> sink connection is classed against the bodies inside the stack:
+
+| class | the connection | forced detour |
+|---|---|---|
+| `through` | ends on layers on opposite sides of a body's layer, both inside its footprint | leaves the footprint to change layer: 2 (e + 1), e = blocks from the pair's bounding box to the nearest footprint edge |
+| `plane` | both ends in the body's own layer, on opposite sides of the footprint and inside its extent in the other axis | goes round the nearer end of the body |
+| `near` | its bounding box meets a footprint, but a Manhattan route exists | 0 |
+| `macro` | a pin of the macro itself | 0 |
+| `cross` / `flat` | the rest, with / without a layer change | 0 |
+
+After routing every class gets its routed length against need = max(distance, climb) and its
+repeater delay. The cost of the walls is what the forced connections take above the ratio of the
+unforced ones (`cross` 1.18-1.23 x need, `flat` 1.13-1.18 x), and for the period the routed STA of
+the worst register paths is repeated with the forced connections scaled to that ratio.
+
+**The cost before the term.** 4 layers, gpl seeds 1 / 2 / 3, every run on the full bar:
+
+| | pico_soc_rf, `macros.stack: all` (2 bodies) | pico_soc_rf, one body (`auto`, thresholds 0) | pico_tdma8n_rf, `auto` (5 bodies) |
+|---|---|---|---|
+| forced connections | 163 / 124 / 252 | 122 / 97 / 44 | 400 / 319 / 292 |
+| `through`: count, routed / need | 121 / 104 / 220, 2.87 / 1.91 / 2.29x | 115 / 97 / 36, 2.05 / 1.92 / 2.30x | 139 / 186 / 141, 2.43 / 1.66 / 1.78x |
+| `plane`: count, routed / need | 42 / 20 / 32, 1.45 / 1.27 / 1.27x | 7 / 0 / 8, 1.19 / - / 1.50x | 261 / 133 / 151, 1.41 / 1.33 / 1.27x |
+| wire above the unforced ratio (blocks) | 21,037 / 11,610 / 30,193 | 12,891 / 9,961 / 4,266 | 73,821 / 30,104 / 34,927 |
+| share of all connection length | 0.83 / 0.46 / 1.25% | 0.54 / 0.42 / 0.20% | 0.67 / 0.30 / 0.33% |
+| repeater delay above it, summed (rt) | 1,412 / 771 / 2,031 | 861 / 664 / 279 | 5,046 / 2,033 / 2,349 |
+| worst register path, routed -> without the forced detours (rt) | 299 -> 299 / 313 -> 313 / 289 -> 289 | 307 -> 295 / 273 -> 273 / 238 -> 238 | 392 -> 340 / 298 -> 298 / 364 -> 364 |
+
+A `through` connection is routed at about twice its need, but there are few of them: at most 1.3%
+of the wire and of the repeater delay. On 7 of the 9 runs no forced connection is on the worst
+register path. The two exceptions cost 12 rt (pico_soc_rf with one body, seed 1) and 52 rt
+(pico_tdma8n_rf seed 1: three forced connections on a 16-connection path). The last row is the
+report's own path delay, within 3 rt of the sign-off reg2reg.
+
+**The term** (`tools/gpl/walls.py`; gpl `--wall-w`, config `place.wall_weight`, 0 = off). The layer
+of every cell is fixed by the partition before the first iteration, so the connections a body can
+force are known up front: those with ends on opposite sides of a body's layer (`through`
+candidates) and those with both ends in it (`plane` candidates). For each of them
+
+    room   = how far the pair's bounding box is inside the footprint (through) or behind the
+             body (plane), in blocks; negative when the connection is clear of the body
+    detour = 2 relu(room + 8)
+
+and from iteration 100 (the first placement STA) gpl adds
+
+- `wall_w` x detour to the objective (1 = a block of detour counts as a block of wire);
+- `timing_w` x criticality x detour for the arcs placement STA calls critical;
+- detour / 13.5 rt to the arc's delay in placement STA, so a path through a wall is seen as slow.
+
+The gradient reaches both pins and the macro (the wall moves with its macro). Connections of the
+macro's own pins and of top-level ports are left out. The margin of 8 (`--wall-margin`) pushes a
+pair until it is 8 blocks clear of the footprint; the legalizer then moves a cell by 14-17 blocks
+on average, which is why some forced connections are back after legalization (the routed counts
+below are higher than the placement counts). With the key at 0, or with no body inside the stack,
+nothing is built: gpl's output is bit-identical to master (same positions hash on a single-thread
+CPU run, in 2D and at 4 layers with two bodies).
+
+It acts in the placement, not in the layer partition. The partition was tried as well (`--wall-fm
+1`: terminal propagation in the recursive bisection, so a net cut by an earlier split is pulled to
+adjacent layers and fewer nets skip a layer). Over 8 seeds of pico_soc_rf the connections that
+straddle a body fall on 5 seeds and rise on 3 (median 1,036 -> 767, mean 1,024 -> 984), on
+pico_tdma8n_rf the layer span of the cut is not smaller (2,121 / 2,258 / 2,218 against 1,958 /
+2,342 / 1,590), and placement STA is not better (next table). It stays in the code, off.
+
+**Placement level, 8 seeds each** (pico_soc_rf, 4 layers, gpl alone; "with detours" adds the
+forced detours of the final placement to the placement STA; median, range in brackets):
+
+| bodies inside | die | placement STA (rt) | with detours | HPWL | forced `through` (blocks) | forced `plane` (blocks) |
+|---|---|---|---|---|---|---|
+| none (`auto`) | 720 x 720 | 242 (220-267) | 242 | 347k | - | - |
+| none, `place.macro_pack: 0.7` | 688 x 672 | 246 (221-326) | 246 | 329k | - | - |
+| one, term off | 720 x 720 | 245 (221-264) | 253 | 345k | 86 (8,633) | 1 (171) |
+| one, term | 720 x 720 | 246 (234-271) | 246 | 349k | 6 (264) | 1 (12) |
+| one, term + partition | 720 x 720 | 242 (233-259) | 243 | 346k | 2 (209) | 0 (25) |
+| both, term off | 752 x 736 | 246 (235-285) | 265 | 367k | 127 (13,750) | 28 (3,426) |
+| both, term | 752 x 736 | 256 (232-282) | 257 | 384k | 8 (375) | 2 (127) |
+| both, term + partition | 752 x 736 | 262 (212-299) | 262 | 380k | 6 (172) | 2 (156) |
+| both, partition only | 752 x 736 | 262 (213-285) | 272 | 372k | 134 (13,960) | 32 (4,500) |
+| both, `place.target_util: 0.71` | 784 x 784 | 242 (232-263) | 253 | 382k | 120 (11,188) | 23 (4,040) |
+
+The term removes over 90% of the forced connections for 1.3% (one body) to 4.6% (both) more HPWL.
+In placement STA with the detours counted it recovers 7 of the 11 rt one body costs and 8 of the
+23 rt both cost; every one of those differences is smaller than the range of one row.
+
+**Routed, seeds 1 / 2 / 3 (median)**, 4 layers, all on the full bar (0 failed nets, 0 HARD, 0
+router violations, 0 hold violations, both sign-off runs clean, CHECK PASS, 0 burnouts, LVS PASS).
+"term + partition" = `--wall-w 1 --wall-fm 1`; "term" = `place.wall_weight: 1` as shipped.
+
+pico_soc_rf (5,671 cells, ROM + register file):
+
+| bodies inside | period (rt) | reg2reg | forced connections | wire above the unforced ratio | footprint | blocks | routed wire | place + route s | peak RSS (MB) |
+|---|---|---|---|---|---|---|---|---|---|
+| none (`auto`, the default) | 356 / 354 / 346 (**354**) | 255 / 257 / 241 | - | - | 527,800 | 1.60M | 592k | 218 | 453 |
+| one, term off | 414 / 373 / 334 (**373**) | 307 / 273 / 238 | 122 / 97 / 44 | 12,891 / 9,961 / 4,266 | 534,360 | 1.62M | 602k | 214 | 460 |
+| one, term | 382 / 416 / 366 (**382**) | 285 / 291 / 259 | 42 / 16 / 4 | 1,839 / 642 / 776 | 529,256 | 1.63M | 604k | 239 | 461 |
+| one, term + partition | 344 / 412 / 365 (**365**) | 248 / 291 / 248 | 8 / 2 / 14 | 845 / 63 / 187 | 525,624 | 1.61M | 595k | 198 | 463 |
+| both (`all`), term off | 404 / 409 / 393 (**404**) | 299 / 313 / 289 | 163 / 124 / 252 | 21,037 / 11,610 / 30,193 | 557,784 | 1.68M | 629k | 236 | 476 |
+| both, term | 408 / 395 / 368 (**395**) | 297 / 279 / 264 | 35 / 32 / 55 | 1,826 / 1,147 / 6,558 | 557,052 | 1.71M | 645k | 258 | 482 |
+| both, term + partition | 404 / 423 / 339 (**404**) | 301 / 322 / 237 | 43 / 65 / 41 | 3,762 / 2,893 / 1,296 | 553,280 | 1.68M | 633k | 219 | 477 |
+| both, partition only | 399 / 398 / 359 (**398**) | 298 / 296 / 247 | 83 / 224 / 243 | 7,295 / 28,176 / 23,115 | 556,227 | 1.70M | 640k | 244 | 481 |
+
+With `auto` at its default thresholds no body is inside and the term has nothing to act on: that
+row is the run with and without it. Footprint, blocks, wire, time and RSS are medians.
+
+pico_tdma8n_rf (16,531 cells, 20 macros), `auto`: 5 bodies inside, die 1296 x 1280:
+
+| | period (rt) | reg2reg | forced connections | wire above the unforced ratio | footprint | blocks | routed wire | place + route s | peak RSS (MB) |
+|---|---|---|---|---|---|---|---|---|---|
+| term off | 505 / 406 / 481 (**481**) | 392 / 301 / 367 | 400 / 319 / 292 | 73,821 / 30,104 / 34,927 | 1.68M / 1.68M / 2.04M | 7.20M / 6.99M / 7.30M | 2.27M / 2.17M / 2.32M | 1015 / 821 / 1057 | 1650 / 1638 / 1768 |
+| term | 481 / 437 / 494 (**481**) | 363 / 319 / 360 | 48 / 96 / 157 | 3,507 / 10,392 / 21,017 | 1.69M / 1.69M / 1.68M | 7.13M / 7.10M / 7.05M | 2.24M / 2.22M / 2.20M | 876 / 922 / 1029 | 1636 / 1628 / 1624 |
+| term + partition | 500 / 420 / 456 (**456**) | 386 / 317 / 339 | 23 / 61 / 102 | 242 / 5,327 / 5,694 | 2.04M / 1.68M / 1.68M | 7.46M / 7.05M / 7.01M | 2.40M / 2.20M / 2.18M | 1196 / 980 / 895 | 2124 / 1642 / 1634 |
+
+Two of the nine runs (term off seed 3, term + partition seed 1) are on a 1440 x 1408 die: the
+macro legalizer found no slot for a register file beside the others and the die grew 10% per side
+(`with_die_growth`). That is the greedy macro slots of docs/multi_macro.md, not the walls, and it
+is where the 2.04M footprints and the 2.1 GB come from. Times are with 8-10 flows side by side.
+
+What the routed runs say:
+
+- The forced connections that remain after legalization are, by median, 16-30% of what they were
+  with the term (97 -> 16, 163 -> 35, 319 -> 96) and 8-26% with the partition change as well. The
+  median of their excess wire falls from 9,961 / 21,037 / 34,927 blocks to 776 / 1,826 / 10,392.
+- The period has no direction. Median without the term -> with it -> with the partition change
+  too: 373 -> 382 -> 365 (one body), 404 -> 395 -> 404 (both), 481 -> 481 -> 456
+  (pico_tdma8n_rf). The seeds of one row differ by up to 25%. Three seeds cannot tell a 3% gain
+  from none; the 8-seed placement table says a gain of that size is the most the term can have.
+- Blocks, footprint, route time and memory do not change beyond the die-growth seeds. Routed wire
+  moves by -2% to +3% (+2.6% on pico_soc_rf with both bodies inside: the HPWL the term trades for
+  the detours).
+
+**Where the period goes with a body inside.** pico_soc_rf is 5% (one body) to 14% (both) slower
+on seeds 1-3 with bodies inside, and the detours round the walls are not why:
+
+- Not the detours: the worst register path loses 0 rt to forced connections on 5 of the 6
+  term-off runs, and removing them does not bring the period back.
+- Room, with both inside. With no body inside the die is macro-floored at a padded utilisation of
+  0.705; with both inside it is 0.78 and two layers lose the area of a footprint. Both inside on
+  a die grown to 0.70 (`place.target_util: 0.71`, 784 x 784): reg2reg 255 / 275 / 257 against
+  299 / 313 / 289, the level of none inside (255 / 257 / 241); period 368 / 368 / 397 (seed 3 has
+  a clock high of 103 rt). But that die has a footprint of 0.63M, 19% above none inside: on this
+  design a body inside costs either period or footprint. The reverse is weaker: no body inside
+  on a die shrunk to 0.79 (`place.macro_pack: 0.7`, 688 x 672) is 402 / 351 / 359 rt, median 359
+  against 354 (reg2reg 299 / 265 / 247), on a footprint 12% smaller.
+- Longer connections. With both bodies inside the sum of all driver -> sink distances is 12%
+  longer before legalization (1.36M against 1.21M blocks, seeds 1-3; one body: +4%) and routed
+  wire is +6%: the die is 7% larger, cells are displaced from the footprints, and the macro pins
+  are on layers 2 and 3 instead of layer 0.
+- The draw. Over 8 seeds the placement STA is 242 with none inside, 253 with one and 265 with both
+  (detours counted): +5% and +10%, not +5% and +14%. Seeds 1-3 are a poor draw for "both" at the
+  placement level already (285 / 273 / 279 against 233 / 245 / 220).
+- Placement STA predicts the routed result on this design: over the 26 routed pico_soc_rf runs of
+  this section the correlation between gpl's placement STA and the routed reg2reg is 0.85 (routed
+  / placement 1.10 on average, 0.99-1.27).
+
+**The `auto` thresholds stay** (`macros.stack_step_gain` 0.02, `macros.stack_min_gain` 0.10; they
+are config keys now). The question was whether the term lets `auto` admit more macros.
+
+- pico_soc_rf: with the thresholds at 0 `auto` moves the ROM inside. The die estimate improves by
+  0.7% and the rounded die is the same 720 x 720. Period median 373 rt without the term, 382 with
+  it and 365 with the partition change as well, against 354 with none inside; at the placement
+  level 253, 246 and 243 against 242. With or without the term the body costs a few percent of
+  period, and there is nothing to gain in exchange: the die does not shrink.
+- pico_tdma8n_rf: the thresholds do not bind. Step gain 0.02: 5 inside, 1296 x 1280. 0.01: 6
+  inside, 1280 x 1280 (1.2% smaller). 0.005, 0.002 and 0: 6 inside, 1296 x 1280. The 14 or 15
+  macros left under the stack are held there by the two-plane floor (section 5.5), not by the
+  thresholds.
+- So lower thresholds would admit macros only where the die gain is under 2%, and a body inside
+  still costs period with the term on. The thresholds are right for these two designs; a design
+  where they bind with a gain between 2% and 10% has not been found.
+
+A cheaper die lever showed up on the way: pico_soc_rf with no body inside and `place.macro_pack:
+0.7` has a footprint of 0.46M instead of 0.53M (-12%) at 359 rt against 354, on the full bar on
+three seeds. Its die is bound by the macro floor, and the floor's packing factor (0.5) is loose.
+
 ## 6. Open questions (a direction is needed)
 
 State on 2026-12-09. Questions 2 and 4 of the study are answered by sections 5.3 to 5.5 (4 and 8
-layers measured on seeds 1-3; macros are ordinary members of the stack).
+layers measured on seeds 1-3; macros are ordinary members of the stack). Question 2 below is
+rewritten after phase 3 (section 5.6), question 3 (the walls) was built and measured in section 5.7,
+and questions 7 to 10 are new.
 
 1. **Is the stack ready to be the recommended flow for large designs?** It stays opt-in here. (a) Keep
    it opt-in and publish the numbers. (b) Recommend `place.layers: 4` for wire-bound and macro-floored
@@ -847,22 +1415,30 @@ layers measured on seeds 1-3; macros are ordinary members of the stack).
    is done. (c) Make 4 layers the default for large designs. Recommended: (b). The footprint, block,
    memory and route-time gains hold on every design and seed; the period gain is large on SERV,
    10-15% on SHA-256 and within seed noise on the picorv32 designs.
-2. **The period of logic-deep designs.** picorv32+macro: about 2D at 4 layers, 10-13% worse at 8. The
-   min-cut partition bounces its 65-hop carry chain between layers (5 to 16 layer changes at 8
-   layers, 0 or 1 at 4; `tools/route3d/deep_path.py`), and each change is a 12-level staircase.
-   (a) Timing-aware partition: weight the nets of deep paths in FM so a chain stays on one layer
-   (days). (b) Phase 3, denser rows: the chain's own wire, independent of N (1-2 weeks). (c) Cap the
-   stack at 4 layers for such designs. Recommended: (a) first, it is small and decides whether 8
-   layers is usable for CPUs; then (b), which is the larger lever (zero-wire floor 192 rt against
-   395).
-3. **Macros inside the stack: the walls.** A body inside the stack blocks its whole footprint in one
-   layer, and the placer does not know: cells that talk to each other still land over and under the
-   same body, and their nets go round it (section 5.5: pico_soc_rf's period is 13% longer with one
-   body inside than with none). (a) Leave it: it routes, and `auto` only uses it where
-   the die shrinks by 10% or more. (b) Tell gpl: a wirelength term for nets that cross a body's layer
-   inside its footprint, so such cells move to the footprint's edge or to one side of the body.
-   (c) A second macro geometry with pins on both faces, or a flipped macro whose body sits on top of
-   the stack; needs a new generator and MCHPRS proofs. Recommended: (b).
+2. **The period of logic-deep designs.** Measured in section 5.6 on picorv32+macro (medians of
+   seeds 1-3): 2D 399 rt, 4 layers 380, 8 layers 397 once gpl's bin grid is odd (430 before). The
+   chain's layer changes are not the cost (1.4-1.9 rt per layer-changing hop against 2.2-2.5 for a
+   hop that stays on its layer), so the timing-aware partition recommended here before is worth
+   nothing by itself. Dense rows alone: 346 at 4 layers. Dense rows with the two counter chains
+   pinned as columns: 304 at 4 layers (302 / 304 / 304), 311 at 8. After that the worst paths are a
+   group of others within 8 rt of each other. (a) Make chain columns a feature: find the bit-slice
+   chains (a deep path whose side nets are small), keep each on one layer, and let gpl place the
+   column as a rigid group where the rows are free (today it stands at the die centre and a macro's
+   closed rows break it: pico_soc_rf 371 rt against 322); 1-2 weeks. (b) The timing-driven legaliser
+   of the phase-3 plan: moving a chain after placement was tried and does not work, because the
+   cells around it stay behind. (c) Stop at dense rows: period 0.86-0.99x. (d) The timing-aware
+   partition. Recommended: question 7 first, then (a) on dense uniform rows; drop (b) and (d).
+3. **Macros inside the stack: the wall term's default.** Section 5.7: the forced detours are
+   0.2-1.3% of the wire; `place.wall_weight: 1` removes most of them (by median 70-84% fewer
+   forced connections after routing) for 1.3-4.6% more HPWL, and the period has no direction
+   (medians 373 -> 382, 404 -> 395, 481 -> 481 rt) inside a seed spread of up to 25%. (a) Off, as
+   shipped: the default flow is unchanged, and the key is there for a design whose
+   `diag.wall_report` shows forced connections on its worst path. (b) On whenever a body is inside
+   the stack: cleaner routes, no measured period effect either way. (c) Remove the term and keep
+   only the report, which is what showed that the walls are cheap. Recommended: (a), and drop
+   `--wall-fm` (the partition variant) in a cleanup: it showed nothing over 8 seeds. What a body
+   inside costs is room in its layer (pico_soc_rf with both inside needs a die 19% larger for the
+   reg2reg of none inside), and that is a die-sizing question for `auto`, not a wirelength term.
 4. **Glass in routed vias?** Unchanged from the study: (a) never, (b) glass risers after a
    vanilla-client test, (c) top slabs too. Recommended: (a); staircases route everything today and the
    layer boundaries are 1-4% full.
@@ -873,7 +1449,42 @@ layers measured on seeds 1-3; macros are ordinary members of the stack).
 6. **Two 2D runs of the reference farm failed** on the default path (same code as master): SERV seed 2
    left 3 nets unrouted near the port row, SHA-256 seed 2 had 2 torch burnouts (section 5.3). They
    are not stack questions, but the stacked runs of the same seeds passed, and the 2D flow's
-   seed-to-seed reliability is the baseline every ratio here is measured against.
+   seed-to-seed reliability is the baseline every ratio here is measured against. With dense rows in
+   2D the port-row failure is the common case: SERV leaves 1 to 4 port nets on all three seeds
+   (section 5.6).
+7. **gpl's density weight** (section 5.6). An even x even bin grid makes lambda0 35-160x too large;
+   which designs are hit depends on the die. (a) Force an odd bin count on each axis: two lines,
+   moves every design whose grid is even x even today (found so far: SHA-256 at 4 layers,
+   picorv32+macro at 8, dense pico_soc_rf in 2D; SERV in 2D mildly). (b) Calibrate on a spread sample
+   instead of the clump, which also covers a clump smaller than a bin on an odd grid. (c) Leave it
+   and document `--bins`. Recommended: (a) now, on the gpl branch, then re-baseline the farm; (b)
+   when gpl is next opened. No gpl change for it was made on this branch. **Done 2026-12-10**, a
+   variant of (b) that needs no change of grid: `docs/gpl.md` section 1.
+8. **Dense rows: which keys, and a default?** (a) Keep everything opt-in (as here). (b) Recommend the
+   comparator MUX with `place.spacing_z_override: 6` at 4 layers and more: footprint 0.64-0.71x,
+   blocks 0.71-0.87x, period 0.86-0.99x, 9 of 9 runs on the full bar, but hard-pass failures
+   1.5-2.5x and three of the four designs measured on one seed only; a 3-seed farm should come
+   first. (c) The same in 2D: no, the port row binds (SERV). (d) Remove `place.row_classes`: it is
+   dominated by (b) and adds a second row model to the legaliser. Recommended: (b) after question
+   7 and a 3-seed farm; (d) once (b) holds.
+9. **The seed spread is larger than the effects being tuned.** One configuration of pico_soc_rf
+   spans 334-414 rt over three seeds, and GPU gpl does not repeat at a fixed seed. On that design
+   gpl's placement STA predicts the routed reg2reg (correlation 0.85 over the 26 runs of section
+   5.6; 0.46 over the 6 runs of pico_tdma8n_rf, two of them on a grown die), and a gpl run is 15 s
+   against 4-15 min of routing. (a) Leave it: three routed seeds per question. (b) Screen
+   placement questions on 8 or more gpl-only seeds and route only to confirm, as section 5.7 did.
+   (c) Use it in the flow: a new key (say `place.tries: k`, not built) runs gpl k times and routes
+   the placement with the best placement STA; 8 draws with no body inside span 220-267 rt, so best of 4 is worth about 5%
+   of period for a minute of GPU. Recommended: (b) as practice now; (c) as a small experiment,
+   after the correlation is measured on SERV, SHA-256 and pico_tdma8n_rf. **(c) is built** as
+   `place.starts` (k placements in one GPU batch, not k runs) and the correlation is measured:
+   `docs/gpl.md` sections 5.3 and 6.
+10. **The macro floor's packing factor** (`place.macro_pack`, 0.5). pico_soc_rf at 4 layers with
+   0.7: footprint 0.46M against 0.53M (-12%) at 359 against 354 rt, full bar on three seeds
+   (section 5.7). Moving a macro inside buys that design nothing; packing the plane under the
+   stack tighter does. (a) Keep 0.5. (b) Measure 0.6-0.8 at 4 layers on the multi-macro designs
+   (pico_soc_rf, pico_sa_rf, pico_tdma8n_rf; `auto` uses the same floor, so the macros it moves
+   inside change with it) and move the default if the bar holds. Recommended: (b).
 
 ## 7. Decisions (2026-12-09)
 
@@ -886,3 +1497,20 @@ layers measured on seeds 1-3; macros are ordinary members of the stack).
 - **Macro walls (question 3, answer b):** gpl gets a cost for nets that cross a macro body's layer
   inside its footprint. Then revisit the `auto` thresholds.
 - **The two failing 2D farm seeds (question 6):** these are fixed on master as a separate task.
+
+## 8. Decisions (2026-12-10)
+
+- **Wall term on (question 3):** `place.wall_weight` defaults to 1. It acts only with 3 or more
+  layers and a macro body inside the stack, so flat runs and stacks with no body inside are
+  unchanged. Measured: 70-84% fewer forced connections for 1.3-4.6% more HPWL, and no change in
+  period outside seed noise. The reason to turn it on is scale: the forced connections grow with
+  the number of bodies inside, and the systolic-array and TPU designs will have many.
+- **Experiments (question 9, answer b):** screen placement questions on 8 or more gpl-only seeds by
+  placement STA, and route only to confirm. No best-of-k key.
+- **Macro packing (question 10, answer b):** measure `place.macro_pack` 0.6-0.8 at 4 layers on the
+  multi-macro designs, and change the default only if every run meets the full bar.
+- **gpl density weight (question 7):** fix it in gpl before further placement measurements. It
+  is part of the gpl restarts work (warm-restart schedule and multi-start inside gpl, after the
+  Partcl challenge entries). Both are in `docs/gpl.md` (branch gpl-restarts).
+- **Timing-aware tier partition (question 2, d):** dropped. The 8-layer penalty was the gpl
+  density defect.

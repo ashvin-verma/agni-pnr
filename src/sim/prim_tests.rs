@@ -643,3 +643,203 @@ fn isolation_block_strong_power() {
         );
     }
 }
+
+// ---------------------------------------------------------------- glitch filter
+//
+// A repeater as a glitch filter (`sim::burn_repair`, docs/vanilla_compat.md
+// section 3.2): the facts the measured-burnout repair and its timing rest on,
+// measured in the engine.
+
+/// lever, dust, repeater (`delay`, travelling east), dust, solid with a torch on top
+fn filter_rig(delay: u8) -> (Rig, BlockPos, BlockPos, BlockPos) {
+    let mut r = Rig::new();
+    let lever = r.lever(0, 0, 0);
+    r.wire(1, 0, 0);
+    r.support(2, 0, 0);
+    r.put(2, 0, 0, Block::Repeater(Repeater { delay, facing: Dir::West, locked: false, powered: false }));
+    r.wire(3, 0, 0);
+    r.solid(4, 0, 0);
+    r.put(4, 1, 0, Block::RedstoneTorch { lit: true });
+    r.finish();
+    assert!(!r.clash && r.read(p(4, 1, 0)) == 15 && r.read(p(3, 0, 0)) == 0);
+    (r, lever, p(3, 0, 0), p(4, 1, 0))
+}
+
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// Drive the levers by `pat(rt, lever)` for `steps` rt; the vanilla burnout rule on the torch.
+fn glitch_run(
+    r: &mut Rig,
+    levers: &[BlockPos],
+    torch: BlockPos,
+    steps: u64,
+    mut pat: impl FnMut(u64, usize) -> bool,
+) -> crate::sim::burnout::TorchMonitor {
+    let mut mon = crate::sim::burnout::TorchMonitor::default();
+    let mut lit = r.read(torch) > 0;
+    for t in 0..steps {
+        for (i, l) in levers.iter().enumerate() {
+            r.lev(*l, pat(t, i));
+        }
+        r.tick();
+        let now = r.read(torch) > 0;
+        if lit && !now {
+            mon.off((0, 0, 0), t);
+        }
+        lit = now;
+    }
+    mon
+}
+
+#[test]
+fn repeater_delay_4_filters_glitch_trains() {
+    // 2 rt on, 2 rt off (a carry chain's glitch train): through a delay-1 repeater the torch
+    // turns off every 4 rt and burns; through delay 4 it cannot
+    let square = |t: u64, _: usize| t % 4 < 2;
+    let (mut r, lv, _, torch) = filter_rig(1);
+    let m = glitch_run(&mut r, &[lv], torch, 200, square);
+    assert!(m.burnouts > 0 && m.max_in_window >= 8, "delay 1: {}", m.line("square"));
+    let (mut r, lv, _, torch) = filter_rig(4);
+    let m = glitch_run(&mut r, &[lv], torch, 200, square);
+    assert!(m.offs > 0 && m.max_in_window <= 4 && m.burnouts == 0, "delay 4: {}", m.line("square"));
+    // any input: at most one rise per 8 rt, so at most 4 turn-offs in 30 rt
+    for seed in 1..=20u64 {
+        let mut g = Lcg(seed);
+        let (mut r, lv, _, torch) = filter_rig(4);
+        let mut on = false;
+        let m = glitch_run(&mut r, &[lv], torch, 3000, |_, _| {
+            // runs of 1-3 rt, as the measured trains, and now and then a long one
+            if g.next(if on { 2 } else { 3 }) == 0 || g.next(40) == 0 {
+                on = !on;
+            }
+            on
+        });
+        assert!(m.offs > 50 && m.max_in_window <= 4 && m.burnouts == 0, "seed {}: {}", seed, m.line("random"));
+    }
+}
+
+/// One rt of the filter rig: lever to `on`, tick; output changes are logged at the rt they show.
+fn filter_step(r: &mut Rig, lv: BlockPos, out: BlockPos, on: bool, t: &mut u64, last: &mut bool, changes: &mut Vec<u64>) {
+    r.lev(lv, on);
+    r.tick();
+    *t += 1;
+    let now = r.read(out) > 0;
+    if now != *last {
+        changes.push(*t);
+        *last = now;
+    }
+}
+
+#[test]
+fn repeater_filter_delay_bounds() {
+    // the timing the hold analysis and the STA use for a filter at delay D = 4: no answer
+    // earlier than D rt after an input change (hold), and the last answer at most 2D - 1 rt
+    // after the last input change (setup)
+    const D: u64 = 4;
+    let (mut r, lv, out, _) = filter_rig(D as u8);
+    let (mut t, mut last, mut changes) = (0u64, false, Vec::new());
+    // the worst case itself: a 1-rt pulse (up at rt 0, down at rt 1) is stretched to D rt
+    filter_step(&mut r, lv, out, true, &mut t, &mut last, &mut changes);
+    for _ in 0..20 {
+        filter_step(&mut r, lv, out, false, &mut t, &mut last, &mut changes);
+    }
+    assert_eq!(changes, vec![D, 2 * D], "1-rt pulse: on at D, off at 2D, which is 2D - 1 after the fall");
+
+    let mut g = Lcg(7);
+    let mut on = false;
+    let (mut worst, mut swallowed) = (0, 0);
+    for trial in 0..400 {
+        assert_eq!(last, on, "trial {} starts at rest", trial);
+        let (mut first_in, mut last_in) = (None, 0);
+        changes.clear();
+        for _ in 0..1 + g.next(14) {
+            if g.next(2) == 0 {
+                on = !on;
+                first_in.get_or_insert(t);
+                last_in = t;
+            }
+            filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+        }
+        for _ in 0..3 * D {
+            filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+        }
+        let Some(first_in) = first_in else { continue };
+        assert_eq!(last, on, "trial {}: the output ends at the input's value", trial);
+        match (changes.first(), changes.last()) {
+            (Some(&a), Some(&b)) => {
+                assert!(a - first_in >= D, "trial {}: first answer {} rt after the first input change", trial, a - first_in);
+                // the last answer may come before the last input change (later glitches swallowed)
+                let late = b.saturating_sub(last_in);
+                assert!(late <= 2 * D - 1, "trial {}: last answer {} rt after the last input change", trial, late);
+                assert!(changes.windows(2).all(|w| w[1] - w[0] >= D), "trial {}: an output run shorter than D: {:?}", trial, changes);
+                worst = worst.max(late);
+            }
+            _ => swallowed += 1,
+        }
+    }
+    println!("PRIM|filter delay 4|latest answer {} rt after the last input change|{} of 400 trains swallowed whole", worst, swallowed);
+}
+
+#[test]
+fn two_filtered_inputs_cannot_burn_a_torch() {
+    // an AND cell's output torch sees the merge of both pins: two repeaters into one dust,
+    // the dust into the torch's block. With both at delay 4 the merge rises at most once per
+    // 5 rt: 7 turn-offs in 30 rt at most, whatever the inputs do
+    let rig = |delay: u8| {
+        let mut r = Rig::new();
+        let a = r.lever(2, 0, 0);
+        r.wire(3, 0, 0);
+        r.support(4, 0, 0);
+        r.put(4, 0, 0, Block::Repeater(Repeater { delay, facing: Dir::West, locked: false, powered: false }));
+        let b = r.lever(5, 0, -3);
+        r.wire(5, 0, -2);
+        r.support(5, 0, -1);
+        r.put(5, 0, -1, Block::Repeater(Repeater { delay, facing: Dir::North, locked: false, powered: false }));
+        r.wire(5, 0, 0);
+        r.wire(5, 0, 1);
+        r.solid(5, 0, 2);
+        r.put(5, 1, 2, Block::RedstoneTorch { lit: true });
+        r.finish();
+        assert!(!r.clash && r.read(p(5, 1, 2)) == 15);
+        (r, [a, b], p(5, 1, 2))
+    };
+    // each lever alone reaches the torch
+    for i in 0..2 {
+        let (mut r, lv, torch) = rig(1);
+        r.lev(lv[i], true);
+        r.settle();
+        assert_eq!(r.read(torch), 0, "lever {}", i);
+    }
+    // unfiltered, one pin's glitch train is enough to burn it
+    let (mut r, lv, torch) = rig(1);
+    let m = glitch_run(&mut r, &lv, torch, 200, |t, i| i == 0 && t % 4 < 2);
+    assert!(m.burnouts > 0, "delay 1: {}", m.line("square on one pin"));
+    let mut worst = 0;
+    for seed in 1..=20u64 {
+        let mut g = Lcg(seed);
+        let mut on = [false; 2];
+        let (mut r, lv, torch) = rig(4);
+        let m = glitch_run(&mut r, &lv, torch, 3000, |_, i| {
+            if g.next(2) == 0 {
+                on[i] = !on[i];
+            }
+            on[i]
+        });
+        assert!(m.offs > 50 && m.burnouts == 0 && m.max_in_window <= 7, "seed {}: {}", seed, m.line("two pins"));
+        worst = worst.max(m.max_in_window);
+    }
+    // two trains out of phase, the worst the bound allows for
+    for shift in 0..8u64 {
+        let (mut r, lv, torch) = rig(4);
+        let m = glitch_run(&mut r, &lv, torch, 600, |t, i| (t + shift * i as u64) % 4 < 2);
+        assert!(m.burnouts == 0 && m.max_in_window <= 7, "shift {}: {}", shift, m.line("two trains"));
+        worst = worst.max(m.max_in_window);
+    }
+    println!("PRIM|two-pin merge behind delay-4 filters|max {} turn-offs in 30 rt", worst);
+}

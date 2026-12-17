@@ -4,8 +4,9 @@
 use crate::sim::clocked::{self, Backend, ClockCfg, Engine, GateRef};
 use crate::sim::{self, cpu_harness};
 use crate::{celllib, do_pnr, export, netlist, placer, router, Cli};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(clap::Args, Clone)]
 pub struct ClockArgs {
@@ -137,11 +138,13 @@ pub struct CpuMcArgs {
     pub trace_out: Option<PathBuf>,
 }
 
+/// A routed design loaded for sign-off. The design is shared (`Rc`) so that
+/// `signoff_rounds` keeps it across sign-off rounds.
 pub struct McPrep {
-    pub nl: netlist::Netlist,
-    pub celllib: celllib::CellLibrary,
-    pub placement: placer::Placement,
-    pub routing: router::RoutingResult,
+    pub nl: Rc<netlist::Netlist>,
+    pub celllib: Rc<celllib::CellLibrary>,
+    pub placement: Rc<placer::Placement>,
+    pub routing: Rc<router::RoutingResult>,
     pub origin: celllib::Pos3,
     pub mc: sim::mc::McSim,
     pub schem: PathBuf,
@@ -166,7 +169,15 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
         let origin = r.export(&schem_path)?;
         let (placement, routing) = r.to_routing();
         let mc = sim::mc::McSim::load(&schem_path)?;
-        return Ok(McPrep { nl, celllib, placement, routing, origin, mc, schem: schem_path });
+        return Ok(McPrep {
+            nl: Rc::new(nl),
+            celllib: Rc::new(celllib),
+            placement: Rc::new(placement),
+            routing: Rc::new(routing),
+            origin,
+            mc,
+            schem: schem_path,
+        });
     }
     let t_pnr = std::time::Instant::now();
     let (placement, routing) = do_pnr(&nl, cli)?;
@@ -175,10 +186,36 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     if let Some(dump) = crate::config::get().diag.dump_routes.clone() {
         crate::dump_routes(&dump, &nl, &placement, &routing)?;
     }
+    if crate::config::get().diag.wall_report {
+        sim::walls::report(&nl, &celllib, &placement, &routing, 10);
+    }
     if routing.stats.failed_nets > 0 {
         anyhow::bail!("{} nets failed to route", routing.stats.failed_nets);
     }
-    let hard = crate::maybe_drc(&nl, &placement, &routing, cli);
+    let (origin, mc) = mc_stage(&nl, &celllib, &placement, &routing, &schem_path, cli)?;
+    Ok(McPrep {
+        nl: Rc::new(nl),
+        celllib: Rc::new(celllib),
+        placement: Rc::new(placement),
+        routing: Rc::new(routing),
+        origin,
+        mc,
+        schem: schem_path,
+    })
+}
+
+/// The checks and the world of a routed design: DRC, export, the vanilla
+/// load, LVS and the physical link check. Also run on a routing edited after
+/// routing (`signoff_rounds`): everything downstream of the router is redone.
+fn mc_stage(
+    nl: &netlist::Netlist,
+    celllib: &celllib::CellLibrary,
+    placement: &placer::Placement,
+    routing: &router::RoutingResult,
+    schem_path: &Path,
+    cli: &Cli,
+) -> Result<(celllib::Pos3, sim::mc::McSim)> {
+    let hard = crate::maybe_drc(nl, placement, routing, cli);
     println!("router violations: {}", routing.violations.len());
     if hard > 0 || !routing.violations.is_empty() {
         anyhow::bail!(
@@ -187,22 +224,134 @@ pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
             routing.violations.len()
         );
     }
-    let origin = export::export_schem(&schem_path, &nl, &celllib, &placement, &routing)?;
-    let mc = sim::mc::McSim::load(&schem_path)?;
-    crate::lvs::signoff(&nl, &celllib, &crate::lvs_target(&schem_path))?;
-    let v = sim::mc::verify_physical(&mc, &routing, origin);
+    let origin = export::export_schem(schem_path, nl, celllib, placement, routing)?;
+    let mc = sim::mc::McSim::load(schem_path)?;
+    crate::lvs::signoff(nl, celllib, &crate::lvs_target(schem_path))?;
+    let v = sim::mc::verify_physical(&mc, routing, origin);
     if v > 0 {
         println!("WARNING: {} physical violations in routed paths", v);
     }
-    Ok(McPrep {
-        nl,
-        celllib,
-        placement,
-        routing,
-        origin,
-        mc,
-        schem: schem_path,
-    })
+    Ok((origin, mc))
+}
+
+/// What the earlier sign-off rounds of a design leave for the next one.
+#[derive(Default)]
+pub(crate) struct BurnRounds {
+    /// repair rounds done
+    pub done: u32,
+    /// cycle windows [start, end) the earlier rounds measured torch burnout
+    /// over: measured again, so a repair is judged on the cycles that burned
+    pub windows: Vec<(u64, u64)>,
+}
+
+/// Sorted union of cycle windows.
+fn merge_windows(mut w: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    w.sort();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in w {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Sign-off with the measured-burnout repair around it (`signoff.burnout.repair`,
+/// docs/vanilla_compat.md section 3.2). `signoff` is one complete sign-off of
+/// the prepared design. When it stops on VAN.BURN.2 burnouts
+/// (`sim::burn_repair::BurnRetry`) and rounds are left, the pins into the
+/// burning torches get glitch filters, the design is exported, checked and
+/// loaded again (`mc_stage`), and `signoff` runs from the start: STA, hold
+/// plan, clock plan, both runs, and the burnout measurement over this
+/// round's windows plus every earlier round's. A design without a measured
+/// burnout goes through `signoff` once, untouched.
+pub(crate) fn signoff_rounds(
+    prep: McPrep,
+    cli: &Cli,
+    mut signoff: impl FnMut(McPrep, &BurnRounds) -> Result<()>,
+) -> Result<()> {
+    use sim::burn_repair::{self, BurnRetry};
+    let max = crate::config::get().signoff.burnout.repair;
+    let (nl, lib, pl, schem) = (prep.nl.clone(), prep.celllib.clone(), prep.placement.clone(), prep.schem.clone());
+    let mut rt = prep.routing.clone();
+    let mut rounds = BurnRounds::default();
+    let (mut filters, mut added, mut first) = (0usize, 0usize, 0u64);
+    let mut prep = Some(prep);
+    loop {
+        let err = match signoff(prep.take().expect("a prepared design per round"), &rounds) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let retry = match err.downcast::<BurnRetry>() {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        if rounds.done >= max || cli.fabric == "lattice" {
+            if rounds.done > 0 {
+                println!("VAN.BURN.2 repair: {} burnouts left after {} rounds", retry.burnouts, rounds.done);
+            }
+            return Err(retry.into());
+        }
+        let t0 = std::time::Instant::now();
+        // the round is over: nothing else holds the routing
+        let Some(rtm) = Rc::get_mut(&mut rt) else { return Err(retry.into()) };
+        let fixes = match burn_repair::apply(&nl, &lib, &pl, rtm, &retry.torches) {
+            Ok(f) => f,
+            Err(why) => {
+                println!("VAN.BURN.2 repair: {}", why);
+                return Err(retry.into());
+            }
+        };
+        rounds.done += 1;
+        if rounds.done == 1 {
+            first = retry.burnouts;
+        }
+        filters += fixes.len();
+        added += fixes.iter().filter(|f| f.was == 0).count();
+        println!(
+            "VAN.BURN.2 repair, round {} of at most {}: {} burnouts on {} torches; {} glitch filters (repeater delay {} rt) on the pins into their cells, {} of them new repeaters, {:.1}s",
+            rounds.done,
+            max,
+            retry.burnouts,
+            retry.torches.len(),
+            fixes.len(),
+            burn_repair::FILTER_RT,
+            fixes.iter().filter(|f| f.was == 0).count(),
+            t0.elapsed().as_secs_f64()
+        );
+        for f in &fixes {
+            println!(
+                "  cell {} pin {} (net {}): repeater at ({},{},{}) {}",
+                f.cell,
+                f.pin,
+                f.net,
+                f.at.x,
+                f.at.y,
+                f.at.z,
+                if f.was == 0 { "new".to_string() } else { format!("delay {} -> {}", f.was, burn_repair::FILTER_RT.max(f.was)) }
+            );
+        }
+        crate::run::metric(
+            "burn_repair",
+            serde_json::json!({"rounds": rounds.done, "filters": filters, "new_repeaters": added, "burnouts_before": first}),
+        );
+        rounds.windows = merge_windows(rounds.windows.iter().chain(retry.windows.iter()).copied().collect());
+        // the next round's runs record these afresh
+        for k in SIGNOFF_METRICS {
+            crate::run::metric_restore(k, None);
+        }
+        let (origin, mc) = mc_stage(&nl, &lib, &pl, &rt, &schem, cli)?;
+        prep = Some(McPrep {
+            nl: nl.clone(),
+            celllib: lib.clone(),
+            placement: pl.clone(),
+            routing: rt.clone(),
+            origin,
+            mc,
+            schem: schem.clone(),
+        });
+    }
 }
 
 /// Clock high time and input delay from the min-delay (hold) analysis, plus
@@ -328,6 +477,10 @@ pub(crate) struct BurnPlan {
     windows: Vec<(u64, u64)>,
     /// the hot window's workload score (torch-cycles over the safe bound, slots)
     hot: Option<(u64, u64)>,
+    /// its first cycle
+    hot_at: Option<u64>,
+    /// windows of earlier sign-off rounds are merged in (`after`)
+    kept: bool,
 }
 
 impl BurnPlan {
@@ -356,7 +509,33 @@ impl BurnPlan {
                 hot = Some(score);
             }
         }
-        Ok(Self { mode, backend, windows, hot })
+        // diag.burn_cycles: explicit windows (diagnosis of one stretch)
+        if let Some(spec) = crate::config::get().diag.burn_cycles.as_deref().filter(|_| mode == BurnMode::Window) {
+            windows.clear();
+            for part in spec.split(',') {
+                let (a, b) = part.trim().split_once('-').with_context(|| format!("diag.burn_cycles '{}': expected a-b", part))?;
+                let (a, b): (u64, u64) = (a.trim().parse()?, b.trim().parse()?);
+                anyhow::ensure!(
+                    a < b && windows.last().map_or(true, |l: &(u64, u64)| l.1 <= a),
+                    "diag.burn_cycles '{}': windows must be ascending and disjoint",
+                    spec
+                );
+                windows.push((a, b));
+            }
+            hot = None;
+        }
+        let hot_at = windows.get(1).map(|w: &(u64, u64)| w.0).filter(|_| hot.is_some());
+        Ok(Self { mode, backend, windows, hot, hot_at, kept: false })
+    }
+
+    /// Measure the windows of the earlier sign-off rounds too (`signoff_rounds`).
+    pub fn after(mut self, rounds: &BurnRounds) -> Self {
+        if !rounds.windows.is_empty() {
+            self.hot_at = self.windows.get(1).map(|w| w.0).filter(|_| self.hot.is_some());
+            self.windows = merge_windows(self.windows.iter().chain(rounds.windows.iter()).copied().collect());
+            self.kept = true;
+        }
+        self
     }
 
     /// Whether the workload profile is needed (to place the hot window).
@@ -369,8 +548,12 @@ impl BurnPlan {
     }
 
     /// The engine for `run`: the burnout run gets its interpreted windows.
-    pub fn engine(&self, run: &Run, mc: sim::mc::McSim) -> Result<Engine> {
+    pub fn engine(&self, run: &Run, mut mc: sim::mc::McSim, cx: &Cx) -> Result<Engine> {
         use crate::config::BurnMode;
+        if run.burn {
+            mc.burn.probe = burn_probe(cx)?.into_iter().map(|(p, _)| (p, u8::MAX)).collect();
+            mc.burn.limit = crate::config::get().signoff.burnout.limit as usize;
+        }
         if !run.burn || self.backend == Backend::Interp {
             return Engine::new(mc, self.backend);
         }
@@ -389,7 +572,7 @@ impl BurnPlan {
 
     /// VAN.BURN.2 verdict after the burnout run: prints the measurement,
     /// records `burnouts` and `burnout_window`, fails sign-off on a burnout.
-    pub fn verdict(&self, run: &Run, eng: &Engine) -> Result<()> {
+    pub fn verdict(&self, run: &Run, eng: &Engine, cx: &Cx) -> Result<()> {
         use crate::config::BurnMode;
         if !run.burn {
             return Ok(());
@@ -412,7 +595,10 @@ impl BurnPlan {
         let desc = wins
             .iter()
             .enumerate()
-            .map(|(i, w)| format!("{}-{}{}", w.0, w.1.saturating_sub(1), if i == 1 { " (hot)" } else { "" }))
+            .map(|(i, w)| {
+                let hot = if self.kept { self.hot_at == Some(w.0) } else { i == 1 };
+                format!("{}-{}{}", w.0, w.1.saturating_sub(1), if hot { " (hot)" } else { "" })
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let tag = format!(
@@ -429,6 +615,7 @@ impl BurnPlan {
         );
         let mon = &eng.mc.burn;
         println!("{}", mon.line(&tag));
+        burn_hot_report(mon, cx)?;
         if mode == BurnMode::Window && measured < cycles {
             println!("VAN.BURN.2: {} of {} cycles measured (signoff.burnout: full measures all)", measured, cycles);
         }
@@ -451,10 +638,171 @@ impl BurnPlan {
             }),
         );
         if mon.burnouts > 0 {
-            anyhow::bail!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mon.burnouts);
+            // the torches at the limit, for the repair (`signoff_rounds`); the error reads as before
+            let mut torches: Vec<(celllib::Pos3, usize)> = mon
+                .hot
+                .iter()
+                .filter(|(_, h)| h.0 >= mon.limit())
+                .map(|(w, h)| (world_to_route(*w, cx.origin), h.0))
+                .collect();
+            torches.sort_by_key(|(p, n)| (std::cmp::Reverse(*n), p.x, p.y, p.z));
+            return Err(sim::burn_repair::BurnRetry { torches, burnouts: mon.burnouts, windows: wins }.into());
         }
         Ok(())
     }
+}
+
+/// Route coordinates of a block of the sign-off world.
+fn world_to_route(p: (i32, i32, i32), origin: celllib::Pos3) -> celllib::Pos3 {
+    let o = sim::mc::PASTE_ORIGIN;
+    celllib::Pos3::new(p.0 - o.0 + origin.x, p.1 - o.1 + origin.y, p.2 - o.2 + origin.z)
+}
+
+fn route_to_world(p: celllib::Pos3, origin: celllib::Pos3) -> (i32, i32, i32) {
+    let o = sim::mc::PASTE_ORIGIN;
+    (p.x - origin.x + o.0, p.y - origin.y + o.1, p.z - origin.z + o.2)
+}
+
+/// The cell (netlist index) with a block at route position `p`, and that block.
+fn cell_block_at<'a>(cx: &'a Cx, p: celllib::Pos3) -> Option<(usize, &'a celllib::BlockPlacement)> {
+    cx.nl.cells.iter().enumerate().find_map(|(i, c)| {
+        let def = cx.lib.get(&c.cell_type)?;
+        let o = *cx.pl.cell_positions.get(&c.id)?;
+        let r = celllib::Pos3::new(p.x - o.x, p.y - o.y, p.z - o.z);
+        if r.x < 0 || r.z < 0 || r.x >= def.width || r.z >= def.depth {
+            return None;
+        }
+        def.blocks.iter().find(|b| b.pos == r).map(|b| (i, b))
+    })
+}
+
+fn short_block(b: &str) -> &str {
+    let b = b.strip_prefix("minecraft:").unwrap_or(b);
+    b.split('[').next().unwrap_or(b)
+}
+
+/// `diag.burn_probe`: the redstone components (world position, label) of the
+/// cells holding the given route positions; a position outside every cell is
+/// traced alone.
+fn burn_probe(cx: &Cx) -> Result<Vec<((i32, i32, i32), String)>> {
+    let Some(spec) = crate::config::get().diag.burn_probe.clone() else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for part in spec.split(';') {
+        let v: Vec<i32> = part
+            .split(',')
+            .map(|x| x.trim().parse())
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("diag.burn_probe '{}'", part))?;
+        anyhow::ensure!(v.len() == 3, "diag.burn_probe '{}': expected x,y,z", part);
+        let p = celllib::Pos3::new(v[0], v[1], v[2]);
+        match cell_block_at(cx, p) {
+            Some((i, _)) => {
+                let c = &cx.nl.cells[i];
+                let def = cx.lib.get(&c.cell_type).unwrap();
+                let o = cx.pl.cell_positions[&c.id];
+                for b in &def.blocks {
+                    let n = short_block(&b.block);
+                    if !(n.contains("wire") || n.contains("torch") || n.contains("repeater") || n.contains("comparator")) {
+                        continue;
+                    }
+                    let pin = def.ports.iter().find(|q| q.position == b.pos).map_or(String::new(), |q| format!(" pin {}", q.name));
+                    out.push((
+                        route_to_world(celllib::Pos3::new(o.x + b.pos.x, o.y + b.pos.y, o.z + b.pos.z), cx.origin),
+                        format!("c{} {} ({},{},{}){}", c.id, n.replace("redstone_", ""), b.pos.x, b.pos.y, b.pos.z, pin),
+                    ));
+                }
+            }
+            None => out.push((route_to_world(p, cx.origin), format!("({},{},{})", p.x, p.y, p.z))),
+        }
+    }
+    Ok(out)
+}
+
+/// VAN.BURN.2 detail: the torches with the most turn-offs in a window (which
+/// cell, which torch, when), and the `diag.burn_probe` trace around them.
+fn burn_hot_report(mon: &sim::burnout::TorchMonitor, cx: &Cx) -> Result<()> {
+    if mon.hot.is_empty() {
+        return Ok(());
+    }
+    let mut hist = std::collections::BTreeMap::new();
+    for (n, _) in mon.hot.values() {
+        *hist.entry(*n).or_insert(0usize) += 1;
+    }
+    println!(
+        "VAN.BURN.2 torches by most turn-offs in 30 rt: {}",
+        hist.iter().rev().map(|(n, k)| format!("{}: {}", n, k)).collect::<Vec<_>>().join(", ")
+    );
+    let mut hot: Vec<_> = mon.hot.iter().collect();
+    hot.sort_by_key(|(p, (n, t))| (std::cmp::Reverse(*n), t[0], **p));
+    for (w, (n, times)) in hot.iter().take(12) {
+        let p = world_to_route(**w, cx.origin);
+        let what = match cell_block_at(cx, p) {
+            Some((i, b)) => {
+                let c = &cx.nl.cells[i];
+                let nets: Vec<String> = cx
+                    .lib
+                    .get(&c.cell_type)
+                    .map(|d| d.ports.as_slice())
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(|q| Some(format!("{}={}", q.name, c.connections.get(&q.name)?.first()?)))
+                    .collect();
+                format!(
+                    "cell {} {} torch ({},{},{}) at {:?}, nets {}",
+                    c.id,
+                    c.cell_type,
+                    b.pos.x,
+                    b.pos.y,
+                    b.pos.z,
+                    cx.pl.cell_positions[&c.id],
+                    nets.join(" ")
+                )
+            }
+            None => "not in a cell".to_string(),
+        };
+        println!("  {} turn-offs at rt {:?}: route ({},{},{}) {}", n, times, p.x, p.y, p.z, what);
+    }
+    // the probe trace: every change from 40 rt before to 4 rt after a hot window of a probed torch
+    if mon.probe.is_empty() {
+        return Ok(());
+    }
+    let labels = burn_probe(cx)?;
+    let probed: std::collections::HashSet<(i32, i32, i32)> = mon.probe.iter().map(|x| x.0).collect();
+    let mut spans: Vec<(u64, u64)> = hot
+        .iter()
+        .filter(|(w, _)| probed.contains(w))
+        .map(|(_, (_, t))| (t[0].saturating_sub(40), t[t.len() - 1] + 4))
+        .collect();
+    spans.sort();
+    spans.truncate(6);
+    println!(
+        "diag.burn_probe: {} blocks, {} level changes; trace of {} hot windows",
+        mon.probe.len(),
+        mon.probe_log.len(),
+        spans.len()
+    );
+    for (i, (_, l)) in labels.iter().enumerate() {
+        println!("  [{}] {}", i, l);
+    }
+    for (a, b) in spans {
+        println!("  window rt {}..{}", a, b);
+        let mut cur: Option<u64> = None;
+        let mut line = String::new();
+        for &(t, i, lv) in mon.probe_log.iter().filter(|e| e.0 >= a && e.0 <= b) {
+            if cur != Some(t) {
+                if !line.is_empty() {
+                    println!("{}", line);
+                }
+                line = format!("    rt {}:", t);
+                cur = Some(t);
+            }
+            line += &format!(" [{}]={}", i, lv);
+        }
+        if !line.is_empty() {
+            println!("{}", line);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> Result<()> {
@@ -815,6 +1163,7 @@ macro_rules! with_port {
     }};
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_wb_mc(
     a: &CpuMcArgs,
     prep: McPrep,
@@ -822,6 +1171,7 @@ fn run_wb_mc(
     hex: &Path,
     plan: &ClockPlan,
     apply: u32,
+    rounds: &BurnRounds,
 ) -> Result<()> {
     use sim::wishbone_harness as wb;
     let exp = a.wb_expect.as_ref().ok_or_else(|| anyhow::anyhow!("--wb-program needs --wb-expect"))?;
@@ -840,12 +1190,12 @@ fn run_wb_mc(
     } else {
         None
     };
-    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?;
+    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?.after(rounds);
     drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let ok = drive_runs(plan, apply, &mut worlds, |run, mc| {
-        let mut eng = bp.engine(run, mc)?;
+        let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1, plan.port_lead)?;
@@ -876,7 +1226,7 @@ fn run_wb_mc(
                 None => println!("gate-level compare: all {} cycles match", gt.len()),
             }
         }
-        bp.verdict(run, &eng)?;
+        bp.verdict(run, &eng, &cx)?;
         Ok(report.pass() && same && ls_ok)
     })?;
     if ok {
@@ -1029,6 +1379,11 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
 
 pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     let prep = prepare_mc(&a.netlist, cli)?;
+    signoff_rounds(prep, cli, |prep, rounds| cpu_mc_signoff(a, prep, rounds))
+}
+
+/// One sign-off of sim-cpu-mc's prepared design.
+fn cpu_mc_signoff(a: &CpuMcArgs, prep: McPrep, rounds: &BurnRounds) -> Result<()> {
     let mut st = clocked::sta(
         &prep.nl,
         &prep.celllib,
@@ -1065,11 +1420,11 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     cp.metrics();
     burn_check(&prep.nl, &prep.celllib, &prep.placement, &prep.routing, cp.period, cp.high(cp.period), apply)?;
     if let Some(hex) = &a.wb_program {
-        return run_wb_mc(a, prep, &hold, hex, &cp, apply);
+        return run_wb_mc(a, prep, &hold, hex, &cp, apply, rounds);
     }
     let progs = a.prog.load()?;
     if !progs.is_empty() {
-        return run_cpu_programs(a, prep, &cp, apply, &hold, &progs);
+        return run_cpu_programs(a, prep, &cp, apply, &hold, &progs, rounds);
     }
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
@@ -1082,12 +1437,12 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
     } else {
         None
     };
-    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?;
+    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?.after(rounds);
     drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
-        let mut eng = bp.engine(run, mc)?;
+        let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1, cp.port_lead)?;
@@ -1123,7 +1478,7 @@ pub fn run_sim_cpu_mc(a: &CpuMcArgs, cli: &Cli) -> Result<()> {
                 None => println!("gate-level compare: all {} cycles match", n),
             }
         }
-        bp.verdict(run, &eng)?;
+        bp.verdict(run, &eng, &cx)?;
         Ok(report.pass() && same && ls_ok)
     })?;
     if ok {
@@ -1172,6 +1527,7 @@ fn break_positions(
 /// the bus trace (and with --lockstep the state at speed, every pin slow)
 /// must equal gate level. `--sweep-rt` replaces the sign-off runs by
 /// at-speed runs at the given periods.
+#[allow(clippy::too_many_arguments)]
 fn run_cpu_programs(
     a: &CpuMcArgs,
     prep: McPrep,
@@ -1179,6 +1535,7 @@ fn run_cpu_programs(
     apply: u32,
     hold: &sim::hold::HoldReport,
     progs: &[sim::cpu_program::Program],
+    rounds: &BurnRounds,
 ) -> Result<()> {
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold };
@@ -1191,7 +1548,7 @@ fn run_cpu_programs(
     } else {
         None
     };
-    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?;
+    let bp = BurnPlan::new(&a.clk, dynb.as_ref())?.after(rounds);
     drop(dynb);
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
     let swept;
@@ -1211,7 +1568,7 @@ fn run_cpu_programs(
         &swept
     };
     let ok_all = drive_runs(cp, apply, &mut worlds, |run, mc| {
-        let mut eng = bp.engine(run, mc)?;
+        let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
         let mut port = clocked::McCpuPort::new(&mut eng, cfg, apply, 1, cp.port_lead)?;
@@ -1260,7 +1617,7 @@ fn run_cpu_programs(
             progs.len(),
             if ok { "OK" } else { "FAIL" }
         );
-        bp.verdict(run, &eng)?;
+        bp.verdict(run, &eng, &cx)?;
         Ok(ok)
     })?;
     if ok_all {

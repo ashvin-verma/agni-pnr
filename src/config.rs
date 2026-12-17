@@ -109,6 +109,21 @@ section!(
         /// gpl macro placement with >= 2 tier macros: push (default) or sa
         /// (legalize + anneal, docs/macro_placement.md); `flow`
         macro_place: GplMacroPlace = GplMacroPlace::Push,
+        /// gpl `--wall-w` (`flow`): weight of the macro-wall term, 0 = off. A macro body
+        /// inside the stack (`macros.stack`) is a wall in its layer; with a weight, gpl
+        /// counts the detour of every connection that has to leave a body's footprint
+        /// to change layer as wire (1 = block for block), in the objective and in
+        /// placement STA (docs/routing_3d.md section 5.7)
+        /// on by default since 2026-12-10: it only acts with 3+ layers and a body inside
+        wall_weight: f64 = 1.0,
+        /// gpl `--starts` (`flow`): placements made at once in one batch on the GPU, start r
+        /// seeded seed + 1000 r; the one with the best placement STA period is routed. 1 = off
+        /// (docs/gpl.md)
+        starts: u32 = 1,
+        /// gpl `--restarts` (`flow`): warm restarts after convergence (back to the best state,
+        /// density weight lowered, step annealed by a cosine; the best state by placement STA
+        /// period is kept). 0 = off (docs/gpl.md)
+        restarts: u32 = 0,
         /// extra gpl.py arguments (`flow`)
         gpl_args: Vec<String> = Vec::new(),
         /// reuse a saved positions.json instead of running the placer (`flow`)
@@ -134,6 +149,10 @@ section!(
         port_pitch: i32 = 4,
         /// --max-chunks-x / --max-chunks-z (`flow`)
         max_chunks: Option<i32> = None,
+        /// denser rows (docs/routing_3d.md section 5.6): every standard-cell row is as deep
+        /// as its own depth class (cell depth + spacing_z) instead of the deepest cell of the
+        /// design; the die, gpl's cell mass and the legalizer follow. Off = one row pitch
+        row_classes: bool = false,
     }
 );
 
@@ -149,6 +168,11 @@ section!(Macros {
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)
     stack: MacroStack = MacroStack::Auto,
+    /// `stack: auto` thresholds: a macro moves inside only if that makes the die this
+    /// much smaller (fraction), and none moves unless the die ends `stack_min_gain`
+    /// smaller (docs/routing_3d.md section 5.5)
+    stack_step_gain: f64 = 0.02,
+    stack_min_gain: f64 = 0.10,
 });
 
 section!(
@@ -190,6 +214,7 @@ section!(
         full_state: FullState = FullState::default(),
         cap: Cap = Cap::default(),
         tube: Tube = Tube::default(),
+        strip: Strip = Strip::default(),
         timing_route: TimingRoute = TimingRoute::default(),
         negotiation: Negotiation = Negotiation::default(),
         repair: Repair = Repair::default(),
@@ -227,6 +252,20 @@ section!(Tube {
     min_dist: i64 = 96,
     tile: i64 = 8,
     dilate: i64 = 1,
+});
+
+section!(Strip {
+    /// search cost per wire cell for through traffic in the port strip (the rows north of
+    /// the first cell row, where every pad and the first row's input pins are reached
+    /// from), from the hard pass on; 0 = off (docs/port_strip.md)
+    cost: u32 = 0,
+    /// a connection uses the strip free of that cost within this many columns of its two ends
+    reach: i32 = 16,
+    /// strip evacuation: when sink repair leaves a pad or a first-row pin unrouted, every
+    /// branch with through traffic in the strip is ripped, the strip gets this cost and
+    /// the sinks are routed again, then the repair tiers run once more; kept only if
+    /// fewer sinks are left. 0 = off. A design the tiers close is not touched.
+    repair_cost: u32 = 4,
 });
 
 section!(TimingRoute {
@@ -441,11 +480,19 @@ pub struct Burnout {
     /// split `window` in two: half from reset, half at the most toggle-heavy
     /// stretch (VAN.BURN.1 workload)
     pub hot: bool,
+    /// measured-burnout repair (docs/vanilla_compat.md section 3.2): when the
+    /// measurement finds a burnout, the nets into the burning torch's cell get a
+    /// glitch filter (a routed repeater at delay 4) and sign-off runs again,
+    /// at most this many times; 0 = a measured burnout fails at once
+    pub repair: u32,
+    /// turn-offs of one torch within 30 rt that count as a burnout: 8 is
+    /// vanilla's rule; 7 or less keeps a reserve (and repairs down to it)
+    pub limit: u32,
 }
 
 impl Default for Burnout {
     fn default() -> Self {
-        Self { mode: BurnMode::Window, window: 200, hot: true }
+        Self { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 }
     }
 }
 
@@ -455,12 +502,14 @@ struct BurnoutKeys {
     mode: BurnMode,
     window: u32,
     hot: bool,
+    repair: u32,
+    limit: u32,
 }
 
 impl Default for BurnoutKeys {
     fn default() -> Self {
         let d = Burnout::default();
-        Self { mode: d.mode, window: d.window, hot: d.hot }
+        Self { mode: d.mode, window: d.window, hot: d.hot, repair: d.repair, limit: d.limit }
     }
 }
 
@@ -475,7 +524,7 @@ impl From<BurnoutRepr> for Burnout {
     fn from(r: BurnoutRepr) -> Self {
         match r {
             BurnoutRepr::Mode(mode) => Self { mode, ..Self::default() },
-            BurnoutRepr::Keys(k) => Self { mode: k.mode, window: k.window, hot: k.hot },
+            BurnoutRepr::Keys(k) => Self { mode: k.mode, window: k.window, hot: k.hot, repair: k.repair, limit: k.limit },
         }
     }
 }
@@ -528,8 +577,23 @@ section!(
         /// route-only stacking audit at the hard-pass end and every accepted
         /// sink repair. AGNI_STACK_AUDIT
         stack_audit: bool = false,
+        /// after routing, print what the macro bodies inside the stack cost: connections
+        /// forced round a body, their wire and repeater delay, and the period without them
+        /// (`sim::walls`, docs/routing_3d.md section 5.6)
+        wall_report: bool = false,
         /// AGNI_MC_PULSE
         mc_pulse: bool = false,
+        /// sink-repair checkpoint, to iterate on what follows the repair tiers: if the file
+    /// exists, the state after the tiers is loaded from it and they are skipped; if not,
+    /// it is written when the tiers end with failed sinks (same fingerprint as `ckpt_save`)
+    repair_ckpt: Option<String> = None,
+    /// VAN.BURN.2 windows given explicitly, in cycles: "a-b,c-d" = [a, b) and [c, d)
+        /// on the interpreted engine instead of the `signoff.burnout` windows
+        burn_cycles: Option<String> = None,
+        /// "x,y,z[;x,y,z...]" (route coordinates): every redstone component of the
+        /// cells holding these blocks is traced through the interpreted windows and
+        /// printed around the hottest torch windows (VAN.BURN.2 diagnosis)
+        burn_probe: Option<String> = None,
         /// stop the process right after the clock/reset trees are built (route.clock_tree
         /// experiments: drop statistics without the rest of the flow)
         tree_only: bool = false,
@@ -881,12 +945,32 @@ impl Config {
         if !(1..=8).contains(&self.place.layers) {
             bail!("place.layers = {}: 1 to 8", self.place.layers);
         }
+        if !(1..=64).contains(&self.place.starts) {
+            bail!("place.starts = {}: 1 to 64", self.place.starts);
+        }
+        if self.place.restarts > 16 {
+            bail!("place.restarts = {}: 0 to 16", self.place.restarts);
+        }
+        if (self.place.starts > 1 || self.place.restarts > 0) && self.place.macro_place == GplMacroPlace::Sa {
+            bail!("place.macro_place: sa places one placement: not with place.starts > 1 or place.restarts > 0");
+        }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {
             bail!("place.target_util = {}: expected 0 (old rule) or a fraction in (0, 1]", self.place.target_util);
         }
         if !(self.place.macro_pack > 0.0 && self.place.macro_pack <= 1.0) {
             bail!("place.macro_pack = {}: expected a fraction in (0, 1]", self.place.macro_pack);
+        }
+        if !(2..=8).contains(&self.signoff.burnout.limit) {
+            bail!("signoff.burnout.limit = {}: 2 to 8 (vanilla burns a torch at 8 turn-offs in 30 rt)", self.signoff.burnout.limit);
+        }
+        if !(self.place.wall_weight >= 0.0) {
+            bail!("place.wall_weight = {}: expected 0 (off) or a positive weight", self.place.wall_weight);
+        }
+        for (k, v) in [("stack_step_gain", self.macros.stack_step_gain), ("stack_min_gain", self.macros.stack_min_gain)] {
+            if !(0.0..1.0).contains(&v) {
+                bail!("macros.{} = {}: expected a fraction in [0, 1)", k, v);
+            }
         }
         if self.signoff.burnout.mode == BurnMode::Window && self.signoff.burnout.window == 0 {
             bail!("signoff.burnout.window = 0: use signoff.burnout: off to skip the measurement");
@@ -928,6 +1012,9 @@ impl Config {
         }
         if self.diag.ckpt_load.is_some() {
             w.push("diag.ckpt_load: the hard pass is resumed from a checkpoint".into());
+        }
+        if self.diag.burn_cycles.is_some() {
+            w.push("diag.burn_cycles: torch burnout (VAN.BURN.2) is measured over the given cycles only".into());
         }
         if self.place.init.is_some() && self.place.seed != Place::default().seed {
             w.push("place.init is set: place.seed is ignored".into());
@@ -1088,7 +1175,7 @@ mod tests {
         let fv = resolve(&[], &["signoff.engine=mchprs-fork-vanilla".into()], &env_of(&[])).unwrap().cfg;
         assert!(fv.signoff.vanilla_parity() && fv.signoff.engine.backend().unwrap() == "redpiler");
         // torch burnout: window of 200 cycles by default; the scalar form sets the mode
-        assert_eq!(d0().signoff.burnout, Burnout { mode: BurnMode::Window, window: 200, hot: true });
+        assert_eq!(d0().signoff.burnout, Burnout { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 });
         let b = |sets: &[&str]| {
             let s: Vec<String> = sets.iter().map(|x| x.to_string()).collect();
             resolve(&[], &s, &env_of(&[])).map(|r| r.cfg.signoff.burnout)
@@ -1097,6 +1184,9 @@ mod tests {
         assert_eq!(b(&["signoff.burnout=off"]).unwrap().window, 200);
         let w = b(&["signoff.burnout.window=50", "signoff.burnout.hot=false"]).unwrap();
         assert_eq!((w.mode, w.window, w.hot), (BurnMode::Window, 50, false));
+        assert_eq!(b(&["signoff.burnout.repair=0"]).unwrap().repair, 0);
+        assert_eq!(b(&["signoff.burnout.limit=7"]).unwrap().limit, 7);
+        assert!(b(&["signoff.burnout.limit=9"]).is_err() && b(&["signoff.burnout.limit=1"]).is_err());
         assert!(b(&["signoff.burnout=sometimes"]).is_err());
         assert!(b(&["signoff.burnout.window=0"]).is_err());
         let y = std::env::temp_dir().join("agni_cfg_burn.yaml");

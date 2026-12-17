@@ -713,6 +713,9 @@ fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
         println!("VIOLATIONS: {}", routing.violations.len());
     }
     maybe_drc(&nl, &placement, &routing, cli);
+    if config::get().diag.wall_report {
+        sim::walls::report(&nl, &celllib::CellLibrary::for_netlist(&nl), &placement, &routing, 10);
+    }
     clocked_cmds::hold_signoff(&nl, &placement, &routing)
 }
 

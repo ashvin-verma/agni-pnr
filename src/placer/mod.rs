@@ -188,6 +188,49 @@ fn target_util() -> Option<f64> {
 // (`effective_area`): the footprints with spacing fill at most this share.
 // Config key `place.macro_pack` (0.5, was AGNI_MACRO_PACK; docs/macro_placement.md).
 
+/// `place.row_classes`: rows as deep as their own cells (docs/routing_3d.md
+/// section 5.6) instead of one pitch from the deepest standard cell.
+pub(crate) fn row_classes() -> bool {
+    crate::config::get().place.row_classes
+}
+
+/// Row depth classes for `place.row_classes`, ascending: one per distinct
+/// standard-cell depth, except that a depth one block under a class joins it
+/// (7 and 8 share rows of 8: a class of its own would cost more in row
+/// displacement than the block saves).
+fn depth_classes(depths: impl Iterator<Item = i32>) -> Vec<i32> {
+    let mut d: Vec<i32> = depths.collect();
+    d.sort_unstable();
+    d.dedup();
+    let mut out: Vec<i32> = Vec::new();
+    for &x in d.iter().rev() {
+        if out.last().map_or(true, |&c| c - x > 1) {
+            out.push(x);
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// The class of a cell depth: the shallowest class that holds it.
+fn class_depth(classes: &[i32], depth: i32) -> i32 {
+    classes.iter().copied().find(|&c| c >= depth).unwrap_or(depth)
+}
+
+/// Depth classes of the netlist's standard cells (empty without `place.row_classes`).
+fn netlist_depth_classes(netlist: &Netlist, celllib: &CellLibrary) -> Vec<i32> {
+    if !row_classes() {
+        return Vec::new();
+    }
+    depth_classes(
+        netlist
+            .cells
+            .iter()
+            .filter(|c| !celllib.macros.contains_key(&c.cell_type))
+            .map(|c| cell_def_for(celllib, &c.cell_type).depth),
+    )
+}
+
 /// Row pitch of the standard cells (macros span many rows).
 fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
     let max_depth = netlist
@@ -203,11 +246,14 @@ fn std_row_pitch(netlist: &Netlist, celllib: &CellLibrary, sz: i32) -> i32 {
 /// `macros.stack: auto` wants a real gain, because a body inside the stack is
 /// a wall in its layer (routes between the cells over it and under it go
 /// round it): a macro moves inside only for a die this much smaller, and none
-/// moves unless the die ends `STACK_MIN_GAIN` smaller. pico_soc_rf at 4 layers
+/// moves unless the die ends `macros.stack_min_gain` smaller. pico_soc_rf at 4 layers
 /// with one of its two macros inside for a 0.7% smaller die: period 347-412 rt
 /// on three seeds against 335-350 with none inside.
-const STACK_STEP_GAIN: f64 = 0.02;
-const STACK_MIN_GAIN: f64 = 0.10;
+/// Config keys `macros.stack_step_gain` (0.02) and `macros.stack_min_gain` (0.10).
+fn stack_gains() -> (f64, f64) {
+    let m = &crate::config::get().macros;
+    (m.stack_step_gain, m.stack_min_gain)
+}
 
 /// Macros in the stack (docs/routing_3d.md, `macros.stack`): the pin layer of
 /// every macro cell. Layer 0 = today's tier macro, body under the stack. A
@@ -219,8 +265,8 @@ const STACK_MIN_GAIN: f64 = 0.10;
 ///
 /// Two planes, each with disjoint footprints at `place.macro_pack`: the macros
 /// under the stack and the macros inside it. `auto` moves a macro inside (the
-/// largest first) while that makes the die smaller (`STACK_STEP_GAIN`,
-/// `STACK_MIN_GAIN`): under the stack a body is free but floors the die at
+/// largest first) while that makes the die smaller (`macros.stack_step_gain`,
+/// `macros.stack_min_gain`): under the stack a body is free but floors the die at
 /// footprints / macro_pack; inside it costs its footprint of one layer. Needs
 /// 3 layers, tier macros and the utilisation die.
 pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> HashMap<CellId, u8> {
@@ -268,18 +314,19 @@ pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) 
         if macros.len() < 2 {
             return layer;
         }
+        let (step_gain, min_gain) = stack_gains();
         let all_under = die(&inside);
         let mut best = all_under;
         for k in 0..macros.len() {
             inside[k] = true;
             let d = die(&inside);
-            if d <= best * (1.0 - STACK_STEP_GAIN) {
+            if d <= best * (1.0 - step_gain) {
                 best = d;
             } else {
                 inside[k] = false;
             }
         }
-        if best > all_under * (1.0 - STACK_MIN_GAIN) {
+        if best > all_under * (1.0 - min_gain) {
             return layer;
         }
     }
@@ -328,6 +375,8 @@ fn stacked_macro_area(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32
 /// flat macro its body plus spacing, a tier macro only its riser strips.
 fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i64 {
     let pitch = i64::from(std_row_pitch(netlist, celllib, sz));
+    // place.row_classes: a cell takes a row of its own depth class
+    let classes = netlist_depth_classes(netlist, celllib);
     netlist
         .cells
         .iter()
@@ -340,6 +389,9 @@ fn padded_mass(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) -> i6
                     .map(|r| i64::from(r[2] - r[0] + 1 + sx) * i64::from(r[3] - r[1] + 1 + sz))
                     .sum(),
                 Some(_) => i64::from(def.width + sx) * i64::from(def.depth + sz),
+                None if !classes.is_empty() => {
+                    i64::from(def.width + sx) * i64::from(class_depth(&classes, def.depth) + sz)
+                }
                 None => i64::from(def.width + sx) * pitch,
             }
         })

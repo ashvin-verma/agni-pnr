@@ -197,6 +197,16 @@ fn gpl(c: &config::Config, netlist: &str, dir: &Path, cli: &Cli) -> Result<PathB
     if c.place.macro_place != config::GplMacroPlace::Push {
         cmd.arg("--macro-place").arg(c.place.macro_place.as_str());
     }
+    if c.place.wall_weight > 0.0 {
+        // macro bodies inside the stack as walls (off: gpl's default path, untouched)
+        cmd.arg("--wall-w").arg(c.place.wall_weight.to_string());
+    }
+    if c.place.starts > 1 {
+        cmd.arg("--starts").arg(c.place.starts.to_string());
+    }
+    if c.place.restarts > 0 {
+        cmd.arg("--restarts").arg(c.place.restarts.to_string());
+    }
     if c.route.clock_tree == config::ClockTree::Htree && c.route.tree.gpl_uniform_clock {
         // a balanced clock tree arrives at every flop at the same time
         cmd.arg("--clock-model").arg("uniform");
@@ -216,6 +226,14 @@ fn gpl(c: &config::Config, netlist: &str, dir: &Path, cli: &Cli) -> Result<PathB
     run::metric("gpl_s", (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0);
     if !st.success() {
         bail!("gpl failed ({}), see {}", st, dir.join("gpl.log").display());
+    }
+    // gpl's own numbers for the placement it wrote (docs/gpl.md: placement STA against the routed period)
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&pos)?) {
+        for (key, metric) in [("placement_sta", "gpl_sta"), ("hpwl_continuous", "gpl_hpwl")] {
+            if let Some(x) = v.get(key).and_then(|x| x.as_f64()) {
+                run::metric(metric, x.round());
+            }
+        }
     }
     Ok(pos)
 }

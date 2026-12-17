@@ -819,7 +819,27 @@ impl StaReport {
 
 /// Per net: repeater delay from the driver pin to every routed cell.
 pub fn net_cell_arrivals(rt: &RoutingResult) -> HashMap<NetId, HashMap<Pos3, i32>> {
-    let rep: HashMap<Pos3, i32> = rt.repeaters.iter().map(|r| (r.pos, r.delay as i32)).collect();
+    arrivals(rt, false)
+}
+
+/// The same at the latest (setup, settling). A glitch filter
+/// (`RoutingResult::filters`, `sim::burn_repair`) at delay D answers the last
+/// edge of a glitch train up to 2D - 1 rt after it: a glitch that rose 1 rt
+/// before the final fall is first stretched to D rt. Without filters this is
+/// `net_cell_arrivals`.
+pub fn net_cell_arrivals_late(rt: &RoutingResult) -> HashMap<NetId, HashMap<Pos3, i32>> {
+    arrivals(rt, true)
+}
+
+fn arrivals(rt: &RoutingResult, late: bool) -> HashMap<NetId, HashMap<Pos3, i32>> {
+    let rep: HashMap<Pos3, i32> = rt
+        .repeaters
+        .iter()
+        .map(|r| {
+            let d = r.delay as i32;
+            (r.pos, if late && rt.filters.contains(&r.pos) { 2 * d - 1 } else { d })
+        })
+        .collect();
     let mut by_net: HashMap<NetId, Vec<&crate::router::Wire>> = HashMap::new();
     for w in &rt.wires {
         by_net.entry(w.net_id).or_default().push(w);
@@ -863,7 +883,7 @@ pub fn sta(
     rt: &RoutingResult,
     clock: Option<&str>,
 ) -> StaReport {
-    let cell_arr = net_cell_arrivals(rt);
+    let cell_arr = net_cell_arrivals_late(rt);
     let cells: HashMap<u32, &crate::netlist::Cell> = nl.cells.iter().map(|c| (c.id, c)).collect();
     let nets: HashMap<NetId, &crate::netlist::Net> = nl.nets.iter().map(|n| (n.id, n)).collect();
     let pin = |cid: u32, port: &str| -> Option<Pos3> {
