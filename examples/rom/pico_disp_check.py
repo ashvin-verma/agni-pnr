@@ -18,7 +18,9 @@ T + kP + H. Checked:
   (pico_disp.tv) for as long as the vectors and the release last. resetn is flipped at an
   arbitrary tick, so the alignment is found, not assumed (the first or the second edge after
   the lever);
-- reset: when the lever goes off again the display is back at "----" from the fourth edge on.
+- reset: when the lever goes off again the display is back at "----" from the fourth edge on;
+- lamps: when the trace has them (export.output_lamps; sim-world samples them as lamp(<port>)),
+  every lamp is lit exactly when its pad is powered, in every cycle.
 """
 import argparse
 import sys
@@ -86,6 +88,25 @@ def main():
     trap = [k for k in range(n - 1) if pads(k)[col["trap"]] != "0"]
     if trap:
         errors.append(f"trap high in {len(trap)} cycles, first {trap[0]}")
+
+    # lamps (export.output_lamps): what a player sees is what the pads carry
+    lamps = sorted(p[5:-1] for p in ports if p.startswith("lamp("))
+    if lamps:
+        wrong, seen = 0, {}
+        for k in range(n - 1):
+            s = pads(k)
+            for nm in lamps:
+                v = s[col[f"lamp({nm})"]]
+                wrong += v != s[col[nm]]
+                seen.setdefault(nm, set()).add(v)
+        both = sum(1 for nm in lamps if seen[nm] == {"0", "1"})
+        if wrong:
+            errors.append(f"lamps: {wrong} lamp states differ from their pads")
+        missing = [f"seg[{i}]" for i in range(84) if f"seg[{i}]" not in lamps]
+        if missing:
+            errors.append(f"lamps: {len(missing)} segment pads have no lamp, first {missing[0]}")
+        print(f"lamps: {len(lamps)} lamps under the output pads, each lit exactly when its pad is powered in all "
+              f"{n - 1} cycles: {'yes' if not wrong else 'NO'}; {both} seen both lit and dark")
 
     exp = [l.strip() for l in open(a.exp) if l.strip()]
     tv_out, tv_in = [], []

@@ -364,6 +364,8 @@ def cmd_merge(a):
         "const_outputs": dp.get("const_outputs", {}),
         "clock": dict(cp["clock"], pad=sh(pad)),
     }
+    if "lamps" in dp:  # export.output_lamps: the block under each pad
+        ports["lamps"] = {k: sh(v) for k, v in dp["lamps"].items()}
     ports["inputs"]["run"] = cs(cp["inputs"]["run"])
     ports["outputs"][a.clk] = cs(cp["outputs"]["clk"])
     json.dump(ports, open(sidecar(a.out), "w"), indent=1)

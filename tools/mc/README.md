@@ -62,3 +62,26 @@ python tools/mc/clockgen.py merge RUN/X_maze_clocked.vanilla.schem clock.schem -
   (`labels/pico_disp.labels.json` is copied next to the merged schematic).
 - Starting it in the world: `run` on, wait three clock periods, then `resetn` on. After `run` off,
   wait a minute before `run` on again.
+
+## Loading a large design (`loader.py`)
+
+`/function agni:<design>` places every tile in one tick at the player's feet. For a design of a
+hundred tiles and more that stalls the game, and a tile whose chunks are not loaded is not placed.
+`loader.py` writes a loader into a pack that `schem2pack.py` made:
+
+```sh
+python tools/mc/schem2pack.py PACK --jar .../26.4.jar OUT/pico_disp.schem
+python tools/mc/loader.py PACK pico_disp --corner 16 -59 16 --name cpu \
+    --forceload OUT/pico_disp.forceload.mcfunction --view-lamps OUT/pico_disp.ports.json
+```
+
+- `/function agni:cpu` force-loads the design's chunks, waits `--start` ticks (300), then places
+  `--batch` tiles (12) every `--gap` ticks (10) from `cpu_build_0`, `cpu_build_1`, ...; the last
+  batch adds the labels. Everything is placed at fixed world coordinates (`--corner` = where the
+  schematic's minimum corner goes; chunk-aligned x and z), so it works from anywhere, and
+  running `cpu_build_0` again repairs a tile that did not land.
+- `--view-lamps PORTS.json` (a design with `export.output_lamps`): the player is moved north of the
+  lamps, looking south and down at them, to the lowest of a few viewpoints from which every lamp
+  is in plain sight (rays cast through the schematic). `pico_disp`'s digits are laid out for that
+  reader (`examples/rom/pico_disp_pads.py --view north`).
+- `--done TEXT` is said in chat when the last tile is placed (which levers to flip).

@@ -9,7 +9,8 @@
 #             (the design with its clock: the vanilla deliverable) and the traces
 #   CYCLES    clock cycles of the long run (1100: past the RTL vectors)
 #   EPISODES  reset releases of the phase sweep (default: the period, i.e. every phase once)
-#   BIN (agni-pnr binary), PY (python with numpy) from the environment.
+#   BIN (agni-pnr binary), PY (python with numpy), SIDE (auto|north|west: where the generator
+#   comes to the clk pad from, clockgen.py gen --side) from the environment.
 # Run from the repo root through tmp/heavy.sh. Exit 0 = every check passed.
 set -e
 RUN=$1; O=$2; N=${3:-1100}
@@ -22,7 +23,7 @@ E=${4:-$P}
 echo "== $V: period $P rt, high $H rt"
 
 # 1. the generator alone: settle, 60 periods, a stop and a restart, all on the interpreted engine
-$GEN gen --period $P --high $H --design $V -o $O/clock.raw.schem
+$GEN gen --period $P --high $H --design $V --side ${SIDE:-auto} -o $O/clock.raw.schem
 $BIN sim-world --schem $O/clock.raw.schem --settle-out $O/clock.schem --watch clk --interp all \
   --at 7:run=1,$((40 * P + 17)):run=0,$((44 * P)):run=1 --ticks $((60 * P)) --out $O/clock.trace --run-dir $O/run_clock \
   | grep -E "settled|sim-world|BURN"
