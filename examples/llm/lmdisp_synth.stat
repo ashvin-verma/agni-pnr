@@ -1,0 +1,20 @@
+
+12. Printing statistics.
+
+=== lmdisp ===
+
+        +----------Local Count, excluding submodules.
+        | 
+      333 wires
+      971 wire bits
+       15 public wires
+      653 public wire bits
+        5 ports
+      288 port bits
+      600 cells
+       37   $_AND_
+      281   $_DFF_P_
+      280   $_MUX_
+        1   $_NOT_
+        1   $mem_v2
+
