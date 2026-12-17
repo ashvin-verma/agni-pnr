@@ -662,6 +662,17 @@ pub(crate) fn do_pnr(
             run::metric("route_hash", format!("{:016x}", route_hash(netlist, &pl, &rt)));
         }
     }
+    // hold repair on the data wires: the clock high time comes down (docs/hold_pad.md)
+    if config::get().signoff.hold_pad && rt.stats.failed_nets == 0 {
+        if let Some(r) = sim::pad::pad_wires(netlist, &celllib, &pl, &mut rt, config::get().signoff.period.hold_margin_rt) {
+            run::metric("hold_pad_high_before", r.high_before);
+            run::metric("hold_pad_high_after", r.high_after);
+            run::metric("hold_pad_pins", r.pins);
+            run::metric("hold_pad_repeaters", r.repeaters);
+            run::metric("hold_pad_rt", r.added_rt);
+            run::metric("hold_pad_short", r.short);
+        }
+    }
     // pulsed-latch flops: min-delay padding before sign-off and export
     if celllib.dff_pulse && rt.stats.failed_nets == 0 {
         sim::hold::pad_pulse(netlist, &celllib, &pl, &mut rt);
@@ -715,6 +726,10 @@ fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
     maybe_drc(&nl, &placement, &routing, cli);
     if config::get().diag.wall_report {
         sim::walls::report(&nl, &celllib::CellLibrary::for_netlist(&nl), &placement, &routing, 10);
+    }
+    if let Some(path) = &config::get().diag.hold_dump {
+        sim::hold::dump(&nl, &celllib::CellLibrary::for_netlist(&nl), &placement, &routing, path)?;
+        println!("hold problem written to {}", path);
     }
     clocked_cmds::hold_signoff(&nl, &placement, &routing)
 }
