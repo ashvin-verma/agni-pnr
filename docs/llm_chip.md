@@ -12,8 +12,10 @@ symbols the chip writes in MCHPRS are the symbols of a Python integer reference,
 and hold violations, LVS PASS, at speed and every-pin lockstep clean over the whole demo (2,983
 cycles), 0 burnouts, CHECK PASS. 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
 blocks, 10,573 chunks). The clock is 544 rt and a symbol takes 42 clocks = 22,848 rt: **38
-minutes per symbol in a vanilla world (1.6 per hour), 3.6 s in MCHPRS (1,000 per hour)**. The
-demo is the prompt `alice ` and 66 written symbols:
+minutes per symbol in a vanilla world (1.6 per hour), 3.1 s in MCHPRS (1,170 per hour)**. With
+the clock generator of branch `cpu-display` attached, the chip runs the whole demo in MCHPRS
+on two levers and nothing else (section 6.1). The demo is the prompt `alice ` and 66 written
+symbols:
 
     alice of the didn't fell it seemed to her the said have it is a too much
 
@@ -326,17 +328,25 @@ flow stopped after the hard pass (`RUST_LOG=info`, `diag.fail_diag`):
 | row along the die's edge, columns 8 apart, rows 4 apart | 91 |
 | the same with `route.strip.cost: 4` (no through traffic in the port strip) | 64 |
 
-Every one is reported as a sealed pocket, and more room does not cure it. Read in
-`src/router/mod.rs`: the two reverse searches that decide whether a sink can be reached at
-all (`sink_pocket_sealed`, and `guide_path` for connections over 96 blocks, which sink repair
-uses too) start at the sink's **north** neighbour. That is the entry rule of a cell input pin.
-A pinned output pad may be entered from any side (docs/pads.md) and the detailed search does
-so, but a pad whose north side is closed is never handed to it, and a neighbour's wire in the
-lane two blocks north closes it (the cell between them is then next to a foreign wire). Sink
-repair then routes the pad by ripping that wire: 30 of 30 on a two-character cut (82 s), and
-all 217 hard-pass failures of the chip below. It works, and it is where the route time goes.
-A patch that starts those searches from all four sides of a pinned pad, and changes nothing
-for a design without pinned pads, is written and not in this branch (section 8).
+Every one is reported as a sealed pocket, and more room does not cure it. The pads are
+sealed by the lamps routed before them. Between two rows of lamps one wire fits at pad level,
+and a wire in that lane closes it for every other net; a row of seven lamps has two such lanes,
+shared with its neighbours, and five inner lamps. The rest have to come up from the one level underneath, through the same
+lanes. The hard pass routes nets in order of length and never takes a wire back, so the lanes
+go to whoever comes first. The order shows in the failures: of the unit's 642 nets the first
+333 (short, no lamps) all route; of the next groups of 111, 14% and 72% fail; of the last 87,
+95%. Sink repair then routes each sealed pad by ripping the wires in its
+way: 30 of 30 on a two-character cut (82 s), all 217 hard-pass failures of the chip below, at
+about 3 s per sink. It works, and it is where the route time goes.
+
+One suspicion was tested and is wrong. The pocket filter (`sink_pocket_sealed`) and the guide
+search (`guide_path`) in `src/router/mod.rs` start their reverse searches at the sink's north
+neighbour, the entry rule of a cell pin, while a pinned output pad may be entered from any side
+(docs/pads.md). A build that starts them from all four sides of a pinned pad
+(`D:/agni-ops/llm/padfix.patch`, not in this branch) fails 172 nets where the stock binary
+fails 178 on the chip's lamp line, and repairs no faster (47 sinks in 290 s): the pads are
+sealed from every side. What a lamp field needs is an escape order (inner lamps first, as in
+a BGA breakout); more ways into a pad do not help.
 
 ### 4.2 The chip
 
@@ -383,7 +393,8 @@ One symbol is NF + 35 = 42 clocks; the clock is 544 rt, so **one symbol = 22,848
 | where | rt per second | per symbol | symbols per hour | the demo (prompt + 66 symbols, 2,982 clocks = 1.62M rt) |
 |---|---|---|---|---|
 | vanilla, 20 TPS | 10 | 38.1 min | **1.58** | 45 hours |
-| MCHPRS (redpiler; sign-off's lockstep run, machine shared with 8 other jobs) | 6,345 | 3.6 s | **1,000** | 4.3 min |
+| MCHPRS, the chip on its own clock generator (section 6.1; idle machine; 20,000 rt of it interpreted) | 7,425 | 3.1 s | **1,170** | 3.7 min |
+| MCHPRS, sign-off's lockstep run (every pin read every cycle; machine shared with 8 other jobs) | 6,345 | 3.6 s | 1,000 | 4.3 min |
 
 In the demo the prompt's six letters appear 11 clocks apart (CPU stores). The first two
 written symbols are single requests, each followed by a status read that the CPU stores to
@@ -399,26 +410,28 @@ per token) the chip is 87 times faster per token with 16 times the weights.
 
 ## 6. In a vanilla world
 
-`D:/agni-ops/llm/` (outside the repo: a 4.4 MB schematic of 7.7M blocks):
+`D:/agni-ops/llm/` (outside the repo):
 
-| file | |
+| files | |
 |---|---|
-| `signoff/pico_lm.schem`, `signoff/pico_lm.ports.json` | the signed-off run's vanilla export (settled state) and its sidecar: levers `clk` and `resetn`, 334 output pads, 334 lamps |
-| `signoff/pico_lm.labels.json` | names for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`): title, how to start it, one area label over the lamp line. Its text names the clock lever `run` of section 6.1; in this file the clock is the lever `clk`, one on / off per step |
-| `signoff/pico_lm.forceload.mcfunction` | 49 `forceload add` commands, relative to the paste point (the formula of `clockgen.py merge`) |
-| `signoff/metrics.json`, `signoff/flow.log` | the run's QoR and log |
-| `free_l4a/pico_lm.schem` (+ `.ports.json`, `.labels.json`, `.forceload.mcfunction`) | the same chip with its clock generator attached: levers `run` and `resetn`. Written by the run of section 6.1, which has not happened yet |
+| `vanilla/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | **the one to paste**: the signed-off chip with its clock generator attached. 1521 x 57 x 1732 blocks, levers `run` (the clock) and `resetn`, 334 lamps; labels for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`: title, how to start it, one area label over the lamp line); 49 `forceload add` commands for 10,670 chunks |
+| `free_l4a/` | the run that made and proved it (section 6.1): the generator alone (`clock.schem`), its traces, `free.trace` |
+| `signoff/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | the sign-off's own vanilla export, without a generator: the clock is the lever `clk`, one on / off per step |
+| `signoff/metrics.json`, `signoff/flow.log` | the sign-off run's QoR and log |
+
+Coordinates below are those of `vanilla/pico_lm.schem`.
 
 - **Where to stand.** The lamp line is in the north-west of the build: 24 blocks wide (x 257 ..
-  281 of the schematic), 212 long (z 8 .. 220), lamps at y 12 with their pads on top, nothing
-  above them. Stand west of it and face east, or fly over it: the oldest character is at the
+  281), 212 long (z 18 .. 230), lamps at y 12 with their pads on top, nothing above them. Stand west of it and face east, or fly over it: the oldest character is at the
   north end (left), the newest next to the chip (right), the top of a glyph is east (away from
   you). The four layers of the chip rise 44 blocks behind the south end.
-- **Chunks.** 10,573 chunks have to stay loaded (97 x 109): the `.forceload.mcfunction` file.
+- **Levers.** `run` at (63, 25, 1), on the generator in the north-west corner (71 x 2 x 239
+  blocks along the west edge, at the height of the second layer); `resetn` at (49, 25, 238).
+- **Chunks.** 10,670 chunks have to stay loaded: the `.forceload.mcfunction` file.
   Nobody here has run a vanilla server with that many force-loaded chunks of redstone
   (docs/vanilla_compat.md lists it as open); a slow server only slows the clock.
-- **Clock.** Sign-off drives `clk` from a harness: 544 rt per cycle, 146 rt high. In a vanilla
-  world a generator has to do that; section 6.1.
+- **Clock.** Sign-off drives `clk` from a harness: 544 rt per cycle, 146 rt high. In a world
+  the generator does that; section 6.1.
 - **Reset.** `resetn` off for at least 12 clocks (4 for the CPU, 8 more shift the lamp line
   blank), then on. A pasted world starts in the settled reset state, lamps dark.
 - **Vanilla parity** rests on the flow's sign-off (docs/vanilla_compat.md, public
@@ -437,11 +450,24 @@ edge, then the whole demo. `lm_free_check.py` checks the clock at the pad in eve
 port of every cycle against the RTL vectors, every lamp against its pad, the text against the
 integer reference and the final lamps against the font.
 
-**Not run yet** (2026-12-17 08:30): the job is in the machine's queue behind 66 others; its log
-will be `D:/agni-ops/llm/runs/free_l4a.log` and ends in `FREE RUN PASS` or the first cycle
-that differs. Until it has passed, this chip on a generator's clock is unproven; the generator
-itself is proven on its own in docs/vanilla_clock.md and was run here on a two-character cut
-of the lamp line (111 rt / 21 rt: wave and torture pass, merge clean).
+Result (`D:/agni-ops/llm/runs/free_l4a.log`, `free_l4a_long.log`), run `l4a`, 544 rt / 146 rt:
+
+| | |
+|---|---|
+| generator | 71 x 2 x 239 blocks, 532 repeaters, 10 torches, attached to the `clk` pad from the north; first rise 294 rt after the lever |
+| generator alone | 57 pulses, every one 146 rt wide, rises 544 rt apart, a stop and a restart clean: CLOCK WAVE PASS |
+| lever torture | 4,488 lever cases at every 8th phase, 23,936 lever moves, 27,068 pulses, 22.2M rt: 0 faults, 0 burnouts: CLOCK TORTURE PASS |
+| merge | 457 generator blocks inside the design's box (the stone on the `clk` pad, the out column and its supports), every other design block unchanged; 10 rows added in the north |
+| the chip on it | 1,626,874 rt in 219 s. 2,990 rising edges at the pad, each exactly 544 rt after the last |
+| ports | **2,970 of 2,970 cycles equal the RTL vectors port for port** (334 ports), from the 15th edge, 421 rt after the reset lever |
+| lamps | 334 lamps lit exactly when their pad is powered, in all 2,970 cycles |
+| text | `alice of the didn't fell it seemed to her the said have it is a too much` = the integer reference; the lamps end on `too much` |
+| burnouts | 0 in the 20,000 interpreted rt (design and generator together; at most 6 turn-offs of one torch in 30 rt) |
+| verdict | **FREE RUN PASS** |
+
+The reset lever was moved at one phase, 123 rt after a clock edge. Not run: other phases, a
+pause in the middle of the text, and the real game (docs/vanilla_clock.md lists what MCHPRS
+cannot show).
 
 Starting it in a world is section 5 of docs/vanilla_clock.md: force-load, paste, `run` on,
 wait 12 clocks (11 minutes at 20 TPS; `/tick sprint` shortens it), `resetn` on. `resetn` goes
@@ -491,12 +517,10 @@ books are cached in (default `examples/llm/corpus_cache`, not in git).
   placement estimates 300 rt against 364 for four layers, but its route was not finished
   (section 4.2).
 - **Lamp fields and the router** (section 4.1): the hard pass fails most lamp nets and sink
-  repair recovers them. The cause read from the code is that the reverse searches enter a
-  pinned pad from the north only. A patch that enters it from all four sides in
-  `sink_pocket_sealed`, `guide_path` and `diag_sink_flood` (50 lines, inert without pinned
-  pads) is kept outside the branch, `D:/agni-ops/llm/padfix.patch`. It is not built and not measured:
-  `D:/agni-ops/llm/jobs/padfix_probe.sh` builds it and runs the 8-character lamp line with it,
-  and it needs the regression set before it goes anywhere.
+  repair recovers them at about 3 s per sink. The lanes of a lamp field are a fixed, countable
+  resource, so the order could be planned (inner lamps first, the level underneath assigned
+  before pad level) instead of found by ripping. Entering pads from all four sides in the
+  pocket filter was tried and changes nothing.
 - **The CPU is idle while the engine writes.** picorv32 starts a burst and polls; a symbol
   never touches it. A 20-instruction sequencer would do and saves the CPU, the program ROM
   and the register file, but no clocks.

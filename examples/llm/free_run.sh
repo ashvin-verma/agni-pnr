@@ -11,7 +11,8 @@
 #             pico_lm.labels.json (the design with its clock: the vanilla deliverable), traces
 #   From the environment: BIN (an agni-pnr binary with `sim-world`), CLOCKGEN (tools/mc/clockgen.py
 #   of branch cpu-display), PY, SIDE (auto|north|west: clockgen.py gen --side), TV / TOK (the
-#   vectors and symbols the run was signed off with; default: this directory's).
+#   vectors and symbols the run was signed off with; default: this directory's), RESUME (set:
+#   OUT already holds clock.schem and the merged pico_lm.schem; only the long run and its check).
 # Run through tmp/heavy.sh. Exit 0 = every check passed.
 set -e
 RUN=$1; O=$2
@@ -24,6 +25,7 @@ V=$(ls $RUN/*.vanilla.schem | head -1)
 read P H <<< "$($PY -c "import json,sys; q=json.load(open(sys.argv[1]))['qor']; print(q['period'], q['high'])" $RUN/metrics.json)"
 echo "== $V: period $P rt, high $H rt"
 
+if [ -z "$RESUME" ]; then
 # 1. the generator alone: settle, 60 periods, a stop and a restart, on the interpreted engine;
 #    then every lever move at every phase: every pulse whole, two rises never closer than P
 $GEN gen --period $P --high $H --design $V --side ${SIDE:-auto} -o $O/clock.raw.schem
@@ -35,6 +37,7 @@ $GEN torture $O/clock.schem --bin $BIN --step ${TORTURE_STEP:-1} -o $O/torture
 
 # 2. design + generator
 $GEN merge $V $O/clock.schem -o $O/pico_lm.schem
+fi
 cp $HERE/pico_lm.labels.json $O/pico_lm.labels.json
 LAT=$($PY -c "import json,sys; print(json.load(open(sys.argv[1]))['clock']['first_rise'])" $O/pico_lm.ports.json)
 
