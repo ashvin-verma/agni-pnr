@@ -1133,8 +1133,8 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   `sim::burnout::SchedPeak` counts every redstone tick of the first sign-off run on either engine
   (`Compiler::scheduled_ticks_run` on redpiler), `sim-mc` and `sim-world` too; metrics `sched_ticks_peak`,
   `sched_ticks`. All delays are even in game ticks, so a redstone tick's count is one game tick's count.
-  Measured peaks: p11 170, SHA-256 1,550, pico_lm 2,609 (900 cycles), tpu16 1,294, vx_soc2 883 (200
-  cycles): at most 4 % of the limit. It measures one workload; the static ceiling is the count of
+  Measured peaks: p11 170, SHA-256 1,550, pico_lm 2,799, tpu16 1,294, vx_soc2 1,002 (all cycles): at most
+  4.3 % of the limit. It measures one workload; the static ceiling is the count of
   repeaters, torches and comparators.
 - **`sim-world` measures by default now** (no `--interp`: every tick through the log; it measured nothing
   before) and prints how many torches reached 5, 6, 7, ... turn-offs and `VAN.BURN.2 digest`: the same lever script with and without `--interp all` gives
