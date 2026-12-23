@@ -249,6 +249,176 @@ pub fn pad_pulse(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &mut Routi
     );
 }
 
+/// The hold problem of a routed (or partly routed) design as JSON
+/// (`diag.hold_dump`): what `analyze` works on, with the routed wire delay and
+/// the pin-to-pin distance of every connection, so that wire-delay models and
+/// clock routes can be compared offline (docs/hold_pad.md).
+///
+/// * `seq`: [cell, type, clock arrival, C pin routed, x, y, z, distance of the C pin from the clock driver]
+/// * `launch`: [cell, Q net, earliest clock-to-Q (hold), launches on the fall, clock-to-Q (setup)]
+/// * `caps`: [cell, port, net, hold, wire delay, routed, |dx|+|dz| from the net's driver pin, |dy|, setup]
+/// * `edges`: [input net, output net, library delay, wire delay, routed, |dx|+|dz|, |dy|, cell]
+/// * `nets`: [net, sinks, half perimeter of its pins]
+/// * `reps`: per routed repeater [net, the repeater before it on the way from the driver or -1, delay]
+/// * `outs`: per output-port sink [net, port, wire delay, routed, last repeater]
+///
+/// The last field of a `seq`, `caps`, `edges` and `outs` row is the last repeater on the way to that pin
+/// (an index into `reps`, -1 for none): the chain of parents is the pin's whole wire.
+pub fn dump(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &RoutingResult, path: &str) -> std::io::Result<()> {
+    use serde_json::json;
+    let arr = net_cell_arrivals(rt);
+    let (last_rep, reps) = rep_chains(rt);
+    let ctype: HashMap<u32, &str> = nl.cells.iter().map(|c| (c.id, c.cell_type.as_str())).collect();
+    let pin = |cid: u32, port: &str| -> Option<Pos3> {
+        let p = lib.get(ctype.get(&cid)?)?.ports.iter().find(|p| p.name == port)?.position;
+        Some(*pl.cell_positions.get(&cid)? + p)
+    };
+    let end = |cid: u32, port: &str| -> Option<Pos3> {
+        if cid == u32::MAX {
+            pl.port_positions.get(port).copied()
+        } else {
+            pin(cid, port)
+        }
+    };
+    let mut drv: HashMap<NetId, Pos3> = HashMap::new();
+    let mut nets = Vec::new();
+    for n in &nl.nets {
+        let d = n.driver.as_ref().and_then(|(c, p)| end(*c, p));
+        if let Some(d) = d {
+            drv.insert(n.id, d);
+        }
+        let pts: Vec<Pos3> = d.into_iter().chain(n.sinks.iter().filter_map(|(c, p)| end(*c, p))).collect();
+        let span = |f: fn(&Pos3) -> i32| pts.iter().map(f).max().unwrap_or(0) - pts.iter().map(f).min().unwrap_or(0);
+        nets.push(json!([n.id, n.sinks.len(), span(|p| p.x) + span(|p| p.z)]));
+    }
+    // routed wire delay, whether the pin is on a routed wire, distance from the driver pin
+    let conn = |net: NetId, at: Option<Pos3>| -> (i32, bool, i32, i32, i32) {
+        let w = at.and_then(|p| arr.get(&net).and_then(|m| m.get(&p)).copied());
+        let (dxz, dy) = match (drv.get(&net), at) {
+            (Some(d), Some(p)) => ((d.x - p.x).abs() + (d.z - p.z).abs(), (d.y - p.y).abs()),
+            _ => (0, 0),
+        };
+        let last = at.and_then(|p| last_rep.get(&net).and_then(|m| m.get(&p)).copied()).unwrap_or(-1);
+        (w.unwrap_or(0), w.is_some(), dxz, dy, last)
+    };
+    let (mut seq, mut launch, mut caps_out, mut edges) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut clocks: HashSet<NetId> = HashSet::new();
+    for c in &nl.cells {
+        let Some(def) = lib.get(&c.cell_type) else { continue };
+        let net = |p: &str| c.connections.get(p).and_then(|v| v.first()).copied();
+        if let Some(caps) = lib.capture_pins(&c.cell_type) {
+            if let Some(n) = net("C") {
+                clocks.insert(n);
+                let at = pin(c.id, "C");
+                let (w, routed, dxz, dy, last) = conn(n, at);
+                let o = pl.cell_positions.get(&c.id).copied().unwrap_or(Pos3::new(0, 0, 0));
+                seq.push(json!([c.id, c.cell_type, w, routed, o.x, o.y, o.z, dxz + dy, last]));
+            }
+            let pad = rt.cell_pad.get(&c.id).copied().unwrap_or([0, 0]);
+            for (port, setup, hold) in caps {
+                if let Some(n) = net(&port) {
+                    let (w, routed, dxz, dy, last) = conn(n, pin(c.id, &port));
+                    caps_out.push(json!([c.id, port, n, hold - pad_of(&pad, &port), w, routed, dxz, dy, setup, last]));
+                }
+            }
+            if let Some(q) = net("Q") {
+                let fall = lib.dff_fall && matches!(c.cell_type.as_str(), "$_DFF_P_" | "$_DFFE_PP_");
+                launch.push(json!([c.id, q, def.delay_ticks, fall, def.delay_ticks]));
+            }
+            if lib.macros.contains_key(&c.cell_type) {
+                let c2q = lib.get("$_DFF_P_").map_or(1, |d| d.delay_ticks as i32);
+                for p in def.ports.iter().filter(|p| p.direction == PortDirection::Output) {
+                    if let Some(q) = net(&p.name) {
+                        launch.push(json!([c.id, q, c2q, true, def.delay_ticks]));
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(out) = def.ports.iter().find(|p| p.direction == PortDirection::Output).and_then(|p| net(&p.name)) else {
+            continue;
+        };
+        for p in def.ports.iter().filter(|p| p.direction == PortDirection::Input) {
+            if let Some(n) = net(&p.name) {
+                let (w, routed, dxz, dy, last) = conn(n, pin(c.id, &p.name));
+                edges.push(json!([n, out, def.delay_ticks, w, routed, dxz, dy, c.id, last]));
+            }
+        }
+    }
+    let in_nets: Vec<NetId> = nl
+        .nets
+        .iter()
+        .filter(|n| n.driver.as_ref().map_or(false, |d| d.0 == u32::MAX) && !clocks.contains(&n.id))
+        .map(|n| n.id)
+        .collect();
+    let mut outs = Vec::new();
+    for n in &nl.nets {
+        for (cid, port) in n.sinks.iter().filter(|s| s.0 == u32::MAX) {
+            let (w, routed, _, _, last) = conn(n.id, end(*cid, port));
+            outs.push(json!([n.id, port, w, routed, last]));
+        }
+    }
+    let mut clock_nets: Vec<NetId> = clocks.into_iter().collect();
+    clock_nets.sort_unstable();
+    let v = json!({
+        "consts": {
+            "hold": HOLD, "margin": MARGIN, "min_high": super::clocked::MIN_HIGH, "setup": super::clocked::SETUP,
+            "macro_min_high": lib.macro_min_high(), "dff_fall": lib.dff_fall, "dff_pulse": lib.dff_pulse,
+            "macros": lib.macros.len(),
+        },
+        "route": { "wires": rt.wires.len(), "repeaters": rt.repeaters.len(), "failed_nets": rt.stats.failed_nets },
+        "clock_nets": clock_nets,
+        "seq": seq, "launch": launch, "caps": caps_out, "edges": edges, "in_nets": in_nets, "nets": nets,
+        "reps": reps, "outs": outs,
+    });
+    std::fs::write(path, serde_json::to_string(&v)?)
+}
+
+/// Per net, the last repeater on the way from the driver to every routed cell (an index into
+/// `rt.repeaters`, -1 before the first), and per repeater [net, the repeater before it, delay].
+/// Walks the wires as `net_cell_arrivals` does, so a cell reached two ways keeps the later one.
+pub(crate) fn rep_chains(rt: &RoutingResult) -> (HashMap<NetId, HashMap<Pos3, i32>>, Vec<[i64; 3]>) {
+    let idx: HashMap<Pos3, usize> = rt.repeaters.iter().enumerate().map(|(i, r)| (r.pos, i)).collect();
+    let mut reps: Vec<[i64; 3]> = rt.repeaters.iter().map(|r| [-1, -1, r.delay as i64]).collect();
+    let mut by_net: HashMap<NetId, Vec<&crate::router::Wire>> = HashMap::new();
+    for w in &rt.wires {
+        by_net.entry(w.net_id).or_default().push(w);
+    }
+    let mut out: HashMap<NetId, HashMap<Pos3, i32>> = HashMap::new();
+    for (net, wires) in &by_net {
+        // cell -> (arrival, last repeater)
+        let mut m: HashMap<Pos3, (i32, i32)> = HashMap::new();
+        for _ in 0..=wires.len() {
+            let mut changed = false;
+            for w in wires {
+                let (mut t, mut last) = w.path.first().and_then(|p| m.get(p)).copied().unwrap_or((0, -1));
+                for (i, c) in w.path.iter().enumerate() {
+                    let r = if i > 0 { idx.get(c).copied() } else { None };
+                    if let Some(r) = r {
+                        t += rt.repeaters[r].delay as i32;
+                    }
+                    let e = m.entry(*c).or_insert((-1, -1));
+                    if e.0 < t {
+                        if let Some(r) = r {
+                            reps[r] = [*net as i64, last as i64, rt.repeaters[r].delay as i64];
+                        }
+                        *e = (t, r.map_or(last, |r| r as i32));
+                        changed = true;
+                    }
+                    if let Some(r) = r {
+                        last = r as i32;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        out.insert(*net, m.into_iter().map(|(p, (_, l))| (p, l)).collect());
+    }
+    (out, reps)
+}
+
 /// Pin names as `&'static str` (flops use literals; macro pin names are
 /// interned once per distinct name).
 fn intern(s: &str) -> &'static str {
