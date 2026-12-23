@@ -3,10 +3,12 @@
 design:
   top: tape32
   netlist: examples/tape/tape32_synth.json
+flow:
+  large_nets: 200  # 237 nets over a die 750 deep: the small-design router leaves a net open (no sink repair)
 synthesis:
   memories: {tape: macro}
 test:
   kind: vectors
   vectors: examples/tape/tape32.tv
 signoff:
-  drc: on  # the deck is automatic only for large designs
+  drc: on

@@ -398,7 +398,7 @@ fn run_once(
             if pins.tapes.is_empty() {
                 String::new()
             } else {
-                format!("; tape first rows ({} bits per cycle) in {}", row_bits, rows_wrong)
+                format!("; pins or ports differ in {} cycles, tape first rows ({} bits per cycle) in {}", pin_wrong, row_bits, rows_wrong)
             }
         );
     }
