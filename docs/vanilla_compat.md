@@ -387,8 +387,9 @@ Logs under `.claude/worktrees/vanilla-compat/tmp/vc/` (not committed).
 2. Paste with WorldEdit at a point P: `//schem load X`, `//paste` (the schematic's minimum corner
    lands at P; it has no offset).
 3. Put the mcfunction in a datapack and run `execute positioned P run function <ns>:x.forceload`.
-4. Flip the input levers. Clocked designs need a clock: a lever flipped by hand, or a command-block
-   clock with the period and high time the run printed.
+4. Flip the input levers. Clocked designs need a clock with the period and high time the run
+   printed: `tools/mc/clockgen.py` builds one from repeaters and torches and attaches it to the clk
+   pad (docs/vanilla_clock.md), started by a lever.
 
 ## 7. Open risks that need vanilla testing
 
