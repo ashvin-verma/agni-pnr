@@ -123,6 +123,22 @@ pub struct BankSpec {
     pub latency: i32,
     /// 0 = flat (pins on the roof), D > 0 = roof D blocks below the pin layer
     pub tier: i32,
+    /// LATENCY 2: when the output row takes its word. false: its lock pulse
+    /// walks to the row on the data's repeater grid, so the inner path is
+    /// short and D is late. true: the pulse takes the fastest line there is,
+    /// D is early and the inner path longer by as much
+    pub early: bool,
+}
+
+/// rt the output row's lock line is behind its first dust at bit `g`: 1 rt
+/// per group on the walking line (as everywhere else), 1 rt per 4 groups on
+/// the fast one.
+pub(crate) fn row2_lag(spec: &BankSpec, g: i32) -> i32 {
+    if spec.early {
+        (g + 1) / 4
+    } else {
+        g
+    }
 }
 
 impl BankSpec {
@@ -184,17 +200,18 @@ pub fn fits(spec: &BankSpec) -> bool {
         // the launch staircase of a stack ends north of the next stack
         && 2 * spec.planes + 2 <= spec.slots
         && matches!(spec.latency, 1 | 2)
+        && (spec.latency == 2 || !spec.early)
 }
 
 /// The shape for a bank of `depth` words of `bits` bits: the fewest planes
 /// that hold it on 7 x 2^k words, with `slots` words per plane and stack.
-pub fn shape(depth: usize, bits: i32, slots: i32, latency: i32, tier: i32) -> Option<BankSpec> {
+pub fn shape(depth: usize, bits: i32, slots: i32, latency: i32, tier: i32, early: bool) -> Option<BankSpec> {
     let mut per_plane = slots as usize;
     while 7 * per_plane < depth {
         per_plane *= 2;
     }
     let planes = depth.div_ceil(per_plane).max(1) as i32;
-    let spec = BankSpec { bits, slots, stacks: (per_plane / slots as usize) as i32, planes, latency, tier };
+    let spec = BankSpec { bits, slots, stacks: (per_plane / slots as usize) as i32, planes, latency, tier, early: early && latency == 2 };
     fits(&spec).then_some(spec)
 }
 
@@ -252,7 +269,7 @@ pub struct BankTiming {
     /// earliest change of the first row
     pub row1_min: i32,
     /// LATENCY 2: bit 0's output latch is open within [out_open, out_close)
-    /// (bit g is g rt later, as are the first row's own bits). No guard
+    /// (bit g is `row2_lag` rt later). No guard
     pub out_open: i32,
     pub out_close: i32,
     /// LATENCY 2: least period, before the STA's margin, at which the output
@@ -388,15 +405,18 @@ impl Layout {
     fn times(&self) -> Times {
         let (last, g) = (3 * (self.spec.slots - 1), self.spec.bits - 1);
         let (t1, t2) = (self.t_lock, self.t_lock2);
+        let lag = |g: i32| row2_lag(&self.spec, g);
+        // the bit whose latch opens the longest before its word is there
+        let behind = (0..=g).map(|g| g - lag(g)).max().unwrap();
         Times {
             row1_first: t1 + 2,
             row1_last: t1 + last + g + 3,
             row2_first: t2 + 2,
-            row2_last: t2 + g + 3,
+            row2_last: t2 + lag(g) + 3,
             out_open: t2 + 1,
             out_close: t2 + LOCK_LOW + 1,
-            // bit g: (t1 + last + g + 3) - (t2 + g + 1)
-            inner: t1 + last + 3 - (t2 + 1),
+            // bit g: (t1 + last + g + 3) - (t2 + lag(g) + 1)
+            inner: t1 + last + 3 + behind - (t2 + 1),
         }
     }
 }
@@ -551,8 +571,11 @@ fn stack(b: &mut Builder, spec: &BankSpec, rows: &Rows, lines: &Lines, k: i32, d
 
 /// A row of latches (`wave::roof_latches`) at "heads row" `zh`: the lock
 /// line at y 1 (its first dust at x 7), the data at (xb, 0, zh+3), the
-/// outputs at (xb, 0, zh+5) labelled `out`.
-fn latch_row(b: &mut Builder, spec: &BankSpec, zh: i32, lock: &str, out: &dyn Fn(i32) -> String) {
+/// outputs at (xb, 0, zh+5) labelled `out`. `fast`: a repeater on the lock
+/// line every fourth group (2, 6, ...) instead of every group.
+fn latch_row(b: &mut Builder, spec: &BankSpec, zh: i32, fast: bool, lock: &str, out: &dyn Fn(i32) -> String) {
+    let rep = |g: i32| !fast || g % 4 == 2;
+    let mut n = 0; // repeaters so far = the segment's number
     let tap = |b: &mut Builder, x: i32, net: &str| {
         b.wn(x, 1, zh + 2, net);
         b.wn(x, 1, zh + 3, net);
@@ -564,10 +587,15 @@ fn latch_row(b: &mut Builder, spec: &BankSpec, zh: i32, lock: &str, out: &dyn Fn
     for g in 0..spec.bits {
         let xa = spec.xa(g);
         let (xb, xc) = (xa + 1, xa + 2);
-        let next = format!("{}{}", lock, g + 1);
-        b.wn(xa, 1, zh + 1, &format!("{}{}", lock, g));
+        b.wn(xa, 1, zh + 1, &format!("{}{}", lock, n));
         b.solid(xb, 0, zh + 1);
-        b.rep(xb, 1, zh + 1, "west", 1);
+        if rep(g) {
+            b.rep(xb, 1, zh + 1, "west", 1);
+            n += 1;
+        } else {
+            b.wn(xb, 1, zh + 1, &format!("{}{}", lock, n));
+        }
+        let next = format!("{}{}", lock, n);
         b.wn(xc, 1, zh + 1, &next);
         if g + 1 < spec.bits {
             tap(b, xc, &next);
@@ -696,6 +724,38 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
     // ---- the output row's lock pulse (every fall of C) and its line
     let mut t_lock2 = 0;
     if two {
+        let y2 = spec.y_lk2();
+        let zc = zl2 + 1;
+        // C's fall to the end of the line along z
+        let t_far = if spec.early {
+            // C itself holds the line high; when it falls, NOT C takes over 3 rt later
+            // (torch, delay 2): a `LOCK_LOW` rt gap 1 rt after the fall
+            b.wn(XB - 1, 0, 0, "clk");
+            b.wn(XB - 2, 0, 0, "clk");
+            b.rep(XB - 3, 0, 0, "east", 1);
+            b.rep(XB - 3, 0, 6, "east", LOCK_LOW as u32 - 1);
+            for z in 0..=6 {
+                b.wn(XB - 4, 0, z, "lk2a");
+            }
+            b.wn(5, 0, 0, "lk2a");
+            b.wn(4, 0, 0, "lk2a");
+            b.rep(3, 0, 0, "east", 1);
+            for x in 0..=2 {
+                b.wn(x, 0, 0, "lk2b");
+            }
+            let z_next = descend(&mut b, 0, 0, y2, "lk2b");
+            // the longest runs dust carries: 15, then a repeater
+            let mut n = 0;
+            for z in z_next..=(zc - 2) {
+                if (z - z_next) % 16 == 15 {
+                    b.rep(0, y2, z, "north", 1);
+                    n += 1;
+                } else {
+                    b.wn(0, y2, z, &seg("lk2", n));
+                }
+            }
+            1 + 2 + n
+        } else {
         for (x, z) in [(XB - 3, 6), (XB - 4, 6), (XB - 4, 7), (XB - 5, 6), (XB - 6, 6), (XB - 6, 7), (XB - 6, 8)] {
             b.wn(x, 0, z, "nc");
         }
@@ -711,10 +771,10 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
         for x in 0..=2 {
             b.wn(x, 0, z_lk2, "lk2b");
         }
-        let y2 = spec.y_lk2();
         let z_next = descend(&mut b, 0, z_lk2, y2, "lk2b");
-        let zc = zl2 + 1;
-        let n = 2 + lines.lay(&mut b, 0, y2, z_next, zc - 2, "lk2");
+        // repeater, torch, comparator, torch; the crossing's and the descent's repeater
+        4 + 2 + lines.lay(&mut b, 0, y2, z_next, zc - 2, "lk2")
+        };
         b.rep(0, y2, zc - 1, "north", 1);
         b.wn(0, y2, zc, "lk2d");
         for j in 1..=(-y2) {
@@ -726,8 +786,7 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
         for x in 3..(X0 - 1) {
             b.wn(x, 1, zc, "lkb0");
         }
-        // repeater, torch, comparator, torch; the line; the repeaters at its end
-        t_lock2 = 4 + n + 2;
+        t_lock2 = t_far + 2; // the repeaters at its end
     }
 
     // ---- literal columns: which rows tap which column, and when
@@ -936,7 +995,7 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
         }
     }
     let row1_net = |g: i32| if two { format!("r1_{}", g) } else { format!("o:D[{}]", g) };
-    latch_row(&mut b, spec, zl1, "lka", &row1_net);
+    latch_row(&mut b, spec, zl1, false, "lka", &row1_net);
     if two {
         for g in 0..spec.bits {
             let xb = spec.xa(g) + 1;
@@ -945,7 +1004,7 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
             }
             b.wn(xb, 0, zl2 + 3, &row1_net(g));
         }
-        latch_row(&mut b, spec, zl2, "lkb", &|g| format!("o:D[{}]", g));
+        latch_row(&mut b, spec, zl2, spec.early, "lkb", &|g| format!("o:D[{}]", g));
     }
     let z_out = if two { zl2 } else { zl1 } + 5;
     for g in 0..spec.bits {
@@ -1124,7 +1183,7 @@ pub(crate) fn timing_of(def: &CellDef, meta: &BankMeta, info: &BankInfo) -> Resu
     let (i, d) = (info.riser_in, info.riser_in + info.riser_out);
     let (d_first, d_last) = if two { (t.row2_first, t.row2_last) } else { (t.row1_first, t.row1_last) };
     let r1 = if two { i } else { d }; // LATENCY 1: the first row is seen at D
-    // bit g of both rows is g rt later, so bit 0 decides
+    // (bit 0 decides: the other bits of the first row are later than the output row's)
     let out_hold = t.row1_first - t.out_close;
     if two {
         ensure!(
@@ -1206,7 +1265,8 @@ pub(crate) fn run(
     let mut eng = Engine::new(mc, backend)?;
     let read = |eng: &mut Engine, pos: &[BlockPos]| -> u64 { pos.iter().enumerate().fold(0, |v, (i, p)| v | (eng.level_at(*p) as u64) << i) };
 
-    // a row's bit g takes `val`'s at `at` + g or 1 rt later
+    // a row's bit g takes `val`'s at `at` + its lag or 1 rt later (the lag: g in the first
+    // row, `row2_lag` in the output row)
     #[derive(Clone, Copy)]
     struct Step {
         at: i64,
@@ -1215,19 +1275,20 @@ pub(crate) fn run(
         val: u64,
     }
     let mask = if spec.bits == 64 { u64::MAX } else { (1u64 << spec.bits) - 1 };
-    let step_of = |q: &VecDeque<Step>, g: i32, t: i64| (0..q.len()).rev().find(|&i| t >= q[i].at + g as i64).unwrap_or(0);
+    let lag = |first: bool, g: i32| if first { g } else { row2_lag(spec, g) } as i64;
+    let step_of = |q: &VecDeque<Step>, first: bool, g: i32, t: i64| (0..q.len()).rev().find(|&i| t >= q[i].at + lag(first, g)).unwrap_or(0);
     // the value a row must show at rt `t`: (bits that must match, value). In the first rt of
     // its window a bit of the output row is the old or the new one; a bit of the first row
-    // may show a 1 in between (`glitch`): the slot before can still be on the latch's input
-    // in the rt in which it unlocks
-    let expect = |q: &VecDeque<Step>, t: i64, glitch: bool| -> (u64, u64) {
+    // may show a 1 in between: the slot before can still be on the latch's input in the rt
+    // in which it unlocks
+    let expect = |q: &VecDeque<Step>, t: i64, first: bool| -> (u64, u64) {
         let (mut sure, mut val) = (0u64, 0u64);
         for g in 0..spec.bits {
-            let i = step_of(q, g, t);
+            let i = step_of(q, first, g, t);
             let bit = q[i].val >> g & 1;
             val |= bit << g;
-            let first_rt = i > 0 && t == q[i].at + g as i64;
-            if !first_rt || (!glitch && q[i - 1].val >> g & 1 == bit) {
+            let first_rt = i > 0 && t == q[i].at + lag(first, g);
+            if !first_rt || (!first && q[i - 1].val >> g & 1 == bit) {
                 sure |= 1 << g;
             }
         }
@@ -1311,23 +1372,23 @@ pub(crate) fn run(
         // the state `now` rt is read before the next tick
         if sample {
             let (v1, v2) = (read(&mut eng, &r_pos), if two { read(&mut eng, &d_pos) } else { 0 });
-            for (row, v, q, p, seen, glitch) in [("first row", v1, &q1, &mut p1, &mut r.row1, true), ("output row", v2, &q2, &mut p2, &mut r.d, false)] {
+            for (row, v, q, p, seen, first) in [("first row", v1, &q1, &mut p1, &mut r.row1, true), ("output row", v2, &q2, &mut p2, &mut r.d, false)] {
                 if row == "output row" && !two {
                     continue;
                 }
                 if look == Look::EveryRt {
                     for g in (0..spec.bits).filter(|g| (v ^ *p) >> g & 1 == 1) {
                         // counted from the fall that launched it
-                        let dt = (now - q[step_of(q, g, now)].fall) as i32;
+                        let dt = (now - q[step_of(q, first, g, now)].fall) as i32;
                         let e = seen.get_or_insert((dt, dt));
                         *e = (e.0.min(dt), e.1.max(dt));
                     }
                     *p = v;
                 }
-                let (sure, val) = expect(q, now, glitch);
+                let (sure, val) = expect(q, now, first);
                 let bad = (v ^ val) & sure;
                 if bad != 0 {
-                    let from = q[step_of(q, bad.trailing_zeros() as i32, now)];
+                    let from = q[step_of(q, first, bad.trailing_zeros() as i32, now)];
                     if from.clock != bad_clock {
                         bad_clock = from.clock;
                         r.wrong += 1;
@@ -1410,8 +1471,8 @@ pub fn bank(spec: &BankSpec, data: &[u64]) -> Result<(CellDef, BankMeta, BankTim
         h = (h ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
     let key = format!(
-        "bank-v{}-{}x{}-s{}-l{}-t{}-{:016x}",
-        GEOMETRY_VERSION, spec.words(), spec.bits, spec.slots, spec.latency, spec.tier, h
+        "bank-v{}-{}x{}-s{}-l{}{}-t{}-{:016x}",
+        GEOMETRY_VERSION, spec.words(), spec.bits, spec.slots, spec.latency, if spec.early { "e" } else { "" }, spec.tier, h
     );
     let dir = crate::config::get()
         .macros

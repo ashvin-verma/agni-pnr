@@ -104,8 +104,8 @@ fn tape_lowering_rejects_what_the_macro_cannot_do() {
 
 #[test]
 fn tape_shape_choice() {
-    let pick = |depth, lat, forced, target| CellLibrary::tape_shape_for(depth, 32, lat, 12, forced, target, 1.10).unwrap();
-    let s = |slots, stacks, planes, latency| BankSpec { bits: 32, slots, stacks, planes, latency, tier: 12 };
+    let pick = |depth, lat, forced, target| CellLibrary::tape_shape_for(depth, 32, lat, 12, false, forced, target, 1.10).unwrap();
+    let s = |slots, stacks, planes, latency| BankSpec { bits: 32, slots, stacks, planes, latency, tier: 12, early: false };
     // the default bank: 7 planes of 16 stacks of 32 words
     let (dense, fast) = (s(32, 16, 7, 2), s(16, 32, 7, 2));
     let need = |b: &BankSpec| (crate::celllib::bank::floor_of(b) as f64 * 1.10).ceil() as u32;
@@ -132,7 +132,7 @@ fn tape_shape_choice() {
             if slots == 16 && depth > 7 << 9 {
                 continue;
             }
-            let sp = CellLibrary::tape_shape_for(depth, 32, 2, 12, Some(slots), None, 1.10).unwrap();
+            let sp = CellLibrary::tape_shape_for(depth, 32, 2, 12, false, Some(slots), None, 1.10).unwrap();
             assert!(sp.words() >= depth && sp.planes <= 7, "{} {:?}", depth, sp);
             assert_eq!(sp.abits() as usize, tape::addr_bits(depth), "{} words, {} per plane: {:?}", depth, slots, sp);
         }

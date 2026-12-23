@@ -231,6 +231,11 @@ section!(Macros {
     /// x `signoff.period.margin` is above `signoff.period.period_rt` and 16 words
     /// meet it; 16 without the output row (`CellLibrary::tape_shape`)
     tape_slots: Option<i32> = None,
+    /// tape banks with an output row: when D is final after the clock's fall. late =
+    /// the row's lock pulse walks with the data (shortest inner path, for fast clocks of
+    /// small designs); early = it takes the fastest line (D earlier by 25 to 40 rt, the
+    /// inner path longer by as much, for engines whose own first stage reads D)
+    tape_out: TapeOut = TapeOut::Late,
     /// RAM macro: number of stacked planes (banks) for every RAM, a power of two
     /// clamped to the shape; auto = the lowest estimated access with at most 2 planes
     /// up to 128 words (the body then fits a layer of the stack) and at most 16 above
@@ -712,6 +717,7 @@ macro_rules! enum_kebab {
 
 enum_kebab!(DffMode { Auto = "auto", Fall = "fall", Classic = "classic", Pulse = "pulse" });
 enum_kebab!(CellVariant { Std = "std", Cmp = "cmp" });
+enum_kebab!(TapeOut { Late = "late", Early = "early" });
 enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });

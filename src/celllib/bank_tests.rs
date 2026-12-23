@@ -24,7 +24,12 @@ fn mask(bits: i32) -> u64 {
 }
 
 fn spec(bits: i32, slots: i32, stacks: i32, planes: i32, latency: i32, tier: i32) -> BankSpec {
-    BankSpec { bits, slots, stacks, planes, latency, tier }
+    BankSpec { bits, slots, stacks, planes, latency, tier, early: false }
+}
+
+/// The same with the fast line to the output row (`macros.tape_out: early`).
+fn early(s: BankSpec) -> BankSpec {
+    BankSpec { early: true, ..s }
 }
 
 fn contents(spec: &BankSpec, kind: &str) -> Vec<u64> {
@@ -46,7 +51,10 @@ fn contents(spec: &BankSpec, kind: &str) -> Vec<u64> {
 }
 
 fn name(s: &BankSpec) -> String {
-    format!("{}x{} (slots {}, stacks {}, planes {}, latency {}, tier {})", s.words(), s.bits, s.slots, s.stacks, s.planes, s.latency, s.tier)
+    format!(
+        "{}x{} (slots {}, stacks {}, planes {}, latency {}{}, tier {})",
+        s.words(), s.bits, s.slots, s.stacks, s.planes, s.latency, if s.early { " early" } else { "" }, s.tier
+    )
 }
 
 /// Every address, a hold and a rewind (`proof_ops`) at the raw floor, both
@@ -88,6 +96,9 @@ fn small() -> Vec<BankSpec> {
         spec(4, 32, 2, 2, 2, 0),
         spec(3, 16, 2, 7, 2, 0),
         spec(3, 32, 1, 7, 2, 0),
+        // more than 8 bits: the fast lock line has repeaters, bits lag by different rt
+        early(spec(11, 16, 2, 3, 2, 0)),
+        early(spec(6, 32, 4, 2, 2, 0)),
     ]
 }
 
@@ -137,7 +148,7 @@ fn bank_contents_are_in_the_blocks() {
 #[test]
 fn bank_tier() {
     let mut bad = 0;
-    for s in [spec(4, 16, 2, 3, 2, 8), spec(4, 16, 2, 3, 1, 8)] {
+    for s in [spec(4, 16, 2, 3, 2, 8), spec(4, 16, 2, 3, 1, 8), early(spec(9, 16, 2, 3, 2, 8))] {
         for backend in [Backend::Interp, Backend::Redpiler] {
             bad += prove(&s, "random", backend).wrong;
         }
@@ -160,7 +171,7 @@ fn sweep(s: &BankSpec, kind: &str, offs: &[i32]) -> Vec<(i32, usize)> {
 
 #[test]
 fn bank_floor_sweep() {
-    for s in [spec(3, 16, 2, 3, 2, 0), spec(4, 32, 2, 2, 2, 0)] {
+    for s in [spec(3, 16, 2, 3, 2, 0), spec(4, 32, 2, 2, 2, 0), early(spec(11, 16, 2, 3, 2, 0))] {
         let r = sweep(&s, "checker", &[-9, -8, -7, -6, -5, -4, -3, -2, 0, 40]);
         println!("BANK|floor|{}|floor {} rt|offset:wrong clocks {:?}", name(&s), floor_of(&s), r);
         for (o, wrong) in r {
@@ -175,6 +186,10 @@ fn bank_floor_sweep() {
 #[test]
 fn bank_shapes() {
     for (bits, slots, stacks, planes, latency) in [
+        (32, 32, 16, 7, -2i32),
+        (32, 32, 8, 7, -2),
+        (32, 32, 32, 7, -2),
+        (64, 32, 16, 7, -2),
         (32, 32, 16, 7, 2),
         (32, 16, 32, 7, 2),
         (32, 32, 8, 7, 2),
@@ -187,13 +202,14 @@ fn bank_shapes() {
         (32, 16, 8, 7, 1),
     ] {
         for tier in [0, 8] {
-            let s = spec(bits, slots, stacks, planes, latency, tier);
+            // -2: LATENCY 2 with the fast line
+            let s = BankSpec { early: latency < 0, ..spec(bits, slots, stacks, planes, latency.abs(), tier) };
             let data = contents(&s, "ternary");
             let (def, meta, info) = build(&s, &data);
             let t = timing_of(&def, &meta, &info).unwrap();
             let (w, h, d) = bbox(&def.blocks);
             assert!(w <= def.width as i64 && d <= def.depth as i64 && h == def.height as i64);
-            if latency == 2 {
+            if s.latency == 2 {
                 assert_eq!(t.period_floor, floor_of(&s));
             }
             let nb = (s.words() as i64) * bits as i64;
@@ -221,6 +237,14 @@ fn bank_default_redpiler() {
 #[ignore = "the same on the interpreted engine"]
 fn bank_default_interp() {
     assert_eq!(prove(&spec(32, 32, 16, 7, 2, 8), "random", Backend::Interp).wrong, 0);
+}
+
+/// The same bank and half of it with the fast line to the output row.
+#[test]
+#[ignore = "4,300 and 2,200 clocks per run"]
+fn bank_default_early() {
+    let bad: usize = [early(spec(32, 32, 16, 7, 2, 8)), early(spec(32, 32, 8, 7, 2, 8))].iter().map(|s| prove(s, "random", Backend::Redpiler).wrong).sum();
+    assert_eq!(bad, 0);
 }
 
 /// The LATENCY 1 shape: 32 bits x 1,792 words, 16 slots, no output row.

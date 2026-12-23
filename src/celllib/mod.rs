@@ -213,22 +213,23 @@ impl CellLibrary {
     /// Without the output row the access is on the design's own paths: 16.
     pub fn tape_shape(depth: usize, bits: i32, latency: i32, tier: i32) -> Result<bank::BankSpec, String> {
         let cfg = crate::config::get();
-        Self::tape_shape_for(depth, bits, latency, tier, cfg.macros.tape_slots, cfg.signoff.period.period_rt, cfg.signoff.period.margin)
+        Self::tape_shape_for(depth, bits, latency, tier, cfg.macros.tape_out == crate::config::TapeOut::Early, cfg.macros.tape_slots, cfg.signoff.period.period_rt, cfg.signoff.period.margin)
     }
 
-    /// `tape_shape` with the three settings it reads given: `forced` =
-    /// `macros.tape_slots`, `target` = the target period, `margin`.
+    /// `tape_shape` with the settings it reads given: `early` =
+    /// `macros.tape_out: early`, `forced` = `macros.tape_slots`, `target` = the target period, `margin`.
     pub fn tape_shape_for(
         depth: usize,
         bits: i32,
         latency: i32,
         tier: i32,
+        early: bool,
         forced: Option<i32>,
         target: Option<u32>,
         margin: f64,
     ) -> Result<bank::BankSpec, String> {
         let shape = |slots: i32| {
-            bank::shape(depth, bits, slots, latency, tier)
+            bank::shape(depth, bits, slots, latency, tier, early)
                 .ok_or_else(|| format!("no tape bank of {} words x {} bits with {} words per plane (latency {})", depth, bits, slots, latency))
         };
         if let Some(s) = forced {
@@ -325,8 +326,8 @@ impl CellLibrary {
         }
         let keepout = mem::logic_keepout(&def);
         log::info!(
-            "macro {}: tape bank {} words x {} bits ({} planes x {} stacks x {} words, latency {}), {}x{}x{} blocks ({} placed), D final {} rt and first moves {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, period floor {} rt raw, at most {} scheduled ticks per game tick, tier {} below the logic",
-            t, name.depth, name.bits, spec.planes, spec.stacks, spec.slots, spec.latency, def.width, def.height, def.depth,
+            "macro {}: tape bank {} words x {} bits ({} planes x {} stacks x {} words, latency {}{}), {}x{}x{} blocks ({} placed), D final {} rt and first moves {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, period floor {} rt raw, at most {} scheduled ticks per game tick, tier {} below the logic",
+            t, name.depth, name.bits, spec.planes, spec.stacks, spec.slots, spec.latency, if spec.early { ", D early" } else { "" }, def.width, def.height, def.depth,
             def.blocks.len(), bt.rf.access, bt.d_min, bt.rf.setup, bt.rf.hold, bt.rf.min_high, bt.period_floor, bt.tick_peak, tier
         );
         // `tier` carries the body's depth: more than 3 planes do not fit a
