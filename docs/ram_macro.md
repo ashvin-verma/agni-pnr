@@ -686,7 +686,6 @@ of 40 clocks, a rewind, a scan, everything rewritten and scanned again: 306 word
 |---|---|---|---|---|---|
 | seed 1 | 2 layers (the pick) | 368 x 352, 350 x 17 x 340 | 75,315 | 159 rt (144, 113), 31 | CHECK PASS: 0 failed nets, 0 HARD, 0 router and 0 hold violations, LVS 515/515 connections, every-pin run 0 of 659 cycles differ (744 pins, 16 ports, 512 storage bits per cycle), 658/658 vectors, 0 burnouts (at most 3 turn-offs per torch in 30 rt) |
 | seed 2, `macros.shift_layers: 4`, `signoff.period.margin: 1.0` | 4 layers | 368 x 352, 350 x 21 x 333 | 78,681 | 139 rt (139, 113), 26 | CHECK PASS, the same checks; the margin of 1.0 brings the period under the settling time of 155 rt, so the state is also read at speed: 0 of 370,454 reads wrong at 139 rt, then the every-pin run at 155 rt, 0 of 659 cycles differ |
-
 | seed 1, `place.layers: 4`, `macros.shift_layers: 4`, `macros.stack: all`, `flow.large_nets: 200` | 4 layers, **all four bodies inside the stack** | 160 x 160 per layer, 163 x 46 x 158 | 58,527 | 122 rt (110, 83), 27 | CHECK PASS, the same checks; every-pin run 0 of 659 cycles differ; every cycle measured, 0 burnouts (at most 3); at most 221 scheduled ticks in one game tick |
 
 (`flow.large_nets: 200` only makes the placer treat this small design as one that may stack macros.)
@@ -733,15 +732,15 @@ the rewrite (2850-2864); the rest of that run on redpiler. 70,734 torch turn-off
 digest (9a0714c14beb54d0); 651,884,417 scheduled ticks over the whole run in both, peak 3,567 in
 both; the state read at speed is right in both.
 
-**The checks see a fault**: seed 1 of the small design again with the slave of loop 1, stage 9, bit 3 removed
-(`--break-mem bank.g_loop[1].u:9:3`, 120 vectors). At 144 rt the at-speed run has 550 of 67,560
+**The checks see a fault**: seed 1 of the small design again, with the slave of loop 1, stage 9, bit 3
+removed (`--break-mem bank.g_loop[1].u:9:3`, 120 vectors). At 144 rt the at-speed run has 550 of 67,560
 state reads wrong; in the every-pin run the contents differ from clock 29, as soon as the
 first word written to loop 1 has reached that stage, in 92 of 121 clocks; a pin or port differs in 86
 of them. CHECK FAIL both times (and again at 159 rt, where only the every-pin run is made).
 
-**DRC reports VAN.PRI.2** (PRACTICE, 960 in seed 1 of the small design, 129,280 with the two large loops): the lock repeater and the latch it locks both
-face a repeater, so their ticks have the same priority, and if they fell into one tick the order would
-decide. Under the rule of 8.2 they never do, and the race check of 8.7 finds none.
+**DRC reports VAN.PRI.2** (PRACTICE, 960 in seed 1 of the small design, 129,280 with the two
+large loops): the lock repeater and the latch it locks both face a repeater, so their ticks have the
+same priority, and if they fell into one tick the order would decide. Under the rule of 8.2 they never do, and the race check of 8.7 finds none.
 
 ### 8.9 Placing loops in a chip
 
