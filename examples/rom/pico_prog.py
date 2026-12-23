@@ -65,6 +65,7 @@ class Asm:
     def srli(self, rd, rs1, sh): self.emit(i(0x13, rd, 5, rs1, sh))
     def add(self, rd, a, c): self.emit(r(0x33, rd, 0, a, c, 0))
     def sub(self, rd, a, c): self.emit(r(0x33, rd, 0, a, c, 0x20))
+    def and_(self, rd, a, c): self.emit(r(0x33, rd, 7, a, c, 0))
     def xor(self, rd, a, c): self.emit(r(0x33, rd, 4, a, c, 0))
     def sltu(self, rd, a, c): self.emit(r(0x33, rd, 3, a, c, 0))
     def lw(self, rd, rs1, imm): self.emit(i(0x03, rd, 2, rs1, imm))
@@ -300,6 +301,70 @@ def write_1k():
     with open("pico_soc1k.exp", "w") as f:
         f.write("\n".join("%08x" % v for v in exp) + "\n")
     print("pico_soc1k.hex: %d words, %d expected stores" % (len(img), len(exp)))
+
+
+# ---- pico_disp (picorv32 + 64-word ROM + four-digit decimal display, pico_disp.v)
+
+DISP_WORDS = 64
+
+
+def program_disp():
+    """A decimal counter kept in BCD in software: 0000, 0001, ... 9999, 0000, ...
+    Every store shows a new value. x10 is the count (four BCD digits), x8 the
+    constant 0xA0; x5 / x6 are scratch for the carries. The ones digit is
+    unrolled (addi + sw, no branch): 8 cycles per update for eight updates in
+    ten, 14 for the carry into the tens and 11 for the update after it (the
+    jump back); 39 / 54 for a carry into the hundreds / thousands, 58 for the
+    wrap; 9.16 on average (measured by pico_disp_tb.v). The first store (0000,
+    from x0) is the first instruction, so the display leaves its reset pattern
+    as soon as the core runs (10 cycles after resetn rises at the pad); no
+    register is read before the program has written it."""
+    a = Asm()
+    a.sw(0, 0, 0)               # 0000
+    a.addi(8, 0, 0xA0)
+    a.addi(10, 0, 0)
+    a.label("loop")
+    for _ in range(9):
+        a.addi(10, 10, 1)
+        a.sw(10, 0, 0)
+    a.addi(10, 10, 7)           # ..x9 -> ..(x+1)0
+    a.andi(5, 10, 0xF0)
+    a.beq(5, 8, "c100")
+    a.label("show")
+    a.sw(10, 0, 0)
+    a.jal(0, "loop")
+    a.label("c100")
+    a.addi(10, 10, 0x60)        # .xA0 -> .(x+1)00
+    a.li(6, 0xF00)
+    a.and_(5, 10, 6)
+    a.li(6, 0xA00)
+    a.bne(5, 6, "show")
+    a.addi(10, 10, 0x600)       # xA00 -> (x+1)000
+    a.li(6, 0xF000)
+    a.and_(5, 10, 6)
+    a.li(6, 0xA000)
+    a.bne(5, 6, "show")
+    a.addi(10, 0, 0)            # 9999 -> 0000
+    a.jal(0, "show")
+    a.link()
+    assert len(a.code) <= DISP_WORDS, len(a.code)
+    return a.code + [0] * (DISP_WORDS - len(a.code)), len(a.code)
+
+
+def expected_disp(n):
+    """The displayed values, from the arithmetic: the count modulo 10000 as
+    four BCD digits."""
+    return [int("%04d" % (k % 10000), 16) for k in range(n)]
+
+
+def write_disp():
+    img, used = program_disp()
+    exp = expected_disp(10100)  # past the wrap at 9999
+    with open("pico_disp.hex", "w", newline="\n") as f:
+        f.write("\n".join("%08x" % w for w in img) + "\n")
+    with open("pico_disp.exp", "w", newline="\n") as f:
+        f.write("\n".join("%04x" % v for v in exp) + "\n")
+    print("pico_disp.hex: %d words (%d used), %d expected display values" % (len(img), used, len(exp)))
 
 
 # ---- pico_sa (picorv32 + 4x4 systolic MAC array, pico_sa.v / sa4.v)
@@ -668,6 +733,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1:] == ["1k"]:
         write_1k()
+        sys.exit(0)
+    if sys.argv[1:] == ["disp"]:
+        write_disp()
         sys.exit(0)
     img, table = program()
     with open("pico_soc.hex", "w") as f:

@@ -1,0 +1,14 @@
+# Vortex GPU SoC (examples/vortex, docs/gpu_target.md): the unmodified Vortex top
+# (1 core, 1 warp x 1 thread, RV32I + GPU instructions, no caches) + host sequencer
+# + 256x32 kernel ROM (ROM macro) + 32x32 result RAM (register-file macro). Two
+# kernel launches, 24 words read back, on-die checksum. Only clk and resetn levers.
+# Netlist from `sh examples/vortex/run.sh VORTEX_DIR OUTDIR` (not in git: corpus dir).
+design:
+  top: vx_soc
+  netlist: C:/Users/ashvi/agni-pnr/tmp/corpus/vx_soc_rf_synth.json
+synthesis:
+  memories:
+    regfile: macro
+test:
+  kind: vectors
+  vectors: examples/vortex/vx_soc.tv

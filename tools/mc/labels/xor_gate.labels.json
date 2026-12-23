@@ -1,0 +1,9 @@
+{
+ "title": "XOR gate",
+ "desc": "y is on when exactly one of a, b is on",
+ "ports": {
+  "a": "a",
+  "b": "b",
+  "y": "y = a XOR b"
+ }
+}
