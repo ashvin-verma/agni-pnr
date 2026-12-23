@@ -29,7 +29,10 @@
 //! cycle at the falling edge, C at both edges.
 //!
 //! `TorchMonitor` is the measured counterpart: the exact vanilla rule
-//! applied to every torch turn-off in an MCHPRS run (interpreted engine).
+//! applied to every torch turn-off in an MCHPRS run. The turn-offs come from
+//! redpiler's own log (`Engine::with_torch_log`, the MCHPRS fork's
+//! `Compiler::log_torch_offs`) or, where the backend cannot log, from the
+//! interpreted engine (`McSim::tick`); both give the same events.
 
 use super::clocked::net_cell_arrivals;
 use crate::celllib::macro_sta::Graph as CellGraph;
@@ -420,6 +423,63 @@ pub fn analyze(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &RoutingResu
     rep
 }
 
+/// [W: Tick#Scheduled_tick]: "In Java Edition, the maximum number of scheduled
+/// ticks per game tick is 65,536."
+pub const SCHED_TICKS_MAX: u64 = 65_536;
+
+/// VAN.TICK.1: the scheduled ticks an MCHPRS run executes per redstone tick.
+/// Vanilla runs at most `SCHED_TICKS_MAX` per game tick and the Wiki does not
+/// say what becomes of the rest; MCHPRS has no limit, so a design over it
+/// would pass here and misbehave in the game. One redstone tick is two game
+/// ticks, and every component here waits an even number of game ticks
+/// (repeater 2-8, torch 2, comparator 2, lamp 4), so with inputs that change on
+/// redstone ticks all the scheduled ticks of a redstone tick fall in ONE game
+/// tick: the count per redstone tick is the count per game tick.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SchedPeak {
+    /// most scheduled ticks in one redstone tick, and that tick (rt)
+    pub peak: u64,
+    pub at: u64,
+    /// redstone ticks counted, and the scheduled ticks run in them
+    pub rt: u64,
+    pub total: u64,
+}
+
+impl SchedPeak {
+    pub fn note(&mut self, n: u64, now: u64) {
+        self.rt += 1;
+        self.total += n;
+        if n > self.peak {
+            self.peak = n;
+            self.at = now;
+        }
+    }
+    pub fn line(&self, tag: &str) -> String {
+        format!(
+            "VAN.TICK.1 measured ({}): at most {} scheduled ticks in one redstone tick (rt {}), {} in {} rt (vanilla runs at most {} per game tick)",
+            tag, self.peak, self.at, self.total, self.rt, SCHED_TICKS_MAX
+        )
+    }
+    /// Prints the line, records `sched_ticks_peak` / `sched_ticks`, and fails
+    /// at or above the vanilla maximum.
+    pub fn verdict(&self, tag: &str) -> anyhow::Result<()> {
+        println!("{}", self.line(tag));
+        crate::run::metric("sched_ticks_peak", self.peak);
+        crate::run::metric(
+            "sched_ticks",
+            serde_json::json!({"peak_rt": self.at, "counted_rt": self.rt, "total": self.total, "limit": SCHED_TICKS_MAX}),
+        );
+        anyhow::ensure!(
+            self.peak < SCHED_TICKS_MAX,
+            "SIGN-OFF FAIL: VAN.TICK.1: {} scheduled ticks in one redstone tick (rt {}); vanilla runs at most {} per game tick",
+            self.peak,
+            self.at,
+            SCHED_TICKS_MAX
+        );
+        Ok(())
+    }
+}
+
 /// Exact vanilla burnout rule on measured torch turn-offs (rt timestamps).
 #[derive(Debug, Default, Clone)]
 pub struct TorchMonitor {
@@ -441,6 +501,16 @@ pub struct TorchMonitor {
     /// interpreted engine
     pub probe: Vec<((i32, i32, i32), u8)>,
     pub probe_log: Vec<(u64, u32, u8)>,
+    /// digest of every turn-off given to `off`, in order (position and rt): two
+    /// measurements with equal digests saw the same turn-offs at the same ticks
+    /// (the interpreted engine against redpiler's turn-off log)
+    pub sig: u64,
+    /// `diag.burn_compare`: every turn-off given to `off`, in order, so that a
+    /// difference between the two engines can be shown (None: not kept)
+    pub trace: Option<Vec<((i32, i32, i32), u64)>>,
+    /// VAN.TICK.1: scheduled ticks per redstone tick of the same run (kept with
+    /// the monitor: every engine path carries it and resets it after priming)
+    pub sched: SchedPeak,
 }
 
 /// Turn-offs in one window from which a torch is listed in `TorchMonitor::hot`.
@@ -449,6 +519,15 @@ pub const HOT_OFFS: usize = 5;
 impl TorchMonitor {
     pub fn off(&mut self, pos: (i32, i32, i32), now: u64) {
         self.offs += 1;
+        if let Some(t) = &mut self.trace {
+            t.push((pos, now));
+        }
+        // FNV-1a over the event, chained
+        for w in [pos.0 as u32 as u64, pos.1 as u32 as u64, pos.2 as u32 as u64, now] {
+            for b in w.to_le_bytes() {
+                self.sig = (self.sig ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
         let limit = self.limit();
         let q = self.recent.entry(pos).or_default();
         while q.front().map_or(false, |&t| now - t > WINDOW_RT as u64) {
@@ -466,6 +545,27 @@ impl TorchMonitor {
             self.burnouts += 1;
             self.first_burn.get_or_insert((pos, now));
         }
+    }
+    /// What two measurements of the same ticks must agree on: every count, the
+    /// first burnout, the turn-off digest and each hot torch's worst window.
+    pub fn same_as(&self, o: &TorchMonitor) -> bool {
+        (self.offs, self.max_in_window, self.burnouts, self.first_burn, self.sig, self.limit())
+            == (o.offs, o.max_in_window, o.burnouts, o.first_burn, o.sig, o.limit())
+            && self.hot == o.hot
+    }
+    /// How many torches reached how many turn-offs in 30 rt, most first (`hot`: from
+    /// `HOT_OFFS` on, or the limit if that is lower); None when no torch did.
+    pub fn hot_line(&self) -> Option<String> {
+        let mut hist = std::collections::BTreeMap::new();
+        for (n, _) in self.hot.values() {
+            *hist.entry(*n).or_insert(0usize) += 1;
+        }
+        (!hist.is_empty()).then(|| {
+            format!(
+                "VAN.BURN.2 torches by most turn-offs in 30 rt: {}",
+                hist.iter().rev().map(|(n, k)| format!("{}: {}", n, k)).collect::<Vec<_>>().join(", ")
+            )
+        })
     }
     /// Turn-offs in 30 rt from which a torch counts as burning.
     pub fn limit(&self) -> usize {

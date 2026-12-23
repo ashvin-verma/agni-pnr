@@ -19,8 +19,12 @@ pub struct HoldPair {
     pub from: u32,
     pub to: u32,
     pub port: &'static str,
-    /// data arrival - clock arrival - HOLD; negative = violation
+    /// data arrival - clock arrival - HOLD; below `rest` = violation
     pub slack: i32,
+    /// the slack the pair needs: 0, or the delay of the slowest slowed repeater (a glitch filter,
+    /// hold padding) upstream of the pin, which must be at rest when the new data reaches it
+    /// (docs/hold_pad.md section 2.2)
+    pub rest: i32,
     pub data_delay: i32,
     pub gates: u32,
 }
@@ -45,6 +49,11 @@ pub struct HoldReport {
     pub in_need: i32,
     /// every analysed pair (for padding)
     pub all_pairs: Vec<HoldPair>,
+    /// clock high time the falling-launched pairs behind slowed repeaters need for their `rest`
+    /// (largest rest - slack at launch offset 0; 0 without slowed repeaters)
+    pub rest_fall: i32,
+    /// the same for the input delay: largest (capture arrival + HOLD - min path + rest)
+    pub in_rest: i32,
 }
 
 /// Guard on top of the hold bound when choosing the clock high time and the
@@ -56,10 +65,10 @@ impl HoldReport {
     /// Smallest clock high time that leaves `margin` hold slack on every
     /// pair it can help. `self` must be an analysis at launch_offset 0.
     pub fn high_for(&self, margin: i32) -> i32 {
-        self.worst_fall.map_or(0, |s| margin - s).max(super::clocked::MIN_HIGH)
+        self.worst_fall.map_or(0, |s| margin - s).max(self.rest_fall).max(super::clocked::MIN_HIGH)
     }
     pub fn apply_for(&self, margin: i32) -> i32 {
-        (self.in_need + margin).max(2)
+        (self.in_need + margin).max(self.in_rest).max(2)
     }
 }
 
@@ -83,6 +92,17 @@ pub fn analyze(
     let wd = |net: NetId, at: Option<Pos3>| -> i32 {
         at.and_then(|p| arr.get(&net).and_then(|m| m.get(&p)).copied()).unwrap_or(0)
     };
+    // A repeater slowed to D rt (a glitch filter, hold padding) answers D rt after its input changes
+    // only when it is at rest: a tick left pending by the last glitch of the cycle before reads the
+    // input when it fires, and the new value is out at once. It is at rest whenever every capture pin
+    // behind it has D rt of hold slack (docs/hold_pad.md section 2.2), so such a pin needs that much.
+    let slow = slowed_upstream(rt);
+    let sq = |net: NetId, at: Option<Pos3>| -> i32 {
+        at.and_then(|p| slow.get(&net).and_then(|m| m.get(&p)).copied()).unwrap_or(0)
+    };
+    // net -> [(next net, slowest slowed repeater on the wire into that gate)]; (flop, port) -> (net, the same)
+    let mut fwd_slow: HashMap<NetId, Vec<(NetId, i32)>> = HashMap::new();
+    let mut end_slow: HashMap<(u32, &'static str), (NetId, i32)> = HashMap::new();
     let mut rep = HoldReport::default();
     // net -> [(next net, delay)], net -> [(flop, port, wire delay)]
     let mut fwd: HashMap<NetId, Vec<(NetId, i32)>> = HashMap::new();
@@ -105,9 +125,13 @@ pub fn analyze(
                 let hold = hold - pad_of(&pad, &port);
                 if let Some(n) = conn(&port) {
                     let port = intern(&port);
-                    let w = wd(n, pin(c.id, &c.cell_type, port));
+                    let at = pin(c.id, &c.cell_type, port);
+                    let w = wd(n, at);
                     ends.entry(n).or_default().push((c.id, port, w));
                     hold_of.insert((c.id, port), hold);
+                    if !slow.is_empty() {
+                        end_slow.insert((c.id, port), (n, sq(n, at)));
+                    }
                 }
             }
             if let Some(q) = conn("Q") {
@@ -141,11 +165,31 @@ pub fn analyze(
         let d = gate_delay.unwrap_or(def.delay_ticks as i32);
         for p in def.ports.iter().filter(|p| p.direction == PortDirection::Input) {
             if let Some(n) = conn(&p.name) {
-                let w = wd(n, pin(c.id, &c.cell_type, &p.name));
+                let at = pin(c.id, &c.cell_type, &p.name);
+                let w = wd(n, at);
                 fwd.entry(n).or_default().push((out, w + d));
+                if !slow.is_empty() {
+                    fwd_slow.entry(n).or_default().push((out, sq(n, at)));
+                }
             }
         }
     }
+    // the slowest slowed repeater anywhere upstream of each net, through the gates
+    let mut up: HashMap<NetId, i32> = HashMap::new();
+    let mut work: Vec<NetId> = fwd_slow.keys().copied().collect();
+    while let Some(n) = work.pop() {
+        let here = up.get(&n).copied().unwrap_or(0);
+        for &(out, q) in fwd_slow.get(&n).into_iter().flatten() {
+            let v = here.max(q);
+            if v > up.get(&out).copied().unwrap_or(0) {
+                up.insert(out, v);
+                work.push(out);
+            }
+        }
+    }
+    let rest_of = |to: u32, port: &'static str| -> i32 {
+        end_slow.get(&(to, port)).map_or(0, |&(n, q)| q.max(up.get(&n).copied().unwrap_or(0)))
+    };
     rep.endpoints = flops.len();
     for (fid, q, c2q, fall) in &flops {
         let launch = rep.clk_arr.get(fid).copied().unwrap_or(0) + c2q;
@@ -154,14 +198,18 @@ pub fn analyze(
         for ((to, port), (t, g)) in best {
             let h = hold_of.get(&(to, port)).copied().unwrap_or(HOLD);
             let slack = launch + t - rep.clk_arr.get(&to).copied().unwrap_or(0) - h;
-            let pair = HoldPair { from: *fid, to, port, slack, data_delay: t, gates: g };
+            let rest = rest_of(to, port);
+            let pair = HoldPair { from: *fid, to, port, slack, rest, data_delay: t, gates: g };
             rep.near[[0, 8, 16, 32, 64].iter().position(|&b| slack < b).unwrap_or(5)] += 1;
             let w = if *fall { &mut rep.worst_fall } else { &mut rep.worst_rise };
             *w = Some(w.map_or(slack, |x| x.min(slack)));
             if rep.worst.as_ref().map_or(true, |x| (slack, *fid, to) < (x.slack, x.from, x.to)) {
                 rep.worst = Some(pair.clone());
             }
-            if slack < 0 {
+            if *fall && rest > 0 {
+                rep.rest_fall = rep.rest_fall.max(rest - (slack - launch_offset));
+            }
+            if slack < rest {
                 rep.violating.push(pair.clone());
             }
             rep.all_pairs.push(pair);
@@ -172,11 +220,64 @@ pub fn analyze(
     });
     for ((to, port), (t, _)) in min_paths(ports.map(|n| n.id), &fwd, &ends) {
         let h = hold_of.get(&(to, port)).copied().unwrap_or(HOLD);
-        rep.in_need = rep.in_need.max(rep.clk_arr.get(&to).copied().unwrap_or(0) + h - t);
+        let need = rep.clk_arr.get(&to).copied().unwrap_or(0) + h - t;
+        rep.in_need = rep.in_need.max(need);
+        let rest = rest_of(to, port);
+        if rest > 0 {
+            rep.in_rest = rep.in_rest.max(need + rest);
+        }
     }
     rep.violating_endpoints = rep.violating.iter().map(|v| v.to).collect::<HashSet<_>>().len();
-    rep.violating.sort_by_key(|p| (p.slack, p.from, p.to));
+    rep.violating.sort_by_key(|p| (p.slack - p.rest, p.from, p.to));
     rep
+}
+
+/// Per net: the largest delay of a slowed repeater (a glitch filter, `RoutingResult::filters`, or
+/// one hold padding raised, `RoutingResult::pads`) between the driver pin and every routed cell.
+/// Empty without filters and pads; only the nets that have one.
+fn slowed_upstream(rt: &RoutingResult) -> HashMap<NetId, HashMap<Pos3, i32>> {
+    let slow: HashMap<Pos3, i32> = rt
+        .repeaters
+        .iter()
+        .filter(|r| r.delay > 1 && (rt.pads.contains(&r.pos) || rt.filters.contains(&r.pos)))
+        .map(|r| (r.pos, r.delay as i32))
+        .collect();
+    let mut out: HashMap<NetId, HashMap<Pos3, i32>> = HashMap::new();
+    if slow.is_empty() {
+        return out;
+    }
+    let mut by_net: HashMap<NetId, Vec<&crate::router::Wire>> = HashMap::new();
+    for w in &rt.wires {
+        by_net.entry(w.net_id).or_default().push(w);
+    }
+    for (net, wires) in &by_net {
+        if !wires.iter().any(|w| w.path.iter().any(|c| slow.contains_key(c))) {
+            continue;
+        }
+        let mut m: HashMap<Pos3, i32> = HashMap::new();
+        // branches may precede their parents: repeat to a fixpoint
+        for _ in 0..=wires.len() {
+            let mut changed = false;
+            for w in wires {
+                let mut q = w.path.first().and_then(|p| m.get(p)).copied().unwrap_or(0);
+                for (i, c) in w.path.iter().enumerate() {
+                    if i > 0 {
+                        q = q.max(slow.get(c).copied().unwrap_or(0));
+                    }
+                    let e = m.entry(*c).or_insert(-1);
+                    if *e < q {
+                        *e = q;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        out.insert(*net, m);
+    }
+    out
 }
 
 type Ends = HashMap<NetId, Vec<(u32, &'static str, i32)>>;
@@ -494,4 +595,88 @@ pub fn print(r: &HoldReport, label: &str) {
             r.clk_arr.get(&v.to).copied().unwrap_or(0)
         ))
     );
+    let rest = r.violating.iter().filter(|v| v.slack >= 0).count();
+    if rest > 0 {
+        println!(
+            "HOLD ({}): {} of the violating pairs have slack >= 0 but less than the delay of a slowed repeater upstream of the pin, which must be at rest when new data reaches it (docs/hold_pad.md section 2.2)",
+            label, rest
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// counter4 with the falling-edge-launch flops, placed and routed on defaults.
+    fn built() -> (Netlist, CellLibrary, Placement, RoutingResult) {
+        let nl = crate::netlist::parse_yosys_json(&std::fs::read_to_string("examples/counter4_synth.json").unwrap()).unwrap();
+        let lib = CellLibrary::for_netlist(&nl).with_dff_fall();
+        let pl = crate::placer::place(&nl, &lib, &Default::default()).unwrap();
+        let rt = crate::router::route(&nl, &lib, &pl, &Default::default()).unwrap();
+        assert_eq!(rt.stats.failed_nets, 0);
+        (nl, lib, pl, rt)
+    }
+
+    /// Each data repeater of a real route in turn is slowed to 4 rt, as a glitch filter. Every
+    /// pin whose slack that moves is behind it and needs 4 rt of slack (`HoldPair::rest`); a pair
+    /// with less violates although its slack is not negative, and the planned high time and
+    /// input delay clear it at any margin. At the default margin the plan is what it was.
+    #[test]
+    fn a_pin_behind_a_slowed_repeater_needs_its_delay_as_slack() {
+        let (nl, lib, pl, mut rt) = built();
+        let clocks: HashSet<NetId> = nl
+            .cells
+            .iter()
+            .filter(|c| lib.is_seq(&c.cell_type))
+            .filter_map(|c| c.connections.get("C").and_then(|v| v.first()).copied())
+            .collect();
+        let plain = analyze(&nl, &lib, &pl, &rt, Some(1), 0);
+        assert!(plain.pairs > 0 && plain.all_pairs.iter().all(|p| p.rest == 0));
+        assert_eq!((plain.rest_fall, plain.in_rest), (0, 0));
+        let slack = |r: &HoldReport| -> HashMap<(u32, u32, &'static str), i32> {
+            r.all_pairs.iter().map(|p| ((p.from, p.to, p.port), p.slack)).collect()
+        };
+        let s0 = slack(&plain);
+        let (mut tried, mut behind, mut short, mut bound) = (0, 0, 0, 0);
+        for i in 0..rt.repeaters.len() {
+            let pos = rt.repeaters[i].pos;
+            if rt.wires.iter().any(|w| clocks.contains(&w.net_id) && w.path.contains(&pos)) {
+                continue;
+            }
+            tried += 1;
+            rt.repeaters[i].delay = 4;
+            rt.filters.insert(pos);
+            let r = analyze(&nl, &lib, &pl, &rt, Some(1), 0);
+            for p in &r.all_pairs {
+                assert!(p.rest == 0 || p.rest == 4, "repeater {}: rest {}", i, p.rest);
+                // a pair whose shortest path crosses the repeater is behind it
+                if p.slack != s0[&(p.from, p.to, p.port)] {
+                    assert_eq!(p.rest, 4, "repeater {}: pair {}->{}.{} moved without a rest", i, p.from, p.to, p.port);
+                }
+                assert_eq!(r.violating.iter().any(|v| (v.from, v.to, v.port) == (p.from, p.to, p.port)), p.slack < p.rest);
+                behind += (p.rest > 0) as usize;
+                short += (p.slack >= 0 && p.slack < p.rest) as usize;
+            }
+            let need = r.all_pairs.iter().filter(|p| p.rest > 0).map(|p| p.rest - p.slack).max().unwrap_or(0);
+            assert_eq!(r.rest_fall, need.max(0), "repeater {}", i);
+            // the least high time that leaves no pair short, and no less
+            let high = r.worst_fall.map_or(0, |s| -s).max(r.rest_fall);
+            assert!(r.high_for(0) >= high && r.apply_for(0) >= r.in_rest);
+            assert!(analyze(&nl, &lib, &pl, &rt, Some(1), high).violating.is_empty(), "repeater {}: high {}", i, high);
+            if high > 0 {
+                assert!(!analyze(&nl, &lib, &pl, &rt, Some(1), high - 1).violating.is_empty(), "repeater {}: high {}", i, high - 1);
+            }
+            bound += (r.rest_fall > r.worst_fall.map_or(0, |s| -s)) as usize;
+            // the default margin already leaves more than any repeater's delay
+            assert_eq!(r.high_for(MARGIN), r.worst_fall.map_or(0, |s| MARGIN - s).max(crate::sim::clocked::MIN_HIGH));
+            rt.repeaters[i].delay = 1;
+            rt.filters.remove(&pos);
+        }
+        assert!(tried > 0 && behind > 0, "{} data repeaters, {} pairs behind one", tried, behind);
+        println!(
+            "HOLD|rest|{} data repeaters slowed in turn: {} pairs behind one, {} of them short of 4 rt with slack >= 0 at high 0; the rest sets the high time in {} cases",
+            tried, behind, short, bound
+        );
+    }
 }

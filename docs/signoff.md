@@ -191,11 +191,13 @@ What it rests on, and how vanilla compares:
   risk is glitches within one cycle (a torch gate whose inputs arrive at many different times), a
   property of the paths, not of the period. Master's VAN.BURN rules (branch vanilla-compat,
   `sim::burnout`, docs/vanilla_compat.md) cover it: VAN.BURN.1 (static and per-cycle bounds,
-  printed) and VAN.BURN.2 (the vanilla rule applied to measured MCHPRS torch turn-offs; interpreted
-  engine only, a sign-off failure). Both run here on the at-speed run, i.e. at the published period
+  printed) and VAN.BURN.2 (the vanilla rule applied to measured MCHPRS torch turn-offs, a sign-off
+  failure). Both run here on the at-speed run, i.e. at the published period
   (`burn_check` with the plan's period; `BurnDyn` on the gate model; VAN.BURN.2 per `signoff.burnout`
-  on the first sign-off run, interpreted-engine windows inside the redpiler run since 2026-12-04,
-  docs/vanilla_compat.md section 3.1).
+  on the first sign-off run: interpreted-engine windows inside the redpiler run since 2026-12-04,
+  docs/vanilla_compat.md section 3.1; every cycle from redpiler's own torch turn-off log since
+  2026-12-23, section 3.3). The same run counts its scheduled ticks per redstone tick against
+  vanilla's 65,536 per game tick (VAN.TICK.1, section 3.4; a sign-off failure at the limit).
   Not rerun on the interpreted engine at the new periods in this branch (hours per CPU design).
 - **Nothing adopted here is MCHPRS-only.** Two runs instead of one, a per-cell sample time from the
   STA and a margin are all engine-independent; the old single-instant rule was not more

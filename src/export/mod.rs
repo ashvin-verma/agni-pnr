@@ -53,13 +53,16 @@ impl ExportOpts {
     }
 }
 
-/// Pads that get a lamp under them: (port bit, pad position, is input). An
-/// output tied to a constant has no pad, so no lamp; inout ports get none.
-pub fn lamp_pads(netlist: &Netlist, placement: &Placement, opts: ExportOpts) -> Vec<(String, Pos3, bool)> {
+/// Port bits the lamp keys cover: (port bit, is input, the constant an output
+/// bit is tied to). An output nothing drives reads 0 and has no pad either: it
+/// counts as tied to 0. Inout ports get no lamp.
+fn lamp_ports(netlist: &Netlist, opts: ExportOpts) -> Vec<(String, bool, Option<bool>)> {
     let mut out = Vec::new();
     if !opts.any() {
         return out;
     }
+    let driven: std::collections::HashSet<crate::netlist::NetId> =
+        netlist.nets.iter().filter(|n| n.driver.is_some()).map(|n| n.id).collect();
     for port in &netlist.ports {
         let input = match port.direction {
             PortDir::Input if opts.input_lamps => true,
@@ -70,16 +73,114 @@ pub fn lamp_pads(netlist: &Netlist, placement: &Placement, opts: ExportOpts) -> 
         for bit_idx in 0..port.net_ids.len().max(1) {
             let name = if multi_bit { format!("{}[{}]", port.name, bit_idx) } else { port.name.clone() };
             let n = port.net_ids.get(bit_idx).copied();
-            if !input && (n == Some(crate::netlist::CONST0_NET) || n == Some(crate::netlist::CONST1_NET)) {
-                log::warn!("output {} is a constant: no pad, so no lamp", name);
-                continue;
-            }
-            if let Some(pos) = placement.port_positions.get(&name) {
-                out.push((name, *pos, input));
-            }
+            let constant = match n {
+                Some(crate::netlist::CONST0_NET) if !input => Some(false),
+                Some(crate::netlist::CONST1_NET) if !input => Some(true),
+                Some(id) if !input && !driven.contains(&id) => Some(false),
+                _ => None,
+            };
+            out.push((name, input, constant));
         }
     }
     out
+}
+
+/// Port bits that must stand on a lamp with the keys in `opts`: every bit a
+/// key covers that has a pad (an input, also one that drives nothing: its
+/// lever stands on its own dust; an output that is driven).
+pub fn lamps_wanted(netlist: &Netlist, opts: ExportOpts) -> Vec<String> {
+    lamp_ports(netlist, opts).into_iter().filter(|p| p.2.is_none()).map(|p| p.0).collect()
+}
+
+/// Pads that get a lamp under them: (port bit, pad position, is input). An
+/// output tied to a constant has no pad, so no lamp (`check_lamps` reports it);
+/// inout ports get none.
+pub fn lamp_pads(netlist: &Netlist, placement: &Placement, opts: ExportOpts) -> Vec<(String, Pos3, bool)> {
+    let mut out = Vec::new();
+    for (name, input, constant) in lamp_ports(netlist, opts) {
+        if constant.is_some() {
+            continue;
+        }
+        if let Some(pos) = placement.port_positions.get(&name) {
+            out.push((name, *pos, input));
+        }
+    }
+    out
+}
+
+/// `export.output_lamps` with an output that is the constant 1 and has no pad:
+/// it would have to show lit and shows nothing. An error names the bits. This
+/// needs only the netlist, so `do_pnr` asks before it routes. (A constant
+/// output named in `place.pads` has a pad: `netlist::tie_constant_pads`.)
+pub fn check_lamp_constants(netlist: &Netlist, opts: ExportOpts) -> Result<()> {
+    let const1: Vec<String> =
+        lamp_ports(netlist, opts).into_iter().filter(|p| p.2 == Some(true)).map(|p| p.0).collect();
+    anyhow::ensure!(
+        const1.is_empty(),
+        "export.output_lamps: {} outputs are the constant 1 and have no pad, so no lamp can show them lit: {}. Pin them with place.pads (a pinned constant output gets a pad, driven by a tie cell), or turn export.output_lamps off",
+        const1.len(),
+        const1.join(" ")
+    );
+    Ok(())
+}
+
+/// With a lamp key on, the lamps built must be the lamps wanted: every pad the
+/// key covers stands on its lamp, and no output is the constant 1 without a
+/// pad (`check_lamp_constants`). An error names them. `lamps`: what
+/// `lamp_blocks` returned for the layout. An unpinned output tied to 0 has no
+/// pad and no lamp, which is the right picture: a warning. While nets are
+/// unrouted the layout is not signed off anyway, and pads without dust only
+/// warn.
+pub fn check_lamps(
+    netlist: &Netlist,
+    placement: &Placement,
+    routing: &RoutingResult,
+    lamps: &[(String, Pos3)],
+    opts: ExportOpts,
+) -> Result<()> {
+    if !opts.any() {
+        return Ok(());
+    }
+    let built: std::collections::HashSet<&str> = lamps.iter().map(|l| l.0.as_str()).collect();
+    check_lamp_constants(netlist, opts)?;
+    let (mut missing, mut const0) = (Vec::new(), Vec::new());
+    let mut wanted = 0usize;
+    for (name, _, constant) in lamp_ports(netlist, opts) {
+        match constant {
+            Some(true) => {}
+            Some(false) => const0.push(name),
+            None => {
+                wanted += 1;
+                if !built.contains(name.as_str()) {
+                    missing.push(match placement.port_positions.get(&name) {
+                        Some(p) => format!("{} at ({}, {}, {})", name, p.x, p.y, p.z),
+                        None => format!("{} (no pad position)", name),
+                    });
+                }
+            }
+        }
+    }
+    if !const0.is_empty() {
+        log::warn!(
+            "export.output_lamps: {} outputs are the constant 0 (or driven by nothing) and have no pad, so no lamp (a constant named in place.pads gets a pad and a dark lamp): {}",
+            const0.len(),
+            const0.join(" ")
+        );
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let msg = format!(
+        "export lamps: {} of {} pads got no lamp: {}. A pad gets its lamp when its own routed dust is on the pad and the block under it is the exporter's support block",
+        missing.len(),
+        wanted,
+        missing.join(", ")
+    );
+    if routing.stats.failed_nets > 0 {
+        log::warn!("{} ({} nets are unrouted)", msg, routing.stats.failed_nets);
+        return Ok(());
+    }
+    anyhow::bail!(msg)
 }
 
 /// Emit `<schem>.ports.json` mapping every port-bit endpoint name to its
@@ -123,6 +224,15 @@ fn write_ports_sidecar(
             } else {
                 port.name.clone()
             };
+            // a constant output has no pad: it is listed by value, whether or
+            // not the placer gave it a position (a pinned one has none)
+            let n = port.net_ids.get(bit_idx).copied();
+            if port.direction == PortDir::Output
+                && (n == Some(crate::netlist::CONST0_NET) || n == Some(crate::netlist::CONST1_NET))
+            {
+                sidecar.const_outputs.insert(endpoint_name, n == Some(crate::netlist::CONST1_NET));
+                continue;
+            }
             let Some(pos) = placement.port_positions.get(&endpoint_name) else {
                 continue;
             };
@@ -132,12 +242,7 @@ fn write_ports_sidecar(
                     sidecar.inputs.insert(endpoint_name, rel);
                 }
                 PortDir::Output => {
-                    let n = port.net_ids.get(bit_idx).copied();
-                    if n == Some(crate::netlist::CONST0_NET) || n == Some(crate::netlist::CONST1_NET) {
-                        sidecar.const_outputs.insert(endpoint_name, n == Some(crate::netlist::CONST1_NET));
-                    } else {
-                        sidecar.outputs.insert(endpoint_name, rel);
-                    }
+                    sidecar.outputs.insert(endpoint_name, rel);
                 }
                 PortDir::InOut => {
                     sidecar.inputs.insert(endpoint_name.clone(), rel);
@@ -193,7 +298,8 @@ pub fn assemble_layout<'a>(
 
 /// The lamps `assemble_layout_with` places: (port bit, lamp position). A pad
 /// gets one when its own routed dust is on the pad and the block under it is
-/// the exporter's support stone.
+/// the exporter's support stone. A pad left without one is an export error
+/// (`check_lamps`).
 pub fn lamp_blocks(
     netlist: &Netlist,
     placement: &Placement,
@@ -205,7 +311,7 @@ pub fn lamp_blocks(
         let below = Pos3::new(pad.x, pad.y - 1, pad.z);
         match (block_map.get(&pad), block_map.get(&below)) {
             (Some(Placed::Wire { .. }), Some(Placed::Support | Placed::Lamp)) => out.push((name, below)),
-            (a, b) => log::warn!("no lamp under pad {} at {:?}: pad is {:?}, the block under it {:?}", name, pad, a, b),
+            (a, b) => log::debug!("no lamp under pad {} at {:?}: pad is {:?}, the block under it {:?}", name, pad, a, b),
         }
     }
     out
@@ -346,6 +452,7 @@ pub fn export_schem_with(
 ) -> Result<Pos3> {
     let placed = assemble_layout_with(netlist, celllib, placement, routing, opts);
     let lamps = lamp_blocks(netlist, placement, &placed, opts);
+    check_lamps(netlist, placement, routing, &lamps, opts)?;
     let mut block_map: HashMap<Pos3, String> =
         placed.iter().map(|(p, b)| (*p, placed_block_string(b, routing))).collect();
     drop(placed);

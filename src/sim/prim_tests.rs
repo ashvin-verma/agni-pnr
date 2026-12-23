@@ -916,3 +916,168 @@ fn two_filtered_inputs_cannot_burn_a_torch() {
     }
     println!("PRIM|two-pin merge behind delay-4 filters|max {} turn-offs in 30 rt", worst);
 }
+
+// ---------------------------------------------------------------- slowed wire, not at rest
+//
+// The two bounds above are measured from rest. A clocked design drives a wire again while the
+// last glitch of the cycle before may still be in it. Here that glitch (1 rt wide, the worst
+// case: it is stretched to the largest delay) falls at L and the first edge of the next cycle
+// arrives at F = L + gap. By the model the old value is settled from L + sum + max - 1 on and
+// the new one shows no earlier than F + sum; a capture pin samples between the two.
+//
+// When the gap is short the old value never shows: a repeater's pending tick reads the input
+// when it fires, so the stretched glitch and the new edge merge. Measured here: the model's
+// window is then at most `max` rt wide (`max - 1` on a routed wire, where dust lies between the
+// repeaters; `max` when a repeater feeds the slowed one directly, because its tick comes first
+// within an rt). A capture pin with S rt of hold slack has a window of at least S + 1 rt
+// (setup 2, hold -1), so with S >= max it cannot sit in such a window: `hold::analyze` asks
+// that slack of every pin behind a slowed repeater (`HoldPair::rest`, docs/hold_pad.md
+// section 2.2). In a window wider than `max` both bounds hold as from rest, and the late bound
+// holds whatever the gap. Times are the rt `filter_step` logs, as in the test from rest: an
+// answer to a lever change at t shows at t + delay (a window taken one rt later counts the rt in
+// which the new edge shows on time).
+
+/// as `chain_rig` with the repeaters back to back: each feeds the next one directly
+fn tight_rig(delays: &[u8]) -> (Rig, BlockPos, BlockPos) {
+    let mut r = Rig::new();
+    let lever = r.lever(0, 0, 0);
+    r.wire(1, 0, 0);
+    let mut x = 2;
+    for &delay in delays {
+        r.support(x, 0, 0);
+        r.put(x, 0, 0, Block::Repeater(Repeater { delay, facing: Dir::West, locked: false, powered: false }));
+        x += 1;
+    }
+    r.wire(x, 0, 0);
+    r.finish();
+    assert!(!r.clash && r.read(p(x, 0, 0)) == 0);
+    (r, lever, p(x, 0, 0))
+}
+
+/// The widest window of the model in which the old value never shows, and the gaps where it does not.
+fn not_at_rest(delays: &[u8], tight: bool) -> (u64, Vec<u64>) {
+    let rig = |d: &[u8]| if tight { tight_rig(d) } else { chain_rig(d) };
+    let sum: u64 = delays.iter().map(|&d| d as u64).sum();
+    let max: u64 = delays.iter().map(|&d| d as u64).max().unwrap();
+    // the worst case itself, every gap
+    let (mut widest, mut bad_gaps) = (0u64, Vec::new());
+    for gap in 1..=3 * max + 4 {
+        let (mut r, lv, out) = rig(delays);
+        let (mut t, mut last, mut changes) = (0u64, false, Vec::new());
+        filter_step(&mut r, lv, out, true, &mut t, &mut last, &mut changes);
+        let l_in = t; // the lever falls in the step that starts now
+        let mut trace: Vec<(u64, bool)> = Vec::new();
+        for _ in 0..gap {
+            filter_step(&mut r, lv, out, false, &mut t, &mut last, &mut changes);
+            trace.push((t, last));
+        }
+        let f_in = t; // the lever rises (new data) in the step that starts now
+        for _ in 0..3 * sum + 12 {
+            filter_step(&mut r, lv, out, true, &mut t, &mut last, &mut changes);
+            trace.push((t, last));
+        }
+        assert!(last, "{:?} gap {}: the output ends at the new value", delays, gap);
+        // in the rt `filter_step` logs, as the tests above: an answer to a lever change at t shows at t + delay
+        let (settled_old, new_earliest) = (l_in + sum + max - 1, f_in + sum);
+        let wrong = trace.iter().any(|&(tt, v)| tt >= settled_old && tt < new_earliest && v);
+        if wrong {
+            bad_gaps.push(gap);
+            widest = widest.max(new_earliest - settled_old);
+        }
+        if new_earliest > settled_old + max {
+            assert!(!wrong, "{:?} gap {}: the old value is missing in a window of {} rt: {:?}", delays, gap, new_earliest - settled_old, changes);
+            assert_eq!(changes.last(), Some(&new_earliest), "{:?} gap {}: the new edge shows sum rt after it", delays, gap);
+        }
+    }
+
+    // random trains: an old one, a quiet gap, a new one
+    let (mut r, lv, out) = rig(delays);
+    let (mut t, mut last, mut changes) = (0u64, false, Vec::new());
+    let mut g = Lcg(23 + sum + tight as u64);
+    let mut on = false;
+    let (mut wide, mut narrow_wrong, mut latest) = (0, 0, 0u64);
+    for trial in 0..400 {
+        assert_eq!(last, on, "{:?} trial {} starts at rest", delays, trial);
+        changes.clear();
+        let mut trace: Vec<(u64, bool)> = Vec::new();
+        let mut l_in = None;
+        for _ in 0..1 + g.next(10) {
+            if g.next(2) == 0 {
+                on = !on;
+                l_in = Some(t);
+            }
+            filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+            trace.push((t, last));
+        }
+        let old = on;
+        for _ in 0..g.next(3 * max + 3) {
+            filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+            trace.push((t, last));
+        }
+        // the new train starts with a change
+        let f_in = t;
+        let mut last_in = t;
+        on = !on;
+        filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+        trace.push((t, last));
+        for _ in 0..g.next(10) {
+            if g.next(2) == 0 {
+                on = !on;
+                last_in = t;
+            }
+            filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+            trace.push((t, last));
+        }
+        for _ in 0..3 * sum + 12 {
+            filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+            trace.push((t, last));
+        }
+        assert_eq!(last, on, "{:?} trial {}: the output ends at the input's value", delays, trial);
+        if let Some(&b) = changes.last() {
+            assert!(b <= last_in + sum + max - 1, "{:?} trial {}: last answer {} rt after the last input change", delays, trial, b - last_in);
+            latest = latest.max(b.saturating_sub(last_in));
+        }
+        let Some(l_in) = l_in else { continue };
+        let (settled_old, new_earliest) = (l_in + sum + max - 1, f_in + sum);
+        if new_earliest <= settled_old {
+            continue;
+        }
+        let wrong = trace.iter().any(|&(tt, v)| tt >= settled_old && tt < new_earliest && v != old);
+        if new_earliest - settled_old > max {
+            assert!(!wrong, "{:?} trial {}: the old value is missing in a window of {} rt", delays, trial, new_earliest - settled_old);
+            wide += 1;
+        } else if wrong {
+            narrow_wrong += 1;
+            widest = widest.max(new_earliest - settled_old);
+        }
+    }
+    println!(
+        "PRIM|slowed wire {:?}{} not at rest|the old value is missing in windows of up to {} rt (after a 1-rt glitch: gaps {:?}); random trains: {} windows wider than {} rt all hold, {} narrower ones do not; latest answer {} rt after the last input change (bound {})",
+        delays,
+        if tight { ", repeaters back to back," } else { "" },
+        widest,
+        bad_gaps,
+        wide,
+        max,
+        narrow_wrong,
+        latest,
+        sum + max - 1
+    );
+    (widest, bad_gaps)
+}
+
+#[test]
+fn slowed_chain_not_at_rest() {
+    let chains: [&[u8]; 10] = [&[4], &[4, 4], &[4, 4, 4], &[2, 4, 1, 3], &[3], &[2], &[1, 4], &[4, 1], &[3, 4], &[4, 2]];
+    for delays in chains {
+        let max: u64 = delays.iter().map(|&d| d as u64).max().unwrap();
+        // a routed wire, dust between the repeaters: the old value is missing in windows of up to max - 1 rt
+        let (widest, bad) = not_at_rest(delays, false);
+        assert_eq!((widest, bad), (max - 1, (max..=2 * max - 2).collect::<Vec<u64>>()), "{:?}", delays);
+        // back to back, a repeater that feeds a slowest one ticks before it within an rt: one rt more
+        let fed = delays.iter().enumerate().any(|(i, &d)| d as u64 == max && i > 0);
+        let want = if fed { max } else { max - 1 };
+        let (widest, bad) = not_at_rest(delays, true);
+        assert_eq!((widest, bad), (want, (max..=max + want - 1).collect::<Vec<u64>>()), "{:?} back to back", delays);
+    }
+}

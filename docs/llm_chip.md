@@ -10,7 +10,10 @@ symbols the chip writes in MCHPRS are the symbols of a Python integer reference,
 
 **Result** (`place.layers: 4`, defaults, seed 1, section 4.2): 0 failed nets, 0 HARD, 0 router
 and hold violations, LVS PASS, at speed and every-pin lockstep clean over the whole demo (2,983
-cycles), 0 burnouts, CHECK PASS. 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
+cycles), CHECK PASS. **One torch would burn out in vanilla**: the sign-off of 2026-12-17 measured torch
+burnout over 200 of the 2,983 cycles and found none; every cycle measured on 2026-12-23 shows one
+torch at 8 turn-offs in 30 rt, at rt 875,715 (cycle 1,609). Do not paste this build; it is being signed
+off again with every cycle measured (section 4.3). 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
 blocks, 10,573 chunks). The clock is 544 rt and a symbol takes 42 clocks = 22,848 rt: **38
 minutes per symbol in a vanilla world (1.6 per hour), 3.1 s in MCHPRS (1,170 per hour)**. With
 its clock generator attached (`tools/mc/clockgen.py`), the chip runs the whole demo in MCHPRS
@@ -371,7 +374,8 @@ output-layer ROMs 32 x 64, font ROM 32 x 35, program ROM 256 x 32, register file
 | clock | **544 rt** (raw STA 494 = reg2reg 348 + high 146, x 1.1) |
 | at speed, 544 rt | 0 of 2,983 cycles differ on the ports, 0 of 11.2M state reads wrong |
 | lockstep, every pin, 678 rt | **0 of 2,983 cycles differ** (36,757 pins + 334 ports each) |
-| burnouts (interpreted, 200 cycles incl. the hottest) | **0** (at most 7 turn-offs of one torch in 30 rt; vanilla burns at 8) |
+| burnouts, 200 of 2,983 cycles (0-99 and 1974-2073; the sign-off of 2026-12-17) | 0 (at most 7 turn-offs of one torch in 30 rt; vanilla burns at 8) |
+| burnouts, all 2,983 cycles (2026-12-23) | **1**: a torch at 8 turn-offs, rt 875,685 to 875,715 (cycle 1,609), schematic (506, 25, 939); 192 more torches reach 7 and 384 reach 6 |
 | CHECK | **PASS** |
 | place and route / whole flow / peak memory | 2,403 s / 4,716 s / 2.5 GB |
 
@@ -390,6 +394,24 @@ layer (arrival 203 rt), the data path between them is 40 rt. The clock is a plai
 (arrivals 2 .. 240 rt), so a macro a thousand blocks across has that skew to its own
 consumers built in. The same skew is in the 348 rt of reg2reg. The adder tree is busy rather
 than slow: its NAND torches are the ones at 7 turn-offs in 30 rt.
+
+### 4.3 Torch burnout, every cycle measured (2026-12-23)
+
+Vanilla burns out a torch at its 8th turn-off within 30 rt. The sign-off of 2026-12-17 (build `l4a`,
+544 rt) and the free run of section 6.1 measured windows only, on the interpreted engine: 200 of 2,983
+cycles, and 74,400 rt of the free run. Both saw at most 7 and reported 0 burnouts. Redpiler's torch
+turn-off log (docs/vanilla_compat.md section 3.3) measures every cycle of the same worlds under the
+levers of the sign-off run:
+
+| build | clock | sign-off's 200 cycles: most turn-offs | all 2,983 cycles: most turn-offs | torches at 8 / 7 / 6 / 5 | where |
+|---|---|---|---|---|---|
+| `l4a`, the published one | 544 rt | 7 | **8: one torch burns out** | 1 / 192 / 384 / 394 | rt 875,685 to 875,715, cycle 1,609, torch at schematic (506, 25, 939) |
+| `l4a_m7`: the same route, 33 glitch filters on the torches the windows showed at 7 | 557 rt | 6 | **8: one torch burns out** | 1 / 135 / 400 / 401 | rt 1,181,282 to 1,181,312, cycle 2,120, torch at (466, 25, 1225) |
+
+The interpreted engine sees the same burnout in `l4a` at the same ticks. The two torches are not the
+same one: filtering the torches the windows showed did not reach the one that burns. Neither build
+is fit for a vanilla world. The chip is being signed off again on the same placement with every
+cycle measured; its result replaces this line.
 
 ## 5. Speed
 
@@ -419,7 +441,7 @@ per token) the chip is 87 times faster per token with 16 times the weights.
 
 | files | |
 |---|---|
-| `vanilla/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | **the one to paste**: the signed-off chip with its clock generator attached. 1521 x 57 x 1732 blocks, levers `run` (the clock) and `resetn`, 334 lamps; labels for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`: title, how to start it, one area label over the lamp line); 49 `forceload add` commands for 10,670 chunks |
+| `vanilla/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | the chip of 2026-12-17 with its clock generator attached. **Do not paste it: one of its torches would burn out in vanilla (section 4.3).** 1521 x 57 x 1732 blocks, levers `run` (the clock) and `resetn`, 334 lamps; labels for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`: title, how to start it, one area label over the lamp line); 49 `forceload add` commands for 10,670 chunks |
 | `free_l4a/` | the run that made and proved it (section 6.1): the generator alone (`clock.schem`), its traces, `free.trace` |
 | `signoff/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | the sign-off's own vanilla export, without a generator: the clock is the lever `clk`, one on / off per step |
 | `signoff/metrics.json`, `signoff/flow.log` | the sign-off run's QoR and log |
@@ -440,7 +462,8 @@ Coordinates below are those of `vanilla/pico_lm.schem`.
 - **Reset.** `resetn` off for at least 12 clocks (4 for the CPU, 8 more shift the lamp line
   blank), then on. A pasted world starts in the settled reset state, lamps dark.
 - **Vanilla parity** rests on the flow's sign-off (docs/vanilla_compat.md, public
-  documentation only): 0 burnouts measured on the interpreted engine, lamps lit by their own
+  documentation only): 0 burnouts in the 200 cycles it measured, but 1 over all cycles
+  (section 4.3), lamps lit by their own
   pad only (`ERC.LAMP.1` 0), nothing above the lamps (`DRC.PAD.1` 0). A lamp turns off 2 rt
   after its pad (docs/pads.md); nothing reads a lamp.
 
@@ -486,7 +509,7 @@ two binaries write the same trace (1,100 cycles, 86 ports and 85 lamps), byte fo
 | ports | **2,970 of 2,970 cycles equal the RTL vectors port for port** (334 ports), from the 15th edge, 421 rt after the reset lever |
 | lamps | all 334 lamps of the sidecar lit exactly when their pad is powered, in all 2,970 cycles |
 | text | `alice of the didn't fell it seemed to her the said have it is a too much` = the integer reference; the lamps end on `too much` |
-| burnouts | **0** in the 74,400 interpreted rt, design and generator together: 896,798 torch turn-offs, at most 7 of one torch in 30 rt (vanilla burns at 8, and 7 is what sign-off measured). The first stretch is 37 cycles with no symbol in them; the second, ticks 1,075,802 to 1,130,202, is 100 cycles in which 3 symbols enter the lamp line, 2 of them computed from start to end inside it, and the lamps change 5 times |
+| burnouts | 0 in the 74,400 interpreted rt, design and generator together (the burnout of section 4.3 lies outside them): 896,798 torch turn-offs, at most 7 of one torch in 30 rt (vanilla burns at 8, and 7 is what sign-off measured). The first stretch is 37 cycles with no symbol in them; the second, ticks 1,075,802 to 1,130,202, is 100 cycles in which 3 symbols enter the lamp line, 2 of them computed from start to end inside it, and the lamps change 5 times |
 | reset at every phase | 544 releases at 544 phases, 14.2M rt: **all 544 start as the vectors do** (19,808 cycles compared port for port; 334 lamps, 6.6M samples). The release is taken in at the first clock edge after the lever when the lever moves 1 to 494 rt after an edge, and one edge later when it moves in the last 49 rt before an edge or on the edge's own tick |
 | verdict | **FREE RUN PASS**, **RESET SWEEP PASS** |
 
