@@ -420,6 +420,62 @@ NOR then lit for one tick that the interpreted engine does not have (549 turn-of
 Fixed in the fork (`TickScheduler::take_far`, commit a05667d); legacy mode, the default that
 sign-off runs in, has no tick that far ahead and was equal before the fix.
 
+**Measured: equality (2026-12-23).** Every comparison made came out equal. "Digest" is the
+monitor's hash over the position and tick of every turn-off.
+
+| design | compared | rt compared | turn-offs, log / interpreted | max per torch in 30 rt | burnouts | how |
+|---|---|---|---|---|---|---|
+| fork test circuit (5 torches), legacy and in-world burnout | whole run | 1,500 | equal, torch by torch and tick by tick | – | – | `tests/torch_offs.rs` |
+| counter4, shift8, adder4, alu4, inputs hammered | whole run, 4 windows, limit 5 | 2,400 | 1,951 / 5,212 / 3,617 / 10,592, each equal | 8 / 8 / 12 / 6 | 1,632 / 3,264 / 295 / 0 | `torch_log_matches_interp` |
+| picorv32 p11 (5,589 cells) | cycles 0-99 and 412-511 (hot) | 94,830 | 219,804 / 219,804 | 3 / 3 | 0 / 0 | `diag.burn_compare`, digest 0949c6b71c7c1fd7 on both; also the interpreted figure of 2026-12-09 |
+| picorv32 p11 | all 1,108 cycles (`signoff.burnout: full`) | 525,613 | 1,251,744 / 1,251,744 | 3 / 3 | 0 / 0 | `diag.burn_compare`, digest a1576d6dbdd426c7 on both |
+| SHA-256 seed 2 (12,868 cells), as routed | all 297 cycles | 156,532 | 3,256,905 / 3,256,905 | 8 / 8 | 2 / 2, the first at (1022, 20, 1456) rt 81623 in both | log today against the interpreted `full` run archived 2026-12-09 (section 3.2); the hot-torch histogram (8: 2, 7: 120, 6: 872, 5: 519) is the same |
+| SHA-256 seed 2, after the 3 filters | all 297 cycles | 156,532 | 3,250,152 / 3,250,152 | 7 / 7 | 0 / 0 | the same pair of runs (7: 120, 6: 866, 5: 523 in both) |
+| SHA-256 seed 2, as routed | cycles 0-99 and 126-225 (hot) | 105,430 | 2,325,393 / 2,325,393 | 8 / 8 | 2 / 2, the first at (1022, 20, 1456) rt 81623 in both | `diag.burn_compare`, digest ad85ec698feee1f8 on both |
+| SHA-256 seed 2, after the 3 filters | the same cycles | 105,430 | 2,320,501 / 2,320,501 | 7 / 7 | 0 / 0 | `diag.burn_compare`, digest 3f4fbc68b541e646 on both |
+| SERV seed 1 (5,343 cells) | cycles 0-99 and 1852-1951 (hot) of 3,869 | 72,430 | 511,379 / 511,379 | 3 / 3 | 0 / 0 | `diag.burn_compare`, digest 3685079bf55cde4a on both |
+| romseq (93 cells) | all 122 cycles | 15,989 | 10,431 / 10,431 | 5 / 5 | 0 / 0 | `diag.burn_compare`, digest c8251479b7bc6fcf on both |
+| rombank16 (1,600 cells) | all 122 cycles | 28,781 | 252,688 / 252,688 | 7 / 7 | 0 / 0 | the same, digest 82a1a8fd2d30cb89 on both |
+| rombank32b (3,448 cells) | all 122 cycles | 50,306 | 673,122 / 673,122 | 7 / 7 | 0 / 0 | the same, digest 7c917e634f8e55dc on both |
+| pico_tdma8n SoC (16,169 cells), signed-off world | 60 cycles on its own clock | 28,810 | 213,294 / 213,294 | 3 / 3 | 0 / 0 | `sim-world` with and without `--interp all`, digest a1257062ea0b8849 on both |
+| vx_soc2 GPU SoC (36,255 cells, 115,556 torches), signed-off world | 30 cycles on its own clock | 15,400 | 458,847 / 458,847 | 2 / 2 | 0 / 0 | the same, digest c3a85fd1ae1d9944 on both |
+
+SHA-256 seed 2 is the design that burns (section 3.2): the log finds the same two burnouts at
+the same torch and tick, the repair inserts the same 3 filters, and the second round is clean
+with the same counts.
+
+**Measured: time (2026-12-23).** Wall time of the same measurement on both engines. The machine
+was shared with other jobs all day, so compare within a row; "archived" figures are sign-offs of
+2026-12-09 to 2026-12-23 on the interpreted engine.
+
+| design | measurement | interpreted (old) | turn-off log (new) | ratio |
+|---|---|---|---|---|
+| picorv32 p11 | the burnout run in `window` mode: 200 of 1,108 cycles measured, 525,613 rt run | 155.0 s (127 s interpreted + 11 s compiles + the rest on redpiler) | 30.1 s | 5.1x |
+| picorv32 p11 | the burnout run, every cycle (525,613 rt) | 732.0 s | 36.2 s | 20x |
+| SHA-256 seed 2 | the burnout run, every cycle (156,532 rt) | 1,301.7 s (archived) | 54 s | 24x |
+| SHA-256 seed 2 | the burnout run in `window` mode (200 of 297 cycles measured, 156,532 rt run), round 1 / round 2 | 1,505.0 s / 1,888.2 s | 74.1 s / 51.4 s | 20x / 37x |
+| SERV seed 1 | the burnout run in `window` mode: 200 of 3,869 cycles measured, 1,400,939 rt run | 408.5 s (267 s interpreted + 11 s compiles + the rest on redpiler) | 130.0 s | 3.1x |
+| SERV seed 1 | the burnout run, every cycle (1,400,939 rt) | not run | 153.0 s | |
+| rombank16 / rombank32b | the burnout run, every cycle (28,781 / 50,306 rt) | 195.8 s / 1,055.8 s | 5.1 s / 19.8 s | 38x / 53x |
+| pico_tdma8n, 28,810 rt | every tick, `sim-world` | 112.6 s | 1.4 s | 80x |
+| vx_soc2, 15,400 rt | every tick, `sim-world` | 157.0 s | 2.9 s | 54x |
+
+What a whole sign-off gains is the interpreted time of its burnout runs, once per repair round:
+
+| design | flow | old (window mode, 200 cycles measured) | new (default, every cycle measured) |
+|---|---|---|---|
+| picorv32 p11 | whole flow | about 686 s today (estimated: the `diag.burn_compare` flow, 716 s, less its extra log run of 30 s); 696.4 s archived | 576 s |
+| SHA-256 seed 2 | whole flow, one repair round | 4,567.2 s (archived) | 1,566.9 s |
+
+Designs signed off by others in the old mode, and the same worlds replayed here on their own
+clock with the log (`sim-world`, levers `clk` and `resetn` only):
+
+| design | old: 200 cycles interpreted, in its sign-off | new: `sim-world` with the log |
+|---|---|---|
+| pico_lm (picorv32 + LM chip, 11,935 cells) | 108,830 rt in 978.4 s | 900 cycles, 489,610 rt in 62.9 s |
+| tpu16 (19,357 cells) | 52,630 rt in 1,002.9 s | all 256 cycles, 67,338 rt in 18.9 s |
+| vx_soc2 (36,255 cells) | 102,630 rt in 828 s | 200 cycles, 102,610 rt in 15.3 s |
+
 ### 3.4 Scheduled ticks per game tick: VAN.TICK.1 (2026-12-23)
 
 Code: `sim::burnout::SchedPeak` (carried by the torch monitor), `McSim::tick`, `Engine::tick`,
@@ -469,6 +525,27 @@ tick.
 more components in one tick is not seen (the static ceiling is the component count above). Other
 scheduled ticks in the same world (water, other redstone) add to the game's count. And that
 MCHPRS schedules a tick exactly where vanilla does is [S] for the fork, [U] against the game.
+
+**Measured (2026-12-23).** Every design is far below the limit; the largest peak is 4 % of it.
+
+| design | cells | run | peak scheduled ticks in one redstone tick | where | mean per rt | of 65,536 |
+|---|---|---|---|---|---|---|
+| picorv32 p11 (regfile macro) | 5,589 | sign-off: 1,108 cycles at 474 rt | 170 | rt 18,248, cycle 38 | 36 | 0.26 % |
+| SHA-256 seed 2 | 12,868 | sign-off: 297 cycles at 527 rt | 1,550 (1,549 after the filters) | rt 98,451, cycle 186 | 266 | 2.4 % |
+| SERV seed 1 | 5,343 | sign-off: 3,869 cycles at 362 rt | 453 | rt 399,528, cycle 1,103 | 75 | 0.69 % |
+| rombank32b | 3,448 | sign-off: 122 cycles at 409 rt | 1,108 | rt 19,487, cycle 47 | 337 | 1.7 % |
+| pico_tdma8n SoC | 16,169 | `sim-world` replay, 60 cycles at 480 rt | 449 | rt 28,132, cycle 58 | 113 | 0.7 % |
+| pico_lm (picorv32 + LM chip) | 11,935 | replay, 900 of 2,983 cycles at 544 rt | 2,609 | rt 408,328, cycle 750 | 278 | 4.0 % |
+| tpu16 | 19,357 | replay, all 256 cycles at 263 rt | 1,294 | rt 49,654, cycle 188 | 486 | 2.0 % |
+| vx_soc2 GPU SoC (115,556 torches) | 36,255 | replay, 200 of 5,781 cycles at 513 rt | 883 | rt 37,218, cycle 72 | 306 | 1.3 % |
+
+The sign-off rows cover the whole testbench; the replays cover the cycles given (a signed-off,
+self-contained world on its published clock, reset released in cycle 4), so a later cycle of the
+longer programs could be higher. The interpreted engine counted the same in every comparison of
+section 3.3 (p11: 19,071,214 ticks and a peak of 170 on both; pico_tdma8n and vx_soc2: the same
+totals, peaks and peak ticks). The peak does not follow the cell count: it follows how much
+switches on one edge (pico_lm's 2,609 against vx_soc2's 883 on three times the cells), which is
+what a dense memory that moves many bits at once would raise.
 
 ## 4. Analog nets
 
