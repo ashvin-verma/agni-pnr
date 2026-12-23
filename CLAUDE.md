@@ -1079,3 +1079,22 @@ an interpreter of the pack's commands on MCHPRS.
   in mid-test, mid-`test_all`, mid-placement. `selftest_check_free.py`: the same for a `free_run`.
 - **Durations**: `test_all` of pack1 is 39,642 game ticks (33 min at 20/s; the calculator's 256
   vectors are 29). Use `/tick sprint`; everything is counted in game ticks.
+
+## Shift loop macro (branch shift-loop, 2026-12-23)
+
+`docs/ram_macro.md` section 8. A store written and scanned in a fixed order (a key/value cache): one
+chain of repeater latches per bit, one stage per word, moved one place per advance. 29.9 blocks^3 and
+13.1 placed blocks per bit at 512 x 64, against 448 and 91 for the RAM macro.
+- **Use**: RTL instances of `agni_shift #(.W, .L)` (or `agni_shift_bank`, which keeps all but one loop
+  still); synthesis reads `examples/shift/agni_shift_bb.v` (a black box, L must be set); then
+  `synthesis.memories.shift: macro`. Off by default. `examples/shift/demo.sh`, `farm/designs/shifttest.yaml`.
+- **One rule keeps a stage safe**: along a chain the next latch's lock switches at most 1 rt after this
+  latch's (`tl(next) <= tl(this) + d - 1`). Then no two ticks meet and nothing relies on a lock dropping
+  a scheduled tick; it still works at +3, is decided by tick order at +4 and fails at +5 (the window map
+  in 8.2). `shift::sta` checks every pair on the blocks. DRC reports VAN.PRI.2 (PRACTICE) on the
+  chains: the tie it warns about never happens under this rule.
+- **Ticks per game tick are the budget** (Java Edition runs 65,536 in the whole world): an advance of
+  512 x 64 runs 270,978 ticks, at most 4,050 in one game tick (static = measured). `macros.shift_ticks`
+  bounds the pick; a rail repeater at every stage is what spreads the wave. Never let two loops
+  advance in one clock without adding their peaks.
+- **Geometry change = bump `shift::GEOMETRY_VERSION`** (the timing cache is keyed by it).
