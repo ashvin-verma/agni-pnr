@@ -145,11 +145,11 @@ section!(
         /// with >= 2 macros the die holds at least their padded footprints / macro_pack. AGNI_MACRO_PACK
         macro_pack: f64 = 0.5,
         /// macros of one plane that overlap at their targets: slots (the largest first, a
-        /// macro that meets an earlier one moves to the nearest free slot) or pack (every
-        /// macro gives way a little under the placer's arrangement, `placer::macro_pack`).
-        /// unset = pack above 1 layer, and on 1 layer slots with pack where the slots find
-        /// no room (docs/routing_3d.md section 5.9)
-        macro_legal: Option<MacroLegal> = None,
+        /// macro that meets an earlier one moves to the nearest free slot; the die grows
+        /// where there is none), pack (every macro gives way a little under the placer's
+        /// arrangement, `placer::macro_pack`), or auto (pack above 1 layer; on 1 layer
+        /// slots, and pack where the slots find no room) (docs/routing_3d.md section 5.9)
+        macro_legal: MacroLegal = MacroLegal::Slots,
         /// scales the old die rule; overrides target_util. AGNI_DIE_SCALE
         die_scale: Option<f64> = None,
         /// AGNI_SPACING_X / AGNI_SPACING_Z (placer default spacing)
@@ -710,7 +710,7 @@ enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(MacroStack { Auto = "auto", Off = "off", All = "all" });
 enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa", Pack = "pack" });
-enum_kebab!(MacroLegal { Slots = "slots", Pack = "pack" });
+enum_kebab!(MacroLegal { Slots = "slots", Pack = "pack", Auto = "auto" });
 enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
 enum_kebab!(ClockPort { Row = "row", Mid = "mid" });
 enum_kebab!(PortClock { Pad = "pad", Tree = "tree" });

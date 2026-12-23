@@ -107,11 +107,10 @@ violations, lockstep clean, CHECK PASS. Logs in `tmp/mm/` of the branch worktree
   packer. With tens of macros (stage 3 banks) a real macro placer in gpl would be needed.
   Measured on pico_tdma8n_rf at 4 layers (20 macros, docs/routing_3d.md section 5.8): the slots
   run out on 1 placement of 16 at `place.macro_pack` 0.5 and on 6 of 16 at 0.6, and the die then
-  grows by 10% per side. Since 2026-12-23 the legalizer packs instead (`src/placer/macro_pack.rs`,
-  docs/routing_3d.md section 5.9): every pair of macros keeps the relation the placer gave it
-  (west-of or north-of) where the die allows, and all macros give way a little. Above 1 layer
-  that is the rule; on 1 layer the slot search still runs first, so flat routes are unchanged,
-  and the packing takes over only where the slots find no room (`place.macro_legal`).
+  grows by 10% per side. A packer exists since 2026-12-23 (`place.macro_legal: pack` or `auto`,
+  `src/placer/macro_pack.rs`, docs/routing_3d.md section 5.9): every pair of macros keeps the
+  relation the placer gave it (west-of or north-of) where the die allows, and all macros give
+  way a little. The slot search is still the default.
 - pico_sa's period is bound by the resetn input paths and the clock tree (arrival 2..409 rt over a
   2496-block die); the array's own reg2reg is not the limit. The high time (110-134) comes from hold.
 - The array is fed by the CPU (one vector per store, about 10 CPU cycles each), so it is far from

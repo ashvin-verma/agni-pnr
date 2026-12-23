@@ -9,9 +9,9 @@ footprints at least one spacing apart, which for a pair means one of
 
     west-of:   x_b >= x_a + w_a + sx        north-of:   z_b >= z_a + d_a + sz
 
-The slot search this replaces placed one macro at a time (the largest first, each
-later one at the nearest free slot), so the first macros decided where the free
-room was and a later one could find none in a die that holds them all. Here
+The slot search (`place.macro_legal: slots`) places one macro at a time (the largest first, each
+later one at the nearest free slot), so the first macros decide where the free
+room is and a later one can find none in a die that holds them all. Here
 every pair gets its relation first, from the placer's positions (the axis on
 which the two are further apart, the one to the west or north first), which
 gives two constraint graphs. While a graph is longer than the die, a pair on its

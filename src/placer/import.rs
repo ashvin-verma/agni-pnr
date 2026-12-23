@@ -561,14 +561,14 @@ fn abacus_legalize(
     // the same plane have to stay apart (`macro_layers`).
     //
     // Where the macros of a plane overlap at their targets there are two
-    // rules (`place.macro_legal`). The slot search (`macro_pack::slots`):
-    // the largest macro first, a macro that meets an earlier one moves to the
-    // nearest free slot; the first macros then decide where the room is and a
-    // later one can find none in a die that holds them all. The packing
-    // (`macro_pack::Plane::pack`): every macro gives way a little, under the
-    // arrangement the placer left. Unset: the packing in the stack, and on one
-    // layer the slot search with the packing where it finds no room (routes
-    // made before the packing existed stay as they are).
+    // rules (`place.macro_legal`). The slot search (`macro_pack::slots`, the
+    // default): the largest macro first, a macro that meets an earlier one
+    // moves to the nearest free slot; the first macros then decide where the
+    // room is and a later one can find none in a die that holds them all, and
+    // the die grows. The packing (`macro_pack::Plane::pack`): every macro
+    // gives way a little, under the arrangement the placer left. `auto`: the
+    // packing in the stack, and on one layer the slot search with the packing
+    // where it finds no room.
     let mut blocked: Vec<Vec<(i32, i32)>> = vec![Vec::new(); nrows * tiers];
     let mut by_size: Vec<usize> = (0..macros.len()).collect();
     by_size.sort_by_key(|&mi| {
@@ -577,9 +577,9 @@ fn abacus_legalize(
     });
     let rule = crate::config::get().place.macro_legal;
     let pack_first = match rule {
-        Some(crate::config::MacroLegal::Pack) => true,
-        Some(crate::config::MacroLegal::Slots) => false,
-        None => tiers > 1,
+        crate::config::MacroLegal::Pack => true,
+        crate::config::MacroLegal::Slots => false,
+        crate::config::MacroLegal::Auto => tiers > 1,
     };
     let mut at: Vec<(i32, i32)> = vec![(0, 0); macros.len()];
     let mut near: Vec<(i32, i32)> = vec![(0, 0); macros.len()];
@@ -645,7 +645,7 @@ fn abacus_legalize(
         };
         let got = match (pack_first, macro_pack::slots(&plane)) {
             (false, Ok(got)) => got,
-            (false, Err(i)) if rule.is_some() => return Err(no_room(i).into()),
+            (false, Err(i)) if rule == crate::config::MacroLegal::Slots => return Err(no_room(i).into()),
             (_, sl) => match packed(&mut plane) {
                 Some(got) => {
                     if let (false, Err(i)) = (pack_first, &sl) {
