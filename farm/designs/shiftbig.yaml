@@ -1,0 +1,14 @@
+# Two 512 x 64 shift loops (64 kbit) inside a design at 4 layers: written, scanned with stops,
+# rewound and partly rewritten, a checksum of every word read (docs/ram_macro.md section 8.8)
+design:
+  top: shiftbig
+  netlist: examples/shift/shiftbig_synth.json
+synthesis:
+  memories: {shift: macro}
+place:
+  layers: 4
+test:
+  kind: vectors
+  vectors: examples/shift/shiftbig.tv
+signoff:
+  drc: on

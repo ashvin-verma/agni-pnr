@@ -1,0 +1,24 @@
+
+9. Printing statistics.
+
+=== shiftbig ===
+
+        +----------Local Count, excluding submodules.
+        | 
+      876 wires
+     1323 wire bits
+       20 public wires
+      467 public wire bits
+        6 ports
+       24 port bits
+      967 cells
+      256   $_AND_
+      109   $_DFF_P_
+      224   $_MUX_
+      149   $_NAND_
+       16   $_NOR_
+       70   $_NOT_
+      139   $_OR_
+        2   $_XOR_
+        2   agni_shift
+

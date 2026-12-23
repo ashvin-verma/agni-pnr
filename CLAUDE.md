@@ -827,6 +827,11 @@ local search on the real objective; fix the macros and re-place the cells around
   Rust then never moves a macro on large designs. 0-1 macro and edge macros: old code path.
 - `--macro-hold-w` (off): clock-skew proxy in the SA cost. `place.macro_pack: f` (was `AGNI_MACRO_PACK=f`; Rust, default 0.5):
   multi-macro die floor = padded macro footprints / f.
+- `place.macro_legal` (2026-12-23, branch macro-pack, `docs/routing_3d.md` section 5.9): slots (default: one macro
+  at a time to the nearest free slot, the die grows where there is none) / pack (`src/placer/macro_pack.rs`: all
+  macros of a plane give way a little under the placer's arrangement) / auto (pack above 1 layer, on 1 layer only
+  where the slots fail; proposed as the default). gpl `--macro-place pack` (`place.macro_place: pack`, opt-in) does
+  the same inside gpl and then moves the cells.
 - Benchmark designs: `examples/rom/gen_rombank.py` -> `rombank16`, `rombank32` (16/32 ROMs, 3 shapes,
   lanes in a ring), `rombank32b` (macro-bound die). `GPL_ARGS` passes gpl flags through `flow.sh`;
   `tools/gpl/macro_metrics.py` tabulates runs.
@@ -1158,6 +1163,11 @@ chain of repeater latches per bit, one stage per word, moved one place per advan
   512 x 64 runs 270,978 ticks, at most 4,050 in one game tick (static = measured). `macros.shift_ticks`
   bounds the pick; a rail repeater at every stage is what spreads the wave. Never let two loops
   advance in one clock without adding their peaks.
+- **In a chip** (8.8, 8.9): two loops of 512 x 64 at `place.layers: 4` pass the full bar at 200 rt
+  (`farm/designs/shiftbig.yaml`, 7 min); a body of more than 4 layers, which is what the pick gives from
+  128 x 32 up, always lies under the stack and its footprint sets the die (about 3,100 blocks^2 per kbit);
+  `macros.shift_layers: 4` lets it go inside for 1.6 to 2.0 times the footprint. The clock high time
+  comes from hold at the D pins; `signoff.hold_pad` covers macro pins (not run on a loop design).
 - **Geometry change = bump `shift::GEOMETRY_VERSION`** (the timing cache is keyed by it).
 
 ## Weight tape: the tape bank macro and the wave ROM (2026-12-23, branch dense-rom)

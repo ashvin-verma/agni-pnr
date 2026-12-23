@@ -6,6 +6,7 @@ use crate::celllib::{CellDef, CellLibrary, Pos3};
 use crate::netlist::{CellId, Netlist};
 
 mod import;
+pub mod macro_pack;
 pub use import::{export_problem, place_from_init};
 
 const MIN_CELL_SPACING: i32 = 2;

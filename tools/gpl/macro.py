@@ -21,9 +21,11 @@ import time
 
 import numpy as np
 
+import pack as packing
+
 
 class MacroPlacer:
-    def __init__(self, P, mac, W, Z, sx, sz, pitch, log=print):
+    def __init__(self, P, mac, W, Z, sx, sz, pitch, log=print, plane=None):
         self.P, self.mac = P, list(mac)
         self.k = len(self.mac)
         cells = P["cells"]
@@ -35,6 +37,9 @@ class MacroPlacer:
         self.x_hi = np.maximum(self.W - self.w - self.sx, self.sx)
         self.r_hi = np.maximum((self.Z - self.d - self.sz) // self.pitch, 1)
         self.log = log
+        # macros inside the stack are a second plane: only macros of the same
+        # plane have to stay apart (None: all in one, the 2D rule)
+        self.plane = np.zeros(self.k, int) if plane is None else np.array(plane, int)
 
     # ---- legality (same test as abacus_legalize's `clear`)
     def fits(self, i, x, r):
@@ -46,6 +51,7 @@ class MacroPlacer:
         oz = R * self.pitch
         hit = (x < X + self.w + self.sx) & (X < x + self.w[i] + self.sx) & \
               (z < oz + self.d + self.sz) & (oz < z + self.d[i] + self.sz)
+        hit &= self.plane == self.plane[i]
         hit[i] = False
         for j in skip:
             hit[j] = False
@@ -60,6 +66,25 @@ class MacroPlacer:
         return True
 
     # ---- 1. greedy legalization (the Rust rule, run here so gpl sees it)
+    def pack(self, ox, oz):
+        """Legal origins by macro packing (tools/gpl/pack.py, the flow's own
+        rule in the stack: src/placer/macro_pack.rs), plane by plane: every
+        macro gives way a little under the arrangement gpl left. Returns
+        (X, R) int arrays or None."""
+        X, R = np.zeros(self.k, int), np.zeros(self.k, int)
+        for pv in sorted(set(self.plane.tolist())):
+            idx = [i for i in range(self.k) if self.plane[i] == pv]
+            pl = packing.Plane([self.w[i] for i in idx], [self.d[i] for i in idx], [ox[i] for i in idx],
+                               [oz[i] for i in idx], [self.x_lo] * len(idx), [self.x_hi[i] for i in idx],
+                               [packing.uniform_rows(self.Z, self.d[i], self.sz, self.pitch) for i in idx],
+                               self.sx, self.sz)
+            got = pl.pack(log=lambda m: self.log("[gpl] " + m))
+            if got is None:
+                return None
+            for j, i in enumerate(idx):
+                X[i], R[i] = got[0][j], got[1][j] // self.pitch
+        return X, R
+
     def legalize(self, ox, oz):
         """ox, oz: macro origins (float). Greedy from three orders (largest
         first, west first, north first), the least total squared

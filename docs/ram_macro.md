@@ -10,20 +10,27 @@ macro's blocks, **[E]** estimate.
 
 ## 0. Bottom line
 
-State of this commit (the regression bar, the tpu runs and sections 6, 7 and 9 follow in the
-next commits on this branch):
+Everything in this section is measured **[M]** unless it says static **[S]**.
 
-- The macro is built and proven per shape (static timing from its own blocks, then a redpiler
-  run at exactly that timing); the unit proofs of section 2.3 pass on both engines.
-- The flow around it works end to end on the test design `ramtest` (a 64 x 16 RAM and a
-  32 x 8 memory with two read ports: three macros): LVS, every-pin lockstep with the storage
-  repeaters compared every cycle, hold, torch burnout, at 218 rt with 2 planes and 199 rt
-  with 4 planes under the stack (section 6).
-- Section 5 has the measured size and the static timing of 22 shapes from 32 x 32 to
-  1024 x 32 and 256 x 64.
-- For a store that is read and written in a fixed order there is a second macro, the shift loop
-  (section 8, branch `shift-loop`): 29.9 blocks^3 and 13.1 placed blocks per bit at 512 x 64 against
-  448 and 90.8 here.
+- **Built**: `$__AGNI_RAM_{words}x{bits}_`, one write and one read port, write-first, 2 to 4096
+  words of 1 to 64 bits, in 1 to 16 register-file planes stacked in y. Opt-in with
+  `synthesis.memories.ram: macro`; two read ports become two macros. No 1RW (3.3).
+- **Proof per shape at library build**: static timing from the macro's own blocks, then a redpiler
+  run of the macro alone at exactly that timing, cached. Unit proofs on both engines (2.3). The
+  deepest shape that ran, 1024 x 32 (3.5 M blocks), passes at 139 rt against 143 static.
+- **Shapes** (section 5, 23 built and timed): 85 to 118 placed blocks per bit whatever the shape;
+  box 411 to 560 blocks^3 per bit from 256 words up at the best plane count; access **[S]** 81 rt at
+  32 words to 143 rt at 1024 x 32 and 175 rt at 1024 x 64.
+- **In designs, to the full bar** (section 6): `ramtest` (three macros) at 218 and 199 rt on two
+  seeds; tpu8 with its three register files replaced by six RAM macros at 197 rt and 2,106,967
+  blocks, against 219 rt and 2,031,053; tpu16 with a batch of 64 on ten 64 x 32 macros at 278 rt,
+  8% fewer rt per image than the batch of 32 on register files.
+- **A gap closed on the way**: an every-pin vector run did not compare macro storage. It does now;
+  a broken storage bit that the old check passes fails (6.2).
+- **Nothing changes without the knob** (6.5).
+- **For a store read and written in a fixed order there is a second macro, the shift loop**
+  (section 8): 29.9 blocks^3 and 13.1 placed blocks per bit at 512 x 64, against 448 and 90.8 for the
+  RAM of 1024 x 64.
 
 ## 1. What it is
 
@@ -251,8 +258,7 @@ travel is, and stacking removes it without touching the cell.
 
 Without the knob nothing changes: `lower_memories` only reaches `lower_ram` with
 `synthesis.memories.ram: macro`, and the library only builds a RAM for a `$__AGNI_RAM_` cell.
-The regression bar (tests, the 7-design suite with identical routes, p11) is recorded in
-section 6.
+The regression bar (tests, the 7-design suite with identical routes, p11) is in 6.5.
 
 **The every-pin vector run compares macro contents** (`vec_lockstep::run_once`). The CLOCK line
 of a vector sign-off has always said "state, macro contents and ports", but a design whose plan
@@ -330,18 +336,120 @@ by a counter and an LFSR in four modes (fill with the written word read at the s
 rewrite reading the word of the clock before, hold, scattered writes and reads), 364 vectors
 recorded from the RTL; the synthesised netlist is checked against them before the flow.
 
+All runs of 6.1 to 6.3 and 6.5 are measured **[M]**, with the release binary of b2e0e7f (this
+branch with master 555e5c8 merged, clean tree) unless a row says otherwise; later commits
+change documents only. Run directories and logs: `D:/agni-ops/ram-macro/` (not in the repo).
+
+### 6.1 ramtest
+
 | run | planes | cells | die | box (x y z) | blocks | period (raw, reg2reg) | high | result |
 |---|---|---|---|---|---|---|---|---|
-| seed 1 | 2 (auto) | 253 | 480 x 480 | 475 x 21 x 466 | 335,358 | 218 rt (198, 122) | 43 | CHECK PASS: LVS 635/635 connections, gate level 364/364, lockstep 0 of 365 cycles differ (863 pins, 54 ports, 1,536 storage bits per cycle), 0 hold violations, 0 burnouts (at most 4 turn-offs per torch in 30 rt), 0 failed nets |
-| seed 1, `macros.ram_planes: 4` | 4, under the stack | 253 | 432 x 416 | 423 x 29 x 422 | 332,784 | 199 rt (180, 104) | 43 | CHECK PASS, the same checks (this run predates the contents compare of the every-pin run) |
+| seed 1 | 2 (auto) | 253 | 480 x 480 | 475 x 21 x 466 | 335,358 | 218 rt (198, 122) | 43 | **CHECK PASS**: LVS PASS, DRC deck 0 HARD of 166,964 elements, lockstep 0 of 365 cycles differ (863 pins, 54 ports, 1,536 storage bits per cycle), 0 hold violations, 0 burnouts (at most 4 turn-offs per torch in 30 rt), 0 failed nets |
+| seed 2 | 2 (auto) | 253 | 480 x 480 | 475 x 21 x 474 | 336,192 | 199 rt (180, 137) | 43 | **CHECK PASS**: LVS PASS, DRC deck 0 HARD of 167,381 elements, lockstep 0 of 365 cycles differ (863 pins, 54 ports, 1,536 storage bits per cycle), 0 hold violations, 0 burnouts (at most 4 turn-offs per torch in 30 rt), 0 failed nets |
+| seed 1, `macros.ram_planes: 4` | 4, under the stack | 253 | 432 x 416 | 423 x 29 x 422 | 332,784 | 199 rt (180, 104) | 43 | **CHECK PASS**: LVS PASS, deck not run, lockstep 0 of 365 cycles differ (863 pins, 54 ports), 0 hold violations, 0 burnouts (at most 3 turn-offs per torch in 30 rt), 0 failed nets (an earlier binary of this branch, before the merge and before the contents compare) |
 
-The tpu runs (tpu8 with RAM macros in place of its register files, tpu16 with a batch of 64),
-the proof of the contents compare and the regression bar are being run on the commit that
-merges master; their results replace this paragraph.
+The plan of this design is a single every-pin run (the settled period is not above the STA
+period), so there is no at-speed state run and `state_wrong` is empty in its metrics; the
+storage is compared by the every-pin run (6.2). The DRC deck is automatic only for large
+designs: `farm/designs/ramtest.yaml` sets `signoff.drc: on`.
+
+### 6.2 The contents compare, proven
+
+The same routed ramtest (seed 1) with one storage repeater removed, `--break-mem m2.m:0:0`:
+word 0 bit 0 of the 32 x 8 copy that the scattered read port reads. The fill writes a 1 there
+at edge 2 and no vector before edge 66 reads that word from this copy, so with the first 34
+vectors every pin and port is right while the stored bit is wrong from cycle 3 on
+(`D:/agni-ops/ram-macro/cfg/ramtest_break.yaml`).
+
+| binary | pins or ports | macro contents | verdict |
+|---|---|---|---|
+| the compare switched off (the source of 4a2baef with the condition of the compare forced false, fast profile) | 0 of 35 cycles differ | not compared | CHECK PASS, exit 0: **the fault passes** |
+| this branch | 0 of 35 cycles differ | 32 of 35 cycles differ (cycles 3 to 34, cell `m2.m` word 0 bit 0, wanted 1) | CHECK FAIL, exit 1: **the fault is caught** |
+
+The clean runs are the two of 6.1 (0 of 365 cycles, 1,536 storage bits each).
+
+### 6.3 tpu8: register files against RAM macros
+
+The committed tpu8 netlist (`farm/designs/tpu8.yaml`, 4 layers, seed 1), once as it is (three
+32 x 32 2R1W register-file macros) and once with `synthesis.memories.regfile: none` and
+`synthesis.memories.ram: macro` (each memory as two 32 x 32 RAM macros of 2 planes that share
+the write port: six macros).
+
+| memories | cells | die per layer | box | blocks | repeaters | reg2reg / high | period | sign-off |
+|---|---|---|---|---|---|---|---|---|
+| 3 register files | 5,636 | 768 x 768 | 774 x 57 x 772 | 2,031,053 | 36,954 | 142 / 57 | **219 rt** (raw 199) | CHECK PASS: 0 failed nets, DRC 0 HARD, LVS PASS, at-speed state 0 of 1,877,808 reads wrong, every-pin 0 of 229 cycles (17,808 pins, 6,144 storage bits per cycle), 0 burnouts, 0 hold violations |
+| 6 RAM macros | 5,639 | 784 x 768 | 794 x 57 x 774 | 2,106,967 | 39,170 | 119 / 60 | **197 rt** (raw 179) | CHECK PASS: 0 failed nets, DRC 0 HARD, LVS PASS, at-speed state 0 of 1,877,808 reads wrong, every-pin 0 of 229 cycles (17,925 pins, 6,144 storage bits per cycle), 0 burnouts, 0 hold violations |
+
+- The register-file run is the same route as the tpu sign-off of docs/tpu.md (route hash
+  025dc6051ad2e6de, 219 rt), now with the storage of its register files compared in the every-pin
+  run as well: clean.
+- **What the RAM costs here**: 3 cells and 75,914 blocks (3.7%) more, a die of 784 x 768 against
+  768 x 768, and the period is 197 against 219 rt. One seed each, so the period difference is a
+  sample, not a rule.
+
+### 6.4 tpu16 with a batch of 64
+
+`farm/designs/tpu16b64.yaml`: the 16 x 16 TPU of docs/tpu.md with 64-row unified buffer and
+accumulators (the batch is the RB parameter of `tpu.v`): 10 RAM macros of 64 x 32 in 2 planes
+in place of 6 register files of 32 x 32, the MNIST classifier on 64 test images from reset.
+Seed 1, 4 layers; run `D:/agni-ops/selfcross/tpu16b64_s1`, binary 19cba61 (docs/tpu.md section 5).
+
+| | tpu16 (batch 32, register files, docs/tpu.md) | tpu16b64 (batch 64, RAM macros) |
+|---|---|---|
+| cells | 19,357 | 19,422 |
+| die per layer | 1360 x 1360 | 1392 x 1392 |
+| box | 1366 x 57 x 1363 | 1401 x 57 x 1392 |
+| blocks | 6,211,166 | 7,289,567 |
+| reg2reg / high | 167 / 72 | 166 / 86 |
+| period | 263 rt (raw 239) | **278 rt** (raw 252) |
+| clocks for the batch | 247 | 429 |
+| rt per image | 2,030 | 1,863 |
+| sign-off | CHECK PASS | CHECK PASS: 0 failed nets, DRC 0 HARD, LVS PASS, at-speed state 0 of 11,691,061 reads wrong, every-pin 0 of 438 cycles (60,586 pins, 20,480 storage bits per cycle), 0 burnouts, 0 hold violations |
+
+### 6.5 Regression bar (the knob off)
+
+On b2e0e7f, release build, clean tree: `cargo test --release` 217 passed, 0 failed, 24 ignored; the
+7-design suite routes identically to `farm/baselines/suite.json`; picorv32_macro from the p11
+placement has route_state_hash 6c0f20dd73808367 and CHECK PASS at 474 rt (0 failed nets, 0 HARD, LVS
+PASS, lockstep clean, 0 burnouts).
 
 ## 7. Numbers for a transformer
 
-Filled in with the 1024 x 64 measurement and the tpu comparison (next commit).
+**Volume per bit**, counted on built blocks with the decoders, flops, trunks and tier risers
+included (section 5) **[M]**: 85 to 118 placed blocks. The box is 411 to 560 blocks^3 from 256 words
+up at the best plane count (447 for 1024 x 32 in 8 planes, 448 for 1024 x 64 in 16) and up to 839 for
+32 x 32 in one plane. The footprint is 6.4 blocks^2 at 1024 x 64 and 8.0 at 1024 x 32, both in 16
+planes.
+
+**Access against depth**, static **[S]**. The engine settles 4 rt earlier, the guard, wherever it was
+run: 64 x 32 at 87 against 91, 1024 x 32 at 139 against 143 **[M]**.
+
+| words | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|---|---|
+| 32 bits: access (planes) | 81 (2) | 87 (4) | 97 (4) | 107 (8) | 125 (8) | 143 (16) |
+| 32 bits: hold / min high | 25 / 53 | 26 / 55 | 27 / 57 | 28 / 59 | 29 / 61 | 30 / 63 |
+| 64 bits: access (planes), hold / min high | | | | 139 (8), 44 / 83 | | 175 (16), 46 / 87 |
+
+**A 262 kbit key/value cache** (4096 words of 64 bits) from built shapes, macros only: the bank
+select, a write enable per macro and a mux per bit behind RD, is outside them. Sizes **[M]**, timing
+**[S]**:
+
+| built from | placed blocks | box | footprint | access / hold / min high |
+|---|---|---|---|---|
+| 4 RAMs of 1024 x 64, 16 planes (684 x 70 x 613 each) | 23.8 M | 117.4 M blocks^3 | 1.68 M blocks^2 | 175 / 46 / 87 rt |
+| 8 RAMs of 1024 x 32, 16 planes (428 x 70 x 613 each) | 28.0 M | 146.9 M blocks^3 | 2.10 M blocks^2 | 143 / 30 / 63 rt |
+| 8 RAMs of 1024 x 32, 8 planes (428 x 38 x 901 each) | 26.9 M | 117.2 M blocks^3 | 3.09 M blocks^2 | 159 / 30 / 63 rt |
+| **8 shift loops of 512 x 64** (518 x 22 x 86 each), read in order only | 3.4 M | 7.8 M blocks^3 | 0.36 M blocks^2 | 65 / 26 / 34 rt |
+
+For scale: the whole of tpu16 is 6.2 M blocks in a box of 1366 x 57 x 1363 = 106 M blocks^3 **[M]**.
+On RAMs the cache alone is four times tpu16's blocks and as large as its box; on shift loops it is
+about half the blocks and a fourteenth of the box.
+
+**Period.** A path that starts at a RAM costs the clock high time, the access and whatever follows
+before the next flop. With RD registered directly the raw period is at least min high + access
+**[S]**: 262 rt for 1024 x 64 and 206 rt for 1024 x 32, before the sign-off margin of 1.1. tpu16 signs
+off at 263 rt and tpu8 on 32 x 32 RAMs at 197 **[M]** (section 6). For a loop of 512 x 64 the same sum
+is 99 rt **[S]**; two of them in a design sign off at 200 rt **[M]** (8.8).
 
 ## 8. Shift loop: a store read and written in address order
 
@@ -524,7 +632,7 @@ access 105, peak 3,718. (Formula values, not built.)
 | gate model | `sim::redstone::Mem` with `shift`: the words are kept by place and rotated on an advancing edge, Q = the last one |
 | lockstep | `PinMap.mems`: word i = the slaves of stage i. The model rotates with the loop, so the map stays the same. The every-pin run compares all of them before every edge; the at-speed run reads them from `settle` after the rise to the next rise |
 | LVS, DRC, hold, burnout | a macro like the others |
-| stack | the body is 6 + 2 (NL - 1) levels deep: up to 4 layers it is as deep as the register file and may go inside a stack, above that it stays under it (`placer::macro_layers`) |
+| stack | the body is 6 + 2 (NL - 1) levels deep: up to 4 layers it is as deep as the register file and may go inside a stack (routed at 16 x 8, 8.8), above that it stays under it (`placer::macro_layers`) |
 
 Limits: one clock, one word in and one word out per advance, contents 0 at power-up, 64 bits per
 macro.
@@ -578,18 +686,99 @@ of 40 clocks, a rewind, a scan, everything rewritten and scanned again: 306 word
 |---|---|---|---|---|---|
 | seed 1 | 2 layers (the pick) | 368 x 352, 350 x 17 x 340 | 75,315 | 159 rt (144, 113), 31 | CHECK PASS: 0 failed nets, 0 HARD, 0 router and 0 hold violations, LVS 515/515 connections, every-pin run 0 of 659 cycles differ (744 pins, 16 ports, 512 storage bits per cycle), 658/658 vectors, 0 burnouts (at most 3 turn-offs per torch in 30 rt) |
 | seed 2, `macros.shift_layers: 4`, `signoff.period.margin: 1.0` | 4 layers | 368 x 352, 350 x 21 x 333 | 78,681 | 139 rt (139, 113), 26 | CHECK PASS, the same checks; the margin of 1.0 brings the period under the settling time of 155 rt, so the state is also read at speed: 0 of 370,454 reads wrong at 139 rt, then the every-pin run at 155 rt, 0 of 659 cycles differ |
+| seed 1, `place.layers: 4`, `macros.shift_layers: 4`, `macros.stack: all`, `flow.large_nets: 200` | 4 layers, **all four bodies inside the stack** | 160 x 160 per layer, 163 x 46 x 158 | 58,527 | 122 rt (110, 83), 27 | CHECK PASS, the same checks; every-pin run 0 of 659 cycles differ; every cycle measured, 0 burnouts (at most 3); at most 221 scheduled ticks in one game tick |
 
-**The checks see a fault**: seed 1 again with the slave of loop 1, stage 9, bit 3 removed
-(`--break-mem bank.g_loop[1].u:9:3`, 120 vectors). At 144 rt the at-speed run has 550 of 67,560
+(`flow.large_nets: 200` only makes the placer treat this small design as one that may stack macros.)
+
+**Two loops of 512 x 64 in a design** (`examples/shift/shiftbig.v`, `demo.sh shiftbig`,
+`farm/designs/shiftbig.yaml`, 4 layers): 65,536 bits in an `agni_shift_bank`, the same commands, an
+LFSR for the words and a 64-bit checksum of every word read; 967 cells. 2,993 vectors: both loops
+filled, a stop of 40 clocks, 300 words scanned with 28 stops, a rewind (212 clocks to finish the
+turn), a whole scan at full rate and 64 words more, 100 words replaced: 1,124 words written, 1,418
+read. The testbench keeps its own array and checksum and agrees in every clock. Seed 1 **[M]**:
+
+| | |
+|---|---|
+| result | CHECK PASS: 0 failed nets, 0 HARD, 0 router and 0 hold violations, LVS 2,235/2,235 connections, 2,993/2,993 vectors; state at speed clean at 200 rt; every-pin run at 201 rt, 0 of 2,994 cycles differ (3,309 pins, 19 ports, 65,536 storage bits per cycle) |
+| where the loops are | both under the stack, one behind the other in z: 8 layers are too deep for a layer of the stack. Their footprints at `place.macro_pack` set the die |
+| die, box, blocks | 528 x 368 per layer, 525 x 62 x 363, 1,126,207 (858,564 of them the two loops) |
+| period | 200 rt = raw 181 x 1.1. The worst path is Q, the bank mux, the checksum: high 44 + clock skew 28 + access 65 + 5 gates 10 + wire 32 + setup 2. The high time of 44 comes from the hold of the loops' D pins (26 rt, the clock skew and the margin of 16), not from the loop's min high of 34 |
+| scheduled ticks (VAN.TICK.1) | at most 3,567 in one game tick, 5.4% of 65,536, the whole chip included, in the last clock of the fill; 651,884,417 in all. The static bound of one loop with every bit changing is 4,050 |
+| burnout (VAN.BURN.2) | every cycle measured: 0, at most 2 turn-offs per torch in 30 rt |
+| wall time | 415 s, 52 s of it place and route |
+
+**What would lower the high time of 44.** It is hold at the loops' D pins: D may not change before the
+clock has crossed the word and locked the outermost first master. None of these was run on a loop
+design:
+
+- `signoff.hold_pad: true` covers these pins already: it takes the capture pins of every sequential
+  cell, macros included, each with its own setup and hold (`sim/pad.rs`, `CellLibrary::capture_pins`),
+  and slows the repeaters of the wires into them within the setup slack. Its floor is the largest min
+  high of the macros in the design, 34 rt here.
+- The flow charges every D pin the hold of the worst bit. By the static rule it is 10 rt in the middle
+  of a 64-bit word and 26 at its ends (18 at the ends of a 32-bit word). The pair that sets the 44
+  ends at `D[16]`, whose own hold is 18. A hold per bit in `capture_pins` would move no block.
+- Delay on D inside the macro: the repeater behind each D pin runs at 1 rt and may run at up to 4. At
+  the ends of the word that takes 3 rt off the hold, and the setup there has room for it (those
+  masters lock 22 rt after the pin's edge). A new geometry version with its own proof.
+
+Past the floor of 34 only the rail counts: more stages per rail repeater lower the min high and raise
+the peak of ticks (8.4).
+
+**Both engines on that design** (`diag.burn_compare`, the first shift loop to go through it): 95
+clocks interpreted, namely the end of the fill and the stop (1015-1034), the rewind (1545-1564), its
+end and the start of the scan (1760-1779), the change from loop 0 to loop 1 (2275-2294) and the start of
+the rewrite (2850-2864); the rest of that run on redpiler. 70,734 torch turn-offs in both, the same
+digest (9a0714c14beb54d0); 651,884,417 scheduled ticks over the whole run in both, peak 3,567 in
+both; the state read at speed is right in both.
+
+**The checks see a fault**: seed 1 of the small design again, with the slave of loop 1, stage 9, bit 3
+removed (`--break-mem bank.g_loop[1].u:9:3`, 120 vectors). At 144 rt the at-speed run has 550 of 67,560
 state reads wrong; in the every-pin run the contents differ from clock 29, as soon as the
 first word written to loop 1 has reached that stage, in 92 of 121 clocks; a pin or port differs in 86
 of them. CHECK FAIL both times (and again at 159 rt, where only the every-pin run is made).
 
-**DRC reports VAN.PRI.2** (PRACTICE, 960 in seed 1): the lock repeater and the latch it locks both
-face a repeater, so their ticks have the same priority, and if they fell into one tick the order would
-decide. Under the rule of 8.2 they never do, and the race check of 8.7 finds none.
+**DRC reports VAN.PRI.2** (PRACTICE, 960 in seed 1 of the small design, 129,280 with the two
+large loops): the lock repeater and the latch it locks both face a repeater, so their ticks have the
+same priority, and if they fell into one tick the order would decide. Under the rule of 8.2 they never do, and the race check of 8.7 finds none.
 
-### 8.9 Against the RAM
+### 8.9 Placing loops in a chip
+
+- **What the pick gives**: 2 layers at 16 x 8, 3 at 64 x 16, and 6 to 8 from 128 x 32 up (8.4). A body
+  of more than 4 layers is deeper than a layer of the stack, so it is **always under the stack**,
+  whatever `macros.stack` says. Loops worth having therefore go under the stack unless
+  `macros.shift_layers: 4` asks otherwise.
+- **A body of up to 4 layers can go inside** (`place.layers` 3 or more). `macros.stack: auto` moves it
+  there only if the die shrinks by the thresholds of docs/routing_3d.md 5.5; `all` always does. Inside,
+  the body takes its whole footprint out of one layer and is a wall in it.
+- **Under the stack** the body costs the logic only its two riser strips on layer 0, 8 rows north and 4
+  rows south over the width of the word. What it does set is the die: with two or more macros under the
+  stack, their footprints with 8 blocks of spacing may fill half of it (`place.macro_pack` 0.5).
+
+| words x bits | layers | x, z | footprint, blocks^2 per kbit | with spacing | die floor per kbit at `macro_pack` 0.5 |
+|---|---|---|---|---|---|
+| 512 x 64 | 8 (the pick), under the stack | 518 x 86 | 1,392 | 1,545 | 3,090 |
+| 512 x 64 | 4, can go inside | 518 x 164 | 2,655 | 2,827 | 5,654 |
+| 1024 x 64 | 8 (the pick), under | 518 x 154 | 1,246 | 1,331 | 2,663 |
+| 1024 x 64 | 4, can go inside | 518 x 310 | 2,509 | 2,614 | 5,227 |
+| 256 x 64 | 7 (the pick), under | 518 x 56 | 1,813 | 2,104 | 4,208 |
+| 256 x 64 | 4, can go inside | 518 x 90 | 2,914 | 3,222 | 6,444 |
+| 512 x 32 | 8 (the pick), under | 262 x 86 | 1,408 | 1,586 | 3,172 |
+| 512 x 32 | 4, can go inside | 262 x 164 | 2,686 | 2,902 | 5,805 |
+
+The picks are built shapes **[M]**; the 4-layer rows are the generator's size formula, which equals
+the built box in every shape of 8.7, but these four were not built. The die of `shiftbig`, two loops of
+512 x 64 under four layers of logic, is 528 x 368: 3,036 blocks^2 per kbit. So a 4-layer body has
+1.6 to 2.0 times the footprint and a slower turn of the clock (access 105 rt against
+65 at 512 x 64, by the formula of 8.4), and pays only where the footprints under the stack, not the
+logic, set the die.
+
+- **Width**: a loop of 64 bits is 518 blocks wide whatever its length, and the die has to be wider; a
+  32-bit loop is 262.
+- **Add the peaks** of all loops that can advance in one clock (8.4): one of 512 x 64 is 6.2% of the
+  world's limit.
+
+### 8.10 Against the RAM
 
 262 kbit (4096 x 64):
 
@@ -622,4 +811,16 @@ for the per-cycle sign-off to compare.
 
 ## 9. Open
 
-Filled in with the final results (next commit).
+1. **Wide RAM words cost clock high time**: min high is 83 to 87 rt at 64 bits (53 to 63 at 32),
+   because the write window closes from the west end of a row.
+2. **Large RAM shapes**: 1024 x 64 (5.95 M blocks) has its static timing only; no 4096-word shape was
+   built; `ram_timing_128x32` was not run. The spot check of 1024 x 32 takes 290 s, once per shape.
+3. **The plane pick** ranks by an estimate and caps at 2 planes up to 128 words so that the macro fits
+   a layer of the stack: that costs 4 to 12 rt of access against 4 planes (1.4).
+4. **1RW and byte lanes** are not built (3.3). Read enable, reset, initial contents, per-bit write
+   enables and read-first are rejected by the lowering with a reason.
+5. **The 4-plane ramtest run** (6.1, third row) predates the contents compare and the DRC deck in that
+   config.
+6. **Shift loop**: the largest routed design holds two loops of 512 x 64, on one seed (8.8); the race check
+   of 8.7 ran on small shapes only, the large ones rest on the static rule of 8.2; bodies inside the
+   stack are routed only at 16 x 8.
