@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use crate::sim::clocked::{Backend, Engine};
 use crate::sim::mc::{settle_to_vanilla, McSim};
+use mchprs_world::World;
 
 #[derive(clap::Args)]
 pub struct WorldArgs {
@@ -44,7 +45,8 @@ pub struct WorldArgs {
     /// Trace file: `ports <names>`, then `e T name level` per watched change,
     /// `l T name level` per lever event and `s T <levels>` per sample (one
     /// 0/1 per port, in `ports` order). A line at T shows the state after T
-    /// ticks, before the levers of tick T move
+    /// ticks, before the levers of tick T move. Pad lamps of the sidecar
+    /// (`lamps`) are sampled too, as ports named `lamp(<port>)`: 1 = lit
     #[arg(long)]
     out: Option<PathBuf>,
 }
@@ -83,6 +85,9 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     for w in &a.watch {
         ensure!(ports.contains(w), "--watch {}: not an output of the sidecar ({})", w, ports.join(" "));
     }
+    // pad lamps (export.output_lamps): what a player sees
+    let mut lamps: Vec<(String, mchprs_blocks::BlockPos)> = mc.lamps.at.iter().map(|(n, &p)| (n.clone(), p)).collect();
+    lamps.sort_by(|a, b| a.0.cmp(&b.0));
 
     // lever events, by time
     let mut events: Vec<(u64, String, bool)> = Vec::new();
@@ -131,7 +136,8 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         None => Box::new(std::io::sink()),
     };
     writeln!(out, "# sim-world {} ({} rt)", schem.display(), a.ticks)?;
-    writeln!(out, "ports {}", ports.join(" "))?;
+    let lamp_names: Vec<String> = lamps.iter().map(|(n, _)| format!("lamp({})", n)).collect();
+    writeln!(out, "ports {}", ports.iter().chain(lamp_names.iter()).cloned().collect::<Vec<_>>().join(" "))?;
 
     let t0 = std::time::Instant::now();
     let mut last: Vec<Option<bool>> = vec![None; a.watch.len()];
@@ -156,6 +162,11 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             for p in &ports {
                 line.push(if eng.read_output(p)? { '1' } else { '0' });
             }
+            eng.sync();
+            for (_, pos) in &lamps {
+                let lit = matches!(eng.mc.world.get_block(*pos), mchprs_blocks::blocks::Block::RedstoneLamp { lit: true });
+                line.push(if lit { '1' } else { '0' });
+            }
             writeln!(out, "s {} {}", t, line)?;
         }
         while ei < events.len() && events[ei].0 == t {
@@ -169,13 +180,14 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     ensure!(ei == events.len(), "{} lever events lie after the last tick ({})", events.len() - ei, a.ticks);
     ensure!(si == samples.len(), "{} sample times lie after the last tick ({})", samples.len() - si, a.ticks);
     println!(
-        "sim-world: {} rt in {:.1} s ({} interpreted), {} lever events, {} samples of {} ports, {} watched changes{}",
+        "sim-world: {} rt in {:.1} s ({} interpreted), {} lever events, {} samples of {} ports{}, {} watched changes{}",
         a.ticks,
         t0.elapsed().as_secs_f64(),
         eng.interp_rt,
         n_events,
         samples.len(),
         ports.len(),
+        if lamps.is_empty() { String::new() } else { format!(" and {} lamps", lamps.len()) },
         n_changes,
         a.out.as_ref().map(|p| format!(" -> {}", p.display())).unwrap_or_default()
     );
@@ -196,8 +208,9 @@ mod tests {
     use crate::celllib::Pos3;
     use std::collections::HashMap;
 
-    /// lever -> dust -> repeater (delay 3) -> dust: the trace shows the lever
-    /// events at their tick and the output 3 ticks later, on both engines.
+    /// lever -> dust -> repeater (delay 3) -> dust on a lamp: the trace shows
+    /// the lever events at their tick, the output 3 ticks later and the lamp
+    /// under the output pad lit with it, on both engines.
     #[test]
     fn sim_world_follows_a_lever_script() {
         let dir = std::env::temp_dir().join(format!("agni_sim_world_{}", std::process::id()));
@@ -212,8 +225,13 @@ mod tests {
         blocks.insert(Pos3::new(1, 1, 0), wire.into());
         blocks.insert(Pos3::new(2, 1, 0), "minecraft:repeater[facing=west,delay=3,locked=false,powered=false]".into());
         blocks.insert(Pos3::new(3, 1, 0), wire.into());
+        blocks.insert(Pos3::new(3, 0, 0), "minecraft:redstone_lamp[lit=false]".into());
         crate::export::write_schem_full(&raw, &blocks, &[]).unwrap();
-        std::fs::write(raw.with_extension("ports.json"), r#"{"inputs":{"a":[0,1,0]},"outputs":{"y":[3,1,0]},"clock_pins":[]}"#).unwrap();
+        std::fs::write(
+            raw.with_extension("ports.json"),
+            r#"{"inputs":{"a":[0,1,0]},"outputs":{"y":[3,1,0]},"clock_pins":[],"lamps":{"y":[3,0,0]}}"#,
+        )
+        .unwrap();
         let mut traces = Vec::new();
         for interp in [Some("all".to_string()), None] {
             let out = dir.join(format!("line_{}.trace", interp.is_some()));
@@ -222,7 +240,7 @@ mod tests {
                 settle_out: Some(dir.join("line.schem")),
                 at: vec!["5:a=1".into(), "20:a=0".into()],
                 watch: vec!["y".into()],
-                sample: vec!["10:10:2".into()],
+                sample: vec!["4:6:2".into(), "20:6:2".into()],
                 ticks: 40,
                 interp,
                 out: Some(out.clone()),
@@ -234,7 +252,10 @@ mod tests {
         assert_eq!(traces[0], traces[1], "interpreted and redpiler traces differ");
         assert_eq!(
             traces[0],
-            vec!["ports y", "e 0 y 0", "l 5 a 1", "e 8 y 1", "s 10 1", "s 20 1", "l 20 a 0", "e 23 y 0"],
+            // samples: output then lamp; the lamp goes dark 2 rt after its pad (t 25)
+            vec![
+                "ports y lamp(y)", "e 0 y 0", "s 4 00", "l 5 a 1", "e 8 y 1", "s 10 11", "s 20 11", "l 20 a 0", "e 23 y 0", "s 26 00",
+            ],
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

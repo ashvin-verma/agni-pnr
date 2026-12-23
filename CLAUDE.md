@@ -966,7 +966,7 @@ generator, where it lives, its proof). One Rust change: the `sim-world` subcomma
 - **The clock generator is not in the netlist.** P and H come out of the sign-off of the design, sign-off
   needs to drive the pad itself, and a pulse ring is not synchronous logic. `tools/mc/clockgen.py`:
   `gen --period P --high H --design X.vanilla.schem` (a repeater ring of delay P holding one pulse H
-  wide, 4 torches, 1 lever; any P, odd too), settle with `sim-world --settle-out`, `merge` (the clk
+  wide, plus a run latch: ten wall torches, 1 lever; any P, odd too), settle with `sim-world --settle-out`, `merge` (the clk
   pad's lever becomes a stone powered by the last repeater; the generator comes to the pad from the
   north or, when a net is in that column, from the west), `wave` (trace check).
 - **`clockgen.attach` is the safety net**: every clock cell must be air in the design, no design block may
@@ -984,8 +984,15 @@ generator, where it lives, its proof). One Rust change: the `sim-world` subcomma
   edge that takes reset in, the reset lever released at every phase of the clock, 0 burnouts. PASS on the
   flat, 4-, 6- and 8-layer runs.
 - **Use**: force-load the build (`merge` writes `<out>.forceload.mcfunction`; the generator and the
-  design must tick together), `run` on, wait three periods, `resetn` on. After `run` off wait P + H (a minute) before `run`
-  on again: the ring is a memory and a second pulse doubles the clock (measured: 100 rt off -> period
-  161 instead of 322). Stopping can cut one pulse short, so hold reset when restarting.
-- **Left**: the digit layout (`place.pads` + lamps, branch `display-pads`); `examples/rom/pico_disp_pads.py`
-  writes the pad map. Nothing here was run in the real game: the proof is MCHPRS, as for every design.
+  design must tick together), `run` on, wait three periods, `resetn` on. Since the latch generator
+  (2026-12-23, docs/vanilla_clock.md section 2) `run` is a pause switch: off pauses the design (at most
+  one more clock edge), on continues it, at any moment (`clockgen.py torture`: the lever moved at every
+  phase, 18,120 cases, 0 faults). The first generator needed a wait of P + H before `run` on again.
+- **Lamp digits** (2026-12-23, `farm/designs/pico_disp_lamps.yaml`, docs/cpu_display.md section 6): the
+  84 segment pads sit in a digit field (`place.pads`, map from `examples/rom/pico_disp_pads.py`) with a
+  redstone lamp under every output pad (`export.output_lamps`). 8 layers, seed 2: 302 rt, 523 x 101 x 514
+  (533 wide with the generator from the west), full bar; on its own clock every lamp equals its pad in
+  every cycle. `sim-world` samples lamps (`lamp(<port>)` columns). `tools/mc/loader.py PACK DESIGN
+  --corner X Y Z --view-lamps` writes `agni:cpu`: force-load, place the tiles in batches, move the
+  player in front of the lamps.
+- Nothing here was run in the real game: the proof is MCHPRS, as for every design.

@@ -1,0 +1,17 @@
+# TPU-like accelerator (roadmap stage 3, docs/tpu.md): an instruction-driven controller, a 16x16
+# weight-stationary ternary systolic array, a unified buffer and accumulators in register-file
+# macros, weights / biases / instructions / the image batch in ROM macros; no CPU. Runs the MNIST
+# classifier of examples/tpu on 32 test images from reset; only clk and resetn are driven.
+# Netlist and vectors from `sh examples/tpu/run.sh tpu16`.
+# Signed off at 4 stacked layers (`--set place.layers=1` for a flat run).
+design:
+  top: tpu16
+  netlist: examples/tpu/tpu16_synth.json
+synthesis:
+  memories:
+    regfile: macro
+place:
+  layers: 4
+test:
+  kind: vectors
+  vectors: examples/tpu/tpu16.tv

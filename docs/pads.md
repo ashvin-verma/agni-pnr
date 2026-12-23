@@ -150,7 +150,12 @@ lamp lit, and the inverter cell is one, so there is no new block and no new rule
 - `--fabric lattice`: not supported, the lattice fabric places its own pads. `place.pads` or a
   lamp key with it is an error.
 - Not tried: a pinned clock pad, clock trees (`route.clock_tree`) over an open-sky zone (the tree
-  layers are closed there too), pinned pads with stacked layers beyond the placement check.
+  layers are closed there too).
+- Pinned pads with stacked layers, tried on `pico_disp` (84 pinned output pads in a 35 x 11 lamp
+  field, `farm/designs/pico_disp_lamps.yaml`, docs/cpu_display.md section 6): 6 layers seed 1
+  and 8 layers seed 2 pass the full bar; 8 layers seeds 1 and 3 leave 1 net unrouted and 4
+  layers seed 1 leaves 3 (on 8 layers seed 1 the net of one lamp segment, three pads on the
+  side of a digit that faces the next one). Try another seed or stack height before anything else.
 
 ## 2. Lamps (`export.output_lamps`, `export.input_lamps`)
 
