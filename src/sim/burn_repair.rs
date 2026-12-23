@@ -156,6 +156,9 @@ impl<'a> Tree<'a> {
 enum Fix {
     /// index into `RoutingResult::repeaters`
     Raise(usize),
+    /// the nearest repeater upstream is at the filter delay as it stands: a filter of an earlier
+    /// round, or a repeater hold padding raised that far (`RoutingResult::pads`). Nothing would change.
+    Already,
     New(RepeaterPlacement),
     /// no repeater between the driver and the pin, and no cell that may hold one
     Nowhere,
@@ -172,7 +175,8 @@ fn pick(rt: &RoutingResult, reps: &HashMap<Pos3, usize>, net: NetId, sink: Pos3)
         let p = t.wires[w];
         // upstream of cell i on this wire, nearest first: a repeater that is there, else a place for one
         if let Some(j) = (1..i).rev().find(|&j| reps.contains_key(&p[j])) {
-            return Ok(Fix::Raise(reps[&p[j]]));
+            let k = reps[&p[j]];
+            return Ok(if rt.repeaters[k].delay >= FILTER_RT { Fix::Already } else { Fix::Raise(k) });
         }
         if let Some(j) = (1..i).rev().find(|&j| t.site(w, j, reps)) {
             // facing = the input side, opposite to the direction of travel
@@ -277,6 +281,8 @@ pub fn apply(
                 rt.repeaters.push(r);
                 rt.stats.total_repeaters += 1;
             }
+            // no fix: a round whose world is the one that just burned would only repeat the sign-off
+            Fix::Already => {}
             Fix::Nowhere => nowhere += 1,
         }
     }
@@ -333,6 +339,19 @@ mod tests {
             Fix::Raise(i) => assert_eq!(r.repeaters[i].pos, Pos3::new(9, 0, 0)),
             _ => panic!("expected the repeater at x = 9"),
         }
+    }
+
+    #[test]
+    fn a_repeater_at_delay_4_already_is_no_new_filter() {
+        // hold padding (`sim::pad`) raised the repeater at x = 9 to 4 rt: it is a filter as it stands
+        let mut r = rt(vec![line(0, 12, 0, 0)], vec![(3, 0, 0), (9, 0, 0)]);
+        r.repeaters[1].delay = FILTER_RT;
+        r.pads.insert(Pos3::new(9, 0, 0));
+        assert!(matches!(pick(&r, &reps(&r), 1, Pos3::new(12, 0, 0)).unwrap(), Fix::Already));
+        assert!(r.filters.is_empty());
+        // raised to less than that, it still becomes one
+        r.repeaters[1].delay = 2;
+        assert!(matches!(pick(&r, &reps(&r), 1, Pos3::new(12, 0, 0)).unwrap(), Fix::Raise(1)));
     }
 
     #[test]

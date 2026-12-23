@@ -341,6 +341,13 @@ impl CellLibrary {
         self.compute_port_models();
     }
 
+    /// The same library with the falling-edge-launch flops (tests of the hold analysis).
+    #[cfg(test)]
+    pub(crate) fn with_dff_fall(mut self) -> Self {
+        self.use_dff_fall();
+        self
+    }
+
     fn use_dff_fall(&mut self) {
         self.cells.insert("$_DFF_P_".into(), seq::dff_fall());
         self.cells.insert("$_DFFE_PP_".into(), seq::dffe_fall());

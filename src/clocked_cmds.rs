@@ -402,6 +402,12 @@ fn hold_plan(
         zero.apply_for(margin),
         zero.in_need
     );
+    if zero.rest_fall > zero.worst_fall.map_or(0, |s| margin - s) || zero.in_rest > zero.in_need + margin {
+        println!(
+            "HOLD plan: pins behind slowed repeaters ask more than the margin {}: high >= {}, input delay >= {} (each needs the repeater's delay as slack, docs/hold_pad.md section 2.2)",
+            margin, zero.rest_fall, zero.in_rest
+        );
+    }
     if let Some(n) = crate::config::get().signoff.timing_report {
         let g = sim::timing::Graph::build(nl, lib, pl, rt);
         g.report(h, n);
@@ -822,11 +828,18 @@ pub(crate) fn hold_verdict(nl: &netlist::Netlist, h: &sim::hold::HoldReport) -> 
         .iter()
         .filter(|c| ids.contains(&c.id) && c.cell_type.contains("DFFE"))
         .count();
+    // a pin behind a slowed repeater needs that repeater's delay as slack (`HoldPair::rest`)
+    let rest = h.violating.iter().filter(|v| v.slack >= 0).count();
     anyhow::bail!(
-        "SIGN-OFF FAIL: HOLD: {} flop pairs violate at {} flops (worst slack {} rt); {} of the launching flops are enable flops",
+        "SIGN-OFF FAIL: HOLD: {} flop pairs violate at {} flops (worst slack {} rt){}; {} of the launching flops are enable flops",
         h.violating.len(),
         h.violating_endpoints,
-        h.violating[0].slack,
+        h.violating.iter().map(|v| v.slack).min().unwrap_or(0),
+        if rest > 0 {
+            format!("; {} of them have slack >= 0 but less than the delay of a slowed repeater upstream (docs/hold_pad.md section 2.2)", rest)
+        } else {
+            String::new()
+        },
         dffe
     )
 }
