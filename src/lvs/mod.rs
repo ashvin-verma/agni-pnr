@@ -278,11 +278,15 @@ pub struct Opts {
     /// blocks to put into the world before checking (fault injection from
     /// the CLI, `lvs --edit x,y,z=block`)
     pub edits: Vec<(Pos3, String)>,
+    /// the lamp keys the layout was exported with (`export.output_lamps`,
+    /// `export.input_lamps`): every pad a key covers must be listed in the
+    /// sidecar's `lamps`. Default: none, only the listed lamps are checked.
+    pub lamps: crate::export::ExportOpts,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { max_examples: 8, extract: false, edits: Vec::new() }
+        Opts { max_examples: 8, extract: false, edits: Vec::new(), lamps: Default::default() }
     }
 }
 
@@ -499,6 +503,16 @@ pub fn check(nl: &Netlist, lib: &CellLibrary, world: &World, sidecar: &PortsSide
                 format!("lamp of {name} at {}: not directly under its pad {}", fmt_p(q), fmt_p(pad.1))
             }),
             None => rep.add("LVS.PORT", || format!("sidecar lamp {name}: no such pad")),
+        }
+    }
+    // with a lamp key on, every pad it covers stands on a lamp
+    if opts.lamps.any() {
+        let wanted: std::collections::HashSet<String> =
+            crate::export::lamps_wanted(nl, opts.lamps).into_iter().collect();
+        for (name, p, _, _) in &port_pads {
+            if wanted.contains(name) && !sidecar.lamps.contains_key(name) {
+                rep.add("LVS.PORT", || format!("{name} pad {}: no lamp under it (the lamp key is on)", fmt_p(*p)));
+            }
         }
     }
 
@@ -1010,7 +1024,11 @@ pub fn signoff(nl: &Netlist, lib: &CellLibrary, schem: &Path) -> Result<()> {
     if !crate::config::get().signoff.lvs {
         return Ok(());
     }
-    let opts = Opts { max_examples: crate::config::get().signoff.drc_examples, ..Default::default() };
+    let opts = Opts {
+        max_examples: crate::config::get().signoff.drc_examples,
+        lamps: crate::export::ExportOpts::from_config(),
+        ..Default::default()
+    };
     let rep = check_file(nl, lib, schem, &opts)?;
     print!("{}", rep.summary());
     crate::run::metric("lvs", if rep.pass() { "PASS" } else { "FAIL" });

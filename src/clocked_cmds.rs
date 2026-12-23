@@ -1012,7 +1012,28 @@ impl Worlds {
 }
 
 /// Metrics the sign-off runs record; a sweep run leaves them as they were.
-const SIGNOFF_METRICS: &[&str] = &["lockstep_wrong", "state_wrong", "vectors", "burnouts"];
+const SIGNOFF_METRICS: &[&str] =
+    &["lockstep_wrong", "state_wrong", "vectors", "burnouts", "lamps", "lamp_errors", "lamp_samples", "lamps_toggled"];
+
+/// Pad lamps over a clocked run (`export.output_lamps` / `input_lamps`): every
+/// lamp was judged against its pad at each output sample
+/// (`Engine::advance_to_sample`). Prints the count, records the metrics
+/// `lamps`, `lamp_errors`, `lamp_samples`, `lamps_toggled`, and returns whether
+/// every judged lamp was right (true without lamps). A wrong lamp fails the run.
+pub fn lamp_verdict(eng: &Engine) -> bool {
+    let l = &eng.mc.lamps;
+    let Some(line) = l.line("output samples") else { return true };
+    println!("{}", line);
+    l.metrics();
+    if l.samples == 0 {
+        println!("SIGN-OFF FAIL: pad lamps: the run took no output sample, so no lamp was checked");
+        return false;
+    }
+    if l.wrong_n > 0 {
+        println!("SIGN-OFF FAIL: pad lamps: {} lamp states differ from their pad", l.wrong_n);
+    }
+    l.wrong_n == 0
+}
 
 /// Run the sign-off runs, then the sweeps (each on a fresh world). `once`
 /// returns whether a run passed. The sweeps never change the verdict; a
@@ -1227,7 +1248,7 @@ fn run_wb_mc(
             }
         }
         bp.verdict(run, &eng, &cx)?;
-        Ok(report.pass() && same && ls_ok)
+        Ok(lamp_verdict(&eng) && report.pass() && same && ls_ok)
     })?;
     if ok {
         hold_verdict(&nl, hold)?;
@@ -1371,7 +1392,8 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
             ),
         }
     }
-    if rep.passed < rep.total || rep.first_div.is_some() {
+    let lamps_ok = lamp_verdict(&eng);
+    if rep.passed < rep.total || rep.first_div.is_some() || !lamps_ok {
         crate::run::exit(1);
     }
     hold_verdict(&prep.nl, &hold)
@@ -1479,7 +1501,7 @@ fn cpu_mc_signoff(a: &CpuMcArgs, prep: McPrep, rounds: &BurnRounds) -> Result<()
             }
         }
         bp.verdict(run, &eng, &cx)?;
-        Ok(report.pass() && same && ls_ok)
+        Ok(lamp_verdict(&eng) && report.pass() && same && ls_ok)
     })?;
     if ok {
         hold_verdict(&nl, &hold)?;
@@ -1618,7 +1640,7 @@ fn run_cpu_programs(
             if ok { "OK" } else { "FAIL" }
         );
         bp.verdict(run, &eng, &cx)?;
-        Ok(ok)
+        Ok(lamp_verdict(&eng) && ok)
     })?;
     if ok_all {
         hold_verdict(&nl, hold)?;

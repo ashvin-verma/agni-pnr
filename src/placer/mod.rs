@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{bail, Result};
 
@@ -167,11 +167,22 @@ fn row_port_bits(netlist: &Netlist, pads: &BTreeMap<String, (i32, i32)>) -> i64 
 ///   touch, or one would stand in the other's lane. Pads of one net (several
 ///   output ports on one signal) may touch;
 /// - with stacked layers, the open sky of a pinned pad does not reach the lane
-///   of a port-row pad of an upper layer.
+///   of a port-row pad of an upper layer;
+/// - the open sky of a pinned output pad (`clearance`: `place.pad_clearance`)
+///   ends north of the first cell row (z + clearance < 0);
+/// - every pad can be reached: a wire keeps one block away from what the pads
+///   of other nets reserve, so a pad (with the pads of its net that touch it)
+///   needs a block next to it that is free of them, and a second one behind
+///   that (the room to step down below pad level).
+///
+/// A constant output bit reaches this function only when the netlist was not
+/// read with `place.pads` set (`netlist::tie_constant_pads` gives a pinned
+/// constant a driven net): it has no pad, which is logged.
 fn pin_pads(
     netlist: &Netlist,
     pads: &BTreeMap<String, (i32, i32)>,
     ports: &mut HashMap<String, Pos3>,
+    clearance: i32,
 ) -> Result<HashMap<String, PinnedPad>> {
     let mut pinned = HashMap::new();
     if pads.is_empty() {
@@ -251,7 +262,10 @@ fn pin_pads(
     for (name, &(x, z)) in pads {
         let (net, input) = bit_of[name];
         if is_const(net) {
-            log::warn!("place.pads: '{}' is a constant output: it has no pad (and no lamp)", name);
+            log::warn!(
+                "place.pads: '{}' is a constant output of a netlist read without place.pads: it has no pad (and no lamp)",
+                name
+            );
             continue;
         }
         all.push(Pad { name: name.clone(), x, z, net, pinned: true, lane: input });
@@ -283,9 +297,73 @@ fn pin_pads(
             }
         }
     }
-    let r = crate::config::get().place.pad_clearance.max(0);
+    // every pad can be reached
+    {
+        let same = |i: usize, j: usize| i == j || (all[i].net.is_some() && all[i].net == all[j].net);
+        let mut owners: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, a) in all.iter().enumerate() {
+            for c in a.cells() {
+                owners.entry(c).or_default().push(i);
+            }
+        }
+        const N4: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        // a block the net of pad i may use: not reserved, not next to a block another net reserved
+        let open = |c: (i32, i32), i: usize| {
+            !owners.contains_key(&c)
+                && N4.iter().all(|d| {
+                    owners.get(&(c.0 + d.0, c.1 + d.1)).map_or(true, |o| o.iter().all(|&j| same(i, j)))
+                })
+        };
+        let mut grouped = vec![false; all.len()];
+        for i in 0..all.len() {
+            if grouped[i] {
+                continue;
+            }
+            // pad i and the pads of its net whose reservations touch, one after the other
+            grouped[i] = true;
+            let mut group = 1usize;
+            let mut cells = all[i].cells();
+            let mut k = 0;
+            while k < cells.len() {
+                let c = cells[k];
+                k += 1;
+                for d in N4 {
+                    let Some(o) = owners.get(&(c.0 + d.0, c.1 + d.1)) else { continue };
+                    for &j in o {
+                        if !grouped[j] && same(i, j) {
+                            grouped[j] = true;
+                            group += 1;
+                            cells.extend(all[j].cells());
+                        }
+                    }
+                }
+            }
+            let reach = cells.iter().any(|c| {
+                N4.iter().any(|d| {
+                    let c0 = (c.0 + d.0, c.1 + d.1);
+                    open(c0, i) && N4.iter().any(|e| open((c0.0 + e.0, c0.1 + e.1), i))
+                })
+            });
+            if !reach {
+                bail!(
+                    "place.pads: {}{} cannot be reached: a wire keeps one block away from the pads of other nets, and no block next to it is free of them with a second free block behind it. Leave three free blocks between it and the pads of other nets on one side",
+                    all[i].what(),
+                    if group > 1 { format!(" (with the {} pads of its net that touch it)", group - 1) } else { String::new() }
+                );
+            }
+        }
+    }
+    let r = clearance.max(0);
     for pin in all.iter().filter(|a| a.pinned) {
         let r = if pin.lane { 0 } else { r };
+        if pin.z + r >= 0 {
+            bail!(
+                "place.pads: {}: its open sky (place.pad_clearance {}) reaches the cell rows, which start at z 0: put it at z <= {} or lower place.pad_clearance",
+                pin.what(),
+                r,
+                -1 - r
+            );
+        }
         for up in &upper {
             // open sky x, z +- r against the lane and its ring: x +- 1, z-3..z+2
             if (pin.x - up.1).abs() <= r + 1 && pin.z + r >= up.2 - 3 && pin.z - r <= up.2 + 2 {
@@ -778,6 +856,18 @@ pub(crate) fn place_with_pads(
     config: &PlacerConfig,
     pads: &BTreeMap<String, (i32, i32)>,
 ) -> Result<Placement> {
+    place_with_pads_clear(netlist, celllib, config, pads, crate::config::get().place.pad_clearance)
+}
+
+/// `place_with_pads` with the clearance of the pinned output pads given
+/// (`place.pad_clearance`; here it only decides what `pin_pads` accepts).
+pub(crate) fn place_with_pads_clear(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    config: &PlacerConfig,
+    pads: &BTreeMap<String, (i32, i32)>,
+    clearance: i32,
+) -> Result<Placement> {
     let mut cell_positions = HashMap::new();
     let mut port_positions = HashMap::new();
     let mut probe_positions = Vec::new();
@@ -842,7 +932,7 @@ pub(crate) fn place_with_pads(
     }
 
     clock_port_mid(netlist, celllib, &mut port_positions, max_x);
-    let pinned = pin_pads(netlist, pads, &mut port_positions)?;
+    let pinned = pin_pads(netlist, pads, &mut port_positions, clearance)?;
 
     log::info!(
         "placed {} cells ({} probes), bounding box: {}x x {}z",
