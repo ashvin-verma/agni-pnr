@@ -1,0 +1,21 @@
+{
+ "title": "7-segment decoder",
+ "desc": "4-bit number D (0..15) -> which segments of a hex digit light",
+ "groups": {
+  "d": "D (4 bits)",
+  "seg": "SEGMENTS"
+ },
+ "ports": {
+  "d[0]": "D 1s",
+  "d[1]": "D 2s",
+  "d[2]": "D 4s",
+  "d[3]": "D 8s",
+  "seg[0]": "seg a",
+  "seg[1]": "seg b",
+  "seg[2]": "seg c",
+  "seg[3]": "seg d",
+  "seg[4]": "seg e",
+  "seg[5]": "seg f",
+  "seg[6]": "seg g"
+ }
+}

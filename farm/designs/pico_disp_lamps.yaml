@@ -1,0 +1,18 @@
+# pico_disp with its 84 segment pads laid out as four lamp digits north of the chip
+# (docs/cpu_display.md section 6, docs/pads.md): the pad map is written by
+# examples/rom/pico_disp_pads.py, the block under every output pad is a redstone lamp.
+# clk, resetn and trap stay on the port row. No lamp under the levers: the clock generator
+# (tools/mc/clockgen.py) wants stone under the clk pad.
+design:
+  top: pico_disp
+  netlist: examples/rom/pico_disp_rf_synth.json
+synthesis:
+  memories:
+    regfile: macro
+place:
+  pads: examples/rom/pico_disp.pads.json
+export:
+  output_lamps: true
+test:
+  kind: vectors
+  vectors: examples/rom/pico_disp.tv

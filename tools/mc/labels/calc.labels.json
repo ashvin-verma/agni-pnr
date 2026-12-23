@@ -1,0 +1,26 @@
+{
+ "title": "Calculator: A + B",
+ "desc": "Set A and B on the levers (8s 4s 2s 1s each); the lamps show A + B in decimal, 0 to 30",
+ "groups": {
+  "a": "A (levers: 8s 4s 2s 1s)",
+  "b": "B (levers: 8s 4s 2s 1s)"
+ },
+ "ports": {
+  "a[0]": "A 1s",
+  "a[1]": "A 2s",
+  "a[2]": "A 4s",
+  "a[3]": "A 8s",
+  "b[0]": "B 1s",
+  "b[1]": "B 2s",
+  "b[2]": "B 4s",
+  "b[3]": "B 8s"
+ },
+ "areas": {
+  "TENS": [
+   "tens_*"
+  ],
+  "ONES": [
+   "ones_*"
+  ]
+ }
+}

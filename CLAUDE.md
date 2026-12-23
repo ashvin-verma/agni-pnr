@@ -837,6 +837,40 @@ local search on the real objective; fix the macros and re-place the cells around
 - Open: hold/clock skew in the macro cost (needs routed clock arrival), packing default, small-design
   spacing rescale (rom2 still gets one Rust move), N/S riser flip (needs a mirrored generator + proof).
 
+## A GPU target: Vortex (2026-12-17, branch gpu-target)
+
+Feasibility report, sizes, estimates and results: `docs/gpu_target.md`. Sources and licences:
+`examples/vortex/PROVENANCE.md`. No change under `src/` or `tools/`.
+- **Vortex** (vortexgpgpu/vortex v3.0, Apache-2.0): RTL not vendored, read from a clone at the pinned commit;
+  configured by `-DVX_CFG_*` (`examples/vortex/vortex.cfg`). tiny-gpu has no licence: not usable.
+- **Frontends**: Yosys + slang plugin for synthesis (`read_slang`; Yosys' own frontend cannot read it);
+  sv2v v0.0.13 + iverilog for the RTL simulation (`vortex_sv2v.sh`, `sv2v_post.py`; 20-30 min to convert).
+- **Sizes** (our recipe, DFFE kept, no caches / local memory / F, `MEM_BLOCK_SIZE=4` and 1 bank = a 32-bit
+  word bus): 1 warp x 1 thread RV32I **26,130** cells; 2 warps x 1 34.7k; + M + Zicond 35.1k; 1 x 2 40.7k;
+  2 x 2 52.9k; 1 x 4 66.0k. The default 512-bit x 2 bus costs 9.4k cells and 2,358 port bits. Vortex's
+  own memories (17 small 1R1W queues and banks, 4.7 kbit) become flops; none needs a macro.
+  `vortex_synth.sh VORTEX_DIR NAME TOP OUTDIR "FLAGS"` sizes any configuration.
+- **`vx_soc`** (`examples/vortex/vx_soc.v`, `farm/designs/vx_soc.yaml`): the unmodified `Vortex` top + a host
+  sequencer (DCR writes, `start`, wait for `busy`) + 256x32 kernel ROM macro + 32x32 result RAM (register-file
+  macro). Two kernel launches (`vecadd` over 8 blocks, `fold` over a 4 x 2 grid), 24 words read back, on-die
+  checksum -> `done` / `pass`; only clk and resetn levers. 24,563 cells + 2 macros, 5,351 cycles.
+  `run.sh VORTEX_DIR OUTDIR [RTL.v]`: `vx_prog.py` (image, host table, expected words from Python), RTL sim,
+  synthesis, netlist sim, vectors compared byte for byte. `RS=1`: the same kernels from `rs/kernels.rs`
+  (rustc riscv32i target) pass on the RTL.
+- **Kernel ABI**: the image starts with exactly five instructions (read the entry and argument CSRs, call,
+  `wsync`, `tmc x0`); the scheduler re-enters a warp by rewinding the PC 20 bytes.
+- **Pins tied to 1**: ABC left an AND with an input tied to 1; the flow has no tie cells and LVS fails it
+  (`LVS.CONST1`) after routing. `run.sh` runs `opt -fast; abc; opt -fast` once more and `netlist_check.py`
+  fails the build on a pin tied to 1 or a cell type outside the library.
+- **Results** (gpl seed 1, defaults, binary of 496b85b; all 0 failed / 0 HARD / 0 router / 0 hold, LVS PASS,
+  at-speed and every-pin runs clean over 5,352 cycles, 0 burnouts, CHECK PASS): flat 3088², 9.07M blocks,
+  **695 rt**, 52 min / 3.2 GB; `place.layers: 4` 1552 x 1536, 7.95M blocks, **422 rt**, 45 min / 2.3 GB.
+  Another placement of each (cut off in the every-pin run, all earlier checks clean): 663 / 403 rt.
+  Sign-off is 29-33 min of that (5.3k cycles).
+- Open: threads (1 x 2, then 2 x 2 at 4 layers) with a `split` / `join` and `wspawn` test kernel; data RAM
+  beyond 32 words (several register-file macros, or a 1R1W RAM macro); seeds 2-3 and a farm entry;
+  `signoff.burnout: full` not run; a pin tied to 1 should be rejected when the netlist is read.
+
 ## Layout vs schematic (2026-12-08, branch lvs)
 
 `src/lvs/`, design note `docs/lvs.md`. Extracts the netlist from the exported schematic alone (blocks +
@@ -909,3 +943,56 @@ SERV s1/s3 and SHA-256 s1/s3 (hashes and periods equal to master).
   `window` mode measures 200 of SHA-256's 297 cycles (`signoff.burnout: full` for a release); 120 SHA-256
   torches sit at 7 of 8 on seed 2 (limit 7 would clear them at +2 sign-off rounds and a longer settled
   period); on a design under 500 nets the repair round runs the deck only with `signoff.drc: on`.
+
+## Self-running CPU with a display and a vanilla clock (2026-12-17, branch cpu-display)
+
+`docs/cpu_display.md` (the SoC, the program, the routed runs) and `docs/vanilla_clock.md` (the clock
+generator, where it lives, its proof). One Rust change: the `sim-world` subcommand; routes are untouched
+(suite: routes identical, p11 route_state_hash 6c0f20dd73808367).
+
+- **`pico_disp`** (`examples/rom/pico_disp.v`, `farm/designs/pico_disp_rf.yaml`): unmodified picorv32 +
+  64x32 program ROM + register-file macro + reset synchronizer + a display register: any store shows
+  `mem_wdata[15:0]` as four BCD digits on 28 registered segments, 3 pads each
+  (`seg[3 * (7 * d + s) + k]`); `----` in reset. 5,718 cells + 2 macros. Inputs: clk, resetn.
+  `RF=1 examples/rom/run.sh pico_disp` (RTL TB over 10,050 values, synthesis, gate-level vectors equal).
+- **Yosys turns constant decoders into memories**: a constant `case` (`proc_rom`) or a constant table
+  indexed by a signal (`memory_bmux2rom`) becomes `$mem_v2`, i.e. one more ROM macro per instance with
+  `RF=1`. Write small decoders as AND/OR of compares; `run.sh` asserts the memory count.
+- **Program** (`pico_prog.py disp`): a BCD counter, 0000, 0001, ...; 8 cycles per update (addi 3 + sw 5),
+  14 and 11 around a decade, 9.16 on average; the first value 10 edges after reset is taken in.
+- **Routed, full bar on every run** (seed 1 unless noted): flat 456 rt (1365 x 21 x 1355, 7,310 chunks);
+  4 layers 322 rt (695 x 57 x 666, 1,848 chunks; seeds 2, 3: 332, 315 rt); 6 layers 286 rt
+  (635 x 81 x 627, 1,600 chunks); 8 layers 324 rt (526 x 101 x 493, 1,023 chunks). 6-8 min, <= 0.63 GB.
+- **The clock generator is not in the netlist.** P and H come out of the sign-off of the design, sign-off
+  needs to drive the pad itself, and a pulse ring is not synchronous logic. `tools/mc/clockgen.py`:
+  `gen --period P --high H --design X.vanilla.schem` (a repeater ring of delay P holding one pulse H
+  wide, plus a run latch: ten wall torches, 1 lever; any P, odd too), settle with `sim-world --settle-out`, `merge` (the clk
+  pad's lever becomes a stone powered by the last repeater; the generator comes to the pad from the
+  north or, when a net is in that column, from the west), `wave` (trace check).
+- **`clockgen.attach` is the safety net**: every clock cell must be air in the design, no design block may
+  touch one, nothing above the pad or beside its support, and the design's blocks may differ from the
+  signed-off file only in the clock's cells. It refused 2 of 6 runs from the north (a long net north of
+  the pad row at the pad's tier); both fit from the west.
+- **`agni-pnr sim-world --schem X.schem --at T:lever=0|1,... [--watch ports] [--sample START:STEP:COUNT,...]
+  [--interp all|A-B] --ticks N --out TRACE [--settle-out Y.schem]`** (`src/world_cmd.rs`): a schematic as it
+  stands, loaded unprimed, scripted levers, port levels to a trace; VAN.BURN.2 on the interpreted ticks.
+  No netlist, no harness clock. `--watch` flushes redpiler every tick: small worlds only; use `--sample`
+  on a design.
+- **Proof** (`examples/rom/free_run.sh RUN OUT`, `pico_disp_check.py`): the merged schematic on its own
+  clock with only the `run` and `resetn` levers: the clock at the pad exact to the tick in every cycle,
+  the display values equal to `pico_disp.exp`, every pad equal to the RTL vectors cycle for cycle from the
+  edge that takes reset in, the reset lever released at every phase of the clock, 0 burnouts. PASS on the
+  flat, 4-, 6- and 8-layer runs.
+- **Use**: force-load the build (`merge` writes `<out>.forceload.mcfunction`; the generator and the
+  design must tick together), `run` on, wait three periods, `resetn` on. Since the latch generator
+  (2026-12-23, docs/vanilla_clock.md section 2) `run` is a pause switch: off pauses the design (at most
+  one more clock edge), on continues it, at any moment (`clockgen.py torture`: the lever moved at every
+  phase, 18,120 cases, 0 faults). The first generator needed a wait of P + H before `run` on again.
+- **Lamp digits** (2026-12-23, `farm/designs/pico_disp_lamps.yaml`, docs/cpu_display.md section 6): the
+  84 segment pads sit in a digit field (`place.pads`, map from `examples/rom/pico_disp_pads.py`) with a
+  redstone lamp under every output pad (`export.output_lamps`). 8 layers, seed 2: 302 rt, 523 x 101 x 514
+  (533 wide with the generator from the west), full bar; on its own clock every lamp equals its pad in
+  every cycle. `sim-world` samples lamps (`lamp(<port>)` columns). `tools/mc/loader.py PACK DESIGN
+  --corner X Y Z --view-lamps` writes `agni:cpu`: force-load, place the tiles in batches, move the
+  player in front of the lamps.
+- Nothing here was run in the real game: the proof is MCHPRS, as for every design.

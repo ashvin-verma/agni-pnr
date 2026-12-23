@@ -138,6 +138,9 @@ fn input_hashes(args: &[String], cfg: &crate::config::Config) -> Map<String, Val
     cands.extend(c.test.wb_program.iter().cloned());
     cands.extend(c.test.wb_expect.iter().cloned());
     cands.extend(c.design.verilog.iter().cloned());
+    if let Some(crate::config::Pads::File(f)) = &c.place.pads {
+        cands.push(f.clone());
+    }
     let mut m = Map::new();
     for p in cands {
         let path = Path::new(&p);

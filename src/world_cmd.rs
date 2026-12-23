@@ -1,0 +1,262 @@
+//! `sim-world`: run a schematic as it stands in MCHPRS. No netlist and no
+//! harness clock: levers are flipped at scripted ticks and port levels are
+//! recorded. For structures that are not compiled designs (the vanilla clock
+//! generator, tools/mc/clockgen.py) and for a signed-off design running on
+//! its own clock, the way it runs in a vanilla world.
+
+use anyhow::{bail, ensure, Context, Result};
+use std::io::Write;
+use std::path::PathBuf;
+
+use crate::sim::clocked::{Backend, Engine};
+use crate::sim::mc::{settle_to_vanilla, McSim};
+use mchprs_world::World;
+
+#[derive(clap::Args)]
+pub struct WorldArgs {
+    /// Schematic to run, loaded as vanilla pastes it (no block updates); its
+    /// .ports.json sidecar names the levers (inputs) and the blocks to read
+    /// (outputs: dust, repeater, torch or lamp)
+    #[arg(short, long)]
+    schem: PathBuf,
+    /// SCHEM is a raw block list: update every block, settle it and write the
+    /// settled state (and the sidecar) here first, as export-vanilla does for
+    /// a design; the run then uses this file
+    #[arg(long)]
+    settle_out: Option<PathBuf>,
+    /// Lever event `T:name=0|1`: at redstone tick T (repeatable, or comma separated)
+    #[arg(long, value_delimiter = ',')]
+    at: Vec<String>,
+    /// Ports recorded at every tick their level changes (the world is read
+    /// each tick: for small worlds, or short runs)
+    #[arg(long, value_delimiter = ',')]
+    watch: Vec<String>,
+    /// Sample times `START:STEP:COUNT` in redstone ticks: every port is
+    /// recorded at each (repeatable, or comma separated)
+    #[arg(long, value_delimiter = ',')]
+    sample: Vec<String>,
+    /// Redstone ticks to run
+    #[arg(long, default_value_t = 0)]
+    ticks: u64,
+    /// Ticks on the interpreted engine, which measures torch burnout
+    /// (VAN.BURN.2): `all`, or ranges `A-B` (comma separated); the rest runs on redpiler
+    #[arg(long)]
+    interp: Option<String>,
+    /// Trace file: `ports <names>`, then `e T name level` per watched change,
+    /// `l T name level` per lever event and `s T <levels>` per sample (one
+    /// 0/1 per port, in `ports` order). A line at T shows the state after T
+    /// ticks, before the levers of tick T move. Pad lamps of the sidecar
+    /// (`lamps`) are sampled too, as ports named `lamp(<port>)`: 1 = lit
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+fn num(s: &str, what: &str) -> Result<u64> {
+    s.trim().parse::<u64>().with_context(|| format!("{}: '{}' is not a tick count", what, s))
+}
+
+pub fn run(a: &WorldArgs) -> Result<()> {
+    let schem = match &a.settle_out {
+        Some(out) => {
+            let (size, blocks, cmps) = settle_to_vanilla(&a.schem, out, 100_000)?;
+            println!(
+                "settled {} -> {} ({}x{}x{}, {} blocks, {} comparators)",
+                a.schem.display(),
+                out.display(),
+                size.0,
+                size.1,
+                size.2,
+                blocks,
+                cmps
+            );
+            out.clone()
+        }
+        None => a.schem.clone(),
+    };
+    if a.ticks == 0 {
+        return Ok(());
+    }
+
+    let mc = McSim::load_unprimed(&schem)?;
+    let mut inputs = mc.input_names();
+    inputs.sort();
+    let mut ports = mc.output_names();
+    ports.sort();
+    for w in &a.watch {
+        ensure!(ports.contains(w), "--watch {}: not an output of the sidecar ({})", w, ports.join(" "));
+    }
+    // pad lamps (export.output_lamps): what a player sees
+    let mut lamps: Vec<(String, mchprs_blocks::BlockPos)> = mc.lamps.iter().map(|(n, &p)| (n.clone(), p)).collect();
+    lamps.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // lever events, by time
+    let mut events: Vec<(u64, String, bool)> = Vec::new();
+    for e in &a.at {
+        let (t, rest) = e.split_once(':').with_context(|| format!("--at {}: want T:name=0|1", e))?;
+        let (name, v) = rest.split_once('=').with_context(|| format!("--at {}: want T:name=0|1", e))?;
+        ensure!(inputs.iter().any(|n| n == name), "--at {}: no lever '{}' ({})", e, name, inputs.join(" "));
+        let v = match v.trim() {
+            "0" => false,
+            "1" => true,
+            _ => bail!("--at {}: the level is 0 or 1", e),
+        };
+        events.push((num(t, "--at")?, name.to_string(), v));
+    }
+    events.sort_by_key(|e| e.0);
+
+    // sample times
+    let mut samples: Vec<u64> = Vec::new();
+    for s in &a.sample {
+        let p: Vec<&str> = s.split(':').collect();
+        ensure!(p.len() == 3, "--sample {}: want START:STEP:COUNT", s);
+        let (start, step, count) = (num(p[0], "--sample")?, num(p[1], "--sample")?, num(p[2], "--sample")?);
+        ensure!(step > 0 || count <= 1, "--sample {}: STEP is 0", s);
+        samples.extend((0..count).map(|k| start + k * step));
+    }
+    samples.sort_unstable();
+    samples.dedup();
+
+    let windows: Vec<(u64, u64)> = match a.interp.as_deref() {
+        None => Vec::new(),
+        Some("all") => vec![(0, u64::MAX)],
+        Some(s) => {
+            let mut w = Vec::new();
+            for r in s.split(',') {
+                let (lo, hi) = r.split_once('-').with_context(|| format!("--interp {}: want A-B", r))?;
+                w.push((num(lo, "--interp")?, num(hi, "--interp")?));
+            }
+            w.sort_unstable();
+            w
+        }
+    };
+    let mut eng = if windows.is_empty() { Engine::new(mc, Backend::Redpiler)? } else { Engine::with_interp_windows(mc, windows)? };
+
+    let mut out: Box<dyn Write> = match &a.out {
+        Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
+        None => Box::new(std::io::sink()),
+    };
+    writeln!(out, "# sim-world {} ({} rt)", schem.display(), a.ticks)?;
+    let lamp_names: Vec<String> = lamps.iter().map(|(n, _)| format!("lamp({})", n)).collect();
+    writeln!(out, "ports {}", ports.iter().chain(lamp_names.iter()).cloned().collect::<Vec<_>>().join(" "))?;
+
+    let t0 = std::time::Instant::now();
+    let mut last: Vec<Option<bool>> = vec![None; a.watch.len()];
+    let (mut ei, mut si) = (0usize, 0usize);
+    let (mut n_events, mut n_changes) = (0u64, 0u64);
+    for t in 0..=a.ticks {
+        eng.advance_to(t)?;
+        // the state after t ticks, before the levers of tick t move
+        for (k, w) in a.watch.iter().enumerate() {
+            let v = eng.read_output(w)?;
+            if last[k] != Some(v) {
+                if last[k].is_some() {
+                    n_changes += 1;
+                }
+                writeln!(out, "e {} {} {}", t, w, v as u8)?;
+                last[k] = Some(v);
+            }
+        }
+        if si < samples.len() && samples[si] == t {
+            si += 1;
+            let mut line = String::with_capacity(ports.len());
+            for p in &ports {
+                line.push(if eng.read_output(p)? { '1' } else { '0' });
+            }
+            eng.sync();
+            for (_, pos) in &lamps {
+                let lit = matches!(eng.mc.world.get_block(*pos), mchprs_blocks::blocks::Block::RedstoneLamp { lit: true });
+                line.push(if lit { '1' } else { '0' });
+            }
+            writeln!(out, "s {} {}", t, line)?;
+        }
+        while ei < events.len() && events[ei].0 == t {
+            eng.set_input(&events[ei].1, events[ei].2)?;
+            writeln!(out, "l {} {} {}", t, events[ei].1, events[ei].2 as u8)?;
+            ei += 1;
+            n_events += 1;
+        }
+    }
+    out.flush()?;
+    ensure!(ei == events.len(), "{} lever events lie after the last tick ({})", events.len() - ei, a.ticks);
+    ensure!(si == samples.len(), "{} sample times lie after the last tick ({})", samples.len() - si, a.ticks);
+    println!(
+        "sim-world: {} rt in {:.1} s ({} interpreted), {} lever events, {} samples of {} ports{}, {} watched changes{}",
+        a.ticks,
+        t0.elapsed().as_secs_f64(),
+        eng.interp_rt,
+        n_events,
+        samples.len(),
+        ports.len(),
+        if lamps.is_empty() { String::new() } else { format!(" and {} lamps", lamps.len()) },
+        n_changes,
+        a.out.as_ref().map(|p| format!(" -> {}", p.display())).unwrap_or_default()
+    );
+    if eng.interp_rt > 0 {
+        let b = &eng.mc.burn;
+        println!("{}", b.line(&format!("{} rt interpreted", eng.interp_rt)));
+        crate::run::metric("burnouts", b.burnouts);
+        ensure!(b.burnouts == 0, "SIGN-OFF FAIL: VAN.BURN.2: {} torch burnouts", b.burnouts);
+    } else {
+        println!("VAN.BURN.2 not measured (no --interp ticks)");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::celllib::Pos3;
+    use std::collections::HashMap;
+
+    /// lever -> dust -> repeater (delay 3) -> dust on a lamp: the trace shows
+    /// the lever events at their tick, the output 3 ticks later and the lamp
+    /// under the output pad lit with it, on both engines.
+    #[test]
+    fn sim_world_follows_a_lever_script() {
+        let dir = std::env::temp_dir().join(format!("agni_sim_world_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("line.raw.schem");
+        let mut blocks: HashMap<Pos3, String> = HashMap::new();
+        let wire = "minecraft:redstone_wire[east=side,north=side,south=side,west=side]";
+        for x in 0..4 {
+            blocks.insert(Pos3::new(x, 0, 0), "minecraft:stone".into());
+        }
+        blocks.insert(Pos3::new(0, 1, 0), wire.into());
+        blocks.insert(Pos3::new(1, 1, 0), wire.into());
+        blocks.insert(Pos3::new(2, 1, 0), "minecraft:repeater[facing=west,delay=3,locked=false,powered=false]".into());
+        blocks.insert(Pos3::new(3, 1, 0), wire.into());
+        blocks.insert(Pos3::new(3, 0, 0), "minecraft:redstone_lamp[lit=false]".into());
+        crate::export::write_schem_full(&raw, &blocks, &[]).unwrap();
+        std::fs::write(
+            raw.with_extension("ports.json"),
+            r#"{"inputs":{"a":[0,1,0]},"outputs":{"y":[3,1,0]},"clock_pins":[],"lamps":{"y":[3,0,0]}}"#,
+        )
+        .unwrap();
+        let mut traces = Vec::new();
+        for interp in [Some("all".to_string()), None] {
+            let out = dir.join(format!("line_{}.trace", interp.is_some()));
+            let a = WorldArgs {
+                schem: raw.clone(),
+                settle_out: Some(dir.join("line.schem")),
+                at: vec!["5:a=1".into(), "20:a=0".into()],
+                watch: vec!["y".into()],
+                sample: vec!["4:6:2".into(), "20:6:2".into()],
+                ticks: 40,
+                interp,
+                out: Some(out.clone()),
+            };
+            run(&a).unwrap();
+            let t: Vec<String> = std::fs::read_to_string(&out).unwrap().lines().skip(1).map(|l| l.to_string()).collect();
+            traces.push(t);
+        }
+        assert_eq!(traces[0], traces[1], "interpreted and redpiler traces differ");
+        assert_eq!(
+            traces[0],
+            // samples: output then lamp; the lamp goes dark 2 rt after its pad (t 25)
+            vec![
+                "ports y lamp(y)", "e 0 y 0", "s 4 00", "l 5 a 1", "e 8 y 1", "s 10 11", "s 20 11", "l 20 a 0", "e 23 y 0", "s 26 00",
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

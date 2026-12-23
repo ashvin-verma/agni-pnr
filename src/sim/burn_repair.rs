@@ -309,6 +309,7 @@ mod tests {
             analog: Vec::new(),
             cell_pad: Default::default(),
             filters: Default::default(),
+            pads: Default::default(),
         }
     }
 

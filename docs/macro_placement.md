@@ -250,6 +250,12 @@ The Rust side is unchanged without `AGNI_MACRO_PACK` (route hashes in CLAUDE.md)
 2. **Hold / clock skew**: the period is set as much by the hold-planned high time as by reg2reg,
    and macro moves change it through the clock tree. A real fix needs the router's clock-tree
    arrival in the macro cost (or clock-aware placement of the macro C pins), not Manhattan.
+   Measured 2026-12-17 (`docs/hold_pad.md`): (a) routing only the clock net of a macro placement
+   (`diag.clock_only`, 24-51 s) predicts its routed high at +0.8 to +0.9 on the three macro
+   designs: good for a last check between a few finished macro placements, too slow for the
+   annealer's cost; (b) with `signoff.hold_pad` (opt-in) the high of picorv32+macro and
+   pico_tdma8n_rf is the macro's own minimum (54 rt) whatever the clock tree does, so a macro
+   move changes the period through reg2reg alone; pico_soc_rf keeps 14 rt above that minimum.
 3. **Packing default**: `AGNI_MACRO_PACK=0.7` helped rombank32b on both seeds; making it the
    default needs more macro-bound designs (stage-3 banks). It does not affect designs whose die is
    set by the standard cells (all current CPU SoCs).

@@ -1,0 +1,14 @@
+# Self-running picorv32 with a four-digit decimal display (examples/rom/pico_disp.v):
+# the core + a 64x32 program ROM + the register-file macro + a display register behind
+# BCD -> seven-segment decoders, 28 segments x 3 output pads. Inputs: clk and resetn only.
+# Netlist: RF=1 examples/rom/run.sh pico_disp. The vectors are the first 1000 cycles of
+# the RTL run (the count reaches 0105; the testbench itself checks 10050 values).
+design:
+  top: pico_disp
+  netlist: examples/rom/pico_disp_rf_synth.json
+synthesis:
+  memories:
+    regfile: macro
+test:
+  kind: vectors
+  vectors: examples/rom/pico_disp.tv

@@ -786,6 +786,79 @@ fn repeater_filter_delay_bounds() {
     println!("PRIM|filter delay 4|latest answer {} rt after the last input change|{} of 400 trains swallowed whole", worst, swallowed);
 }
 
+// ---------------------------------------------------------------- slowed wire
+//
+// Hold repair slows the repeaters of a data wire (`sim::pad`, docs/hold_pad.md). The timing
+// it and the STA rest on, measured in the engine: a wire whose repeaters have delays D1..Dn
+// answers no earlier than their sum, and its last answer comes at most (largest D - 1) rt
+// later than that. The stretch of the last glitch happens once per wire, not at every repeater.
+
+/// lever, then per delay: dust, repeater (travelling east); dust at the end
+fn chain_rig(delays: &[u8]) -> (Rig, BlockPos, BlockPos) {
+    let mut r = Rig::new();
+    let lever = r.lever(0, 0, 0);
+    let mut x = 1;
+    for &delay in delays {
+        r.wire(x, 0, 0);
+        r.support(x + 1, 0, 0);
+        r.put(x + 1, 0, 0, Block::Repeater(Repeater { delay, facing: Dir::West, locked: false, powered: false }));
+        x += 2;
+    }
+    r.wire(x, 0, 0);
+    r.finish();
+    assert!(!r.clash && r.read(p(x, 0, 0)) == 0);
+    (r, lever, p(x, 0, 0))
+}
+
+#[test]
+fn slowed_chain_settles_within_sum_plus_max() {
+    let chains: [&[u8]; 9] = [&[2], &[3], &[2, 4, 1, 3], &[4, 4, 4], &[3, 1, 2], &[1, 1, 4], &[2, 2], &[4, 1, 1, 2, 3], &[1, 2, 3, 4]];
+    for delays in chains {
+        let sum: u64 = delays.iter().map(|&d| d as u64).sum();
+        let max: u64 = delays.iter().map(|&d| d as u64).max().unwrap();
+        // the worst case itself: a 1-rt pulse comes out `max` rt wide, `sum` rt later
+        let (mut r, lv, out) = chain_rig(delays);
+        let (mut t, mut last, mut changes) = (0u64, false, Vec::new());
+        filter_step(&mut r, lv, out, true, &mut t, &mut last, &mut changes);
+        for _ in 0..2 * sum + 8 {
+            filter_step(&mut r, lv, out, false, &mut t, &mut last, &mut changes);
+        }
+        assert_eq!(changes, vec![sum, sum + max], "{:?}: 1-rt pulse", delays);
+
+        let mut g = Lcg(11 + sum);
+        let mut on = false;
+        let (mut worst, mut earliest) = (0, u64::MAX);
+        for trial in 0..300 {
+            assert_eq!(last, on, "{:?} trial {} starts at rest", delays, trial);
+            let (mut first_in, mut last_in) = (None, 0);
+            changes.clear();
+            for _ in 0..1 + g.next(14) {
+                if g.next(2) == 0 {
+                    on = !on;
+                    first_in.get_or_insert(t);
+                    last_in = t;
+                }
+                filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+            }
+            for _ in 0..2 * sum + 8 {
+                filter_step(&mut r, lv, out, on, &mut t, &mut last, &mut changes);
+            }
+            let Some(first_in) = first_in else { continue };
+            assert_eq!(last, on, "{:?} trial {}: the output ends at the input's value", delays, trial);
+            if let (Some(&a), Some(&b)) = (changes.first(), changes.last()) {
+                assert!(a - first_in >= sum, "{:?} trial {}: first answer {} rt after the first input change", delays, trial, a - first_in);
+                let late = b.saturating_sub(last_in);
+                assert!(late <= sum + max - 1, "{:?} trial {}: last answer {} rt after the last input change", delays, trial, late);
+                worst = worst.max(late);
+                earliest = earliest.min(a - first_in);
+            }
+        }
+        assert_eq!(earliest, sum, "{:?}: the earliest answer is the sum of the delays", delays);
+        assert_eq!(worst, sum + max - 1, "{:?}: the bound is reached", delays);
+        println!("PRIM|slowed wire {:?}|earliest answer {} rt, latest {} rt = sum {} + max {} - 1", delays, earliest, worst, sum, max);
+    }
+}
+
 #[test]
 fn two_filtered_inputs_cannot_burn_a_torch() {
     // an AND cell's output torch sees the merge of both pins: two repeaters into one dust,

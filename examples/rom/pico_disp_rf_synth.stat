@@ -1,0 +1,24 @@
+
+10. Printing statistics.
+
+=== pico_disp ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     5343 wires
+     6418 wire bits
+      149 public wires
+     1224 public wire bits
+        4 ports
+       87 port bits
+     5718 cells
+     1299   $_AND_
+      548   $_DFF_P_
+      241   $_MUX_
+     2377   $_NAND_
+      286   $_NOR_
+      108   $_NOT_
+      682   $_OR_
+      175   $_XOR_
+        2   $mem_v2
+
