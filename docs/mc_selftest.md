@@ -205,8 +205,9 @@ for 14, `0001` for 8, `0002` for 8, ... The test:
 
 The comparison is cycle for cycle against the RTL without knowing which edge took reset in, and
 it does not depend on when the levers moved. `values` sets the length: 3 values are 44 cycles of
-324 rt, 29,000 game ticks: 24 minutes at 20 ticks per second, as long as the machine takes in a
+324 rt, 30,110 game ticks: 25 minutes at 20 ticks per second, as long as the machine takes in a
 sprint. The 1,023 chunks are force-loaded in 9 commands and polled on 1,120 columns per wait.
+`"release": 0` in `free_run` is for a reset that is active high (the lever on holds the design).
 
 ## Checked without the game
 
@@ -251,6 +252,28 @@ Minecraft was not run. The pack's functions were executed by an interpreter with
   restored, nothing left scheduled, the next test passes. A second test while one runs is refused. A
   design that is not placed, a place without the build, force-loading from before the test, a place
   recorded by hand.
+
+`tools/mc/selftest_check_free.py` on the CPU (`D:/agni-ops/selftest/check_cpu`, 6 checks, all ok),
+with the real `D:/agni-ops/mc/pack_cpu` as the base pack and the tests-only pack
+`D:/agni-ops/selftest/pack_cpu_test` over it:
+
+- `pack_cpu`'s own `agni:cpu` places 132 tiles; the 1,418,094 blocks in the world equal the merged
+  schematic (`D:/agni-ops/cpudisp/final_l8_s1/pico_disp.schem`).
+- `agni:test_pico_disp`, the player 9,000 blocks away: `PASS 3/3` (0000 for 14 cycles, 0001 and 0002
+  for 8), `clock: period 324 rt and high 54 rt exact in each of 44 cycles`, 30,110 game ticks, every
+  one of the 15,055 redstone ticks on the interpreted engine, 0 burnouts. The chunks `agni:cpu` had
+  forced stay forced; the CPU is left stopped and in reset.
+- With a wire beside a segment pad removed: FAIL in the first cycle that is compared, with the
+  expected and the actual bits. With one repeater of the clock ring a tick shorter: FAIL, `clock: 88
+  reads off a clock of period 324 rt, high 54 rt, in 44 cycles`. Repaired: PASS again.
+
+The same checks on a small design made for it (counter4 with a clock generator of 60 rt from
+`clockgen.py`, reset active high; `D:/agni-ops/selftest/free`): 6 of 6 in each of the four timing
+models.
+
+`cargo test serve_cmd`: the world server's `setblock` powers the wire beside a lever like a click,
+`lag` delays what it schedules by one redstone tick, an identical state changes nothing, `strict`
+updates nothing.
 
 The sign-off numbers of pack1 (`selftest_timing.py`, binary of this branch; every schematic identical
 to the file in `D:/agni-ops/mc`): xor_gate 7 rt, counter4 27/13/11, adder4 49, sevenseg 33, alu4 65,
