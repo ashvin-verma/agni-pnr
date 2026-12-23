@@ -15,6 +15,7 @@ mod sim;
 mod vec_lockstep;
 #[cfg(test)]
 mod pads_tests;
+mod serve_cmd;
 mod world_cmd;
 
 use anyhow::{Context, Result};
@@ -222,6 +223,9 @@ enum Commands {
     /// levels recorded; no netlist and no harness clock (a design on its own
     /// clock generator, tools/mc/clockgen.py)
     SimWorld(world_cmd::WorldArgs),
+    /// An MCHPRS world behind a line protocol on stdin / stdout, for the
+    /// data-pack command interpreter (tools/mc/mcfn.py, docs/mc_selftest.md)
+    WorldServe(serve_cmd::ServeArgs),
     /// Route-only benchmark: parse + place + route, print routing stats, no
     /// export/sim. Fast experiment loop for capacity work. Honors the
     /// AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
@@ -310,7 +314,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     config::install(&cli.config, &cli.sets)?;
     let cmd = command_name(&cli);
-    if matches!(cli.command, Some(Commands::Config { .. }) | Some(Commands::Farm(_))) {
+    if matches!(cli.command, Some(Commands::Config { .. }) | Some(Commands::Farm(_)) | Some(Commands::WorldServe(_))) {
         return dispatch(cli);
     }
     run::install_panic_hook();
@@ -341,6 +345,7 @@ fn command_name(cli: &Cli) -> String {
         Some(Commands::SimMcLockstep(_)) => "sim-mc-lockstep",
         Some(Commands::SimCpuMc(_)) => "sim-cpu-mc",
         Some(Commands::SimWorld(_)) => "sim-world",
+        Some(Commands::WorldServe(_)) => "world-serve",
         Some(Commands::RouteBench { .. }) => "route-bench",
         Some(Commands::Drc { .. }) => "drc",
         Some(Commands::Lvs { .. }) => "lvs",
@@ -436,6 +441,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             clocked_cmds::run_sim_cpu_mc(&a, &cli)
         }
         Some(Commands::SimWorld(a)) => world_cmd::run(&a),
+        Some(Commands::WorldServe(a)) => serve_cmd::run(&a),
         Some(Commands::Test {
             verilog,
             testbench_v,

@@ -1,0 +1,676 @@
+"""Generate the in-game self-test of agni builds: a data pack that drives a build's levers in real
+Minecraft, reads its output pads and prints PASS or FAIL in chat.
+
+    python tools/mc/selftest.py OUT_DIR --jar <.minecraft>/versions/<v>/<v>.jar --manifest M.json
+    python tools/mc/selftest.py OUT_DIR --version-json version.json --manifest M.json [--tests-only]
+
+The manifest names the designs (docs/mc_selftest.md):
+
+    {"designs": [{"name": "counter4", "schem": "out/counter4.schem", "tv": "examples/counter4.tv",
+                  "period": 44, "high": 22, "in_lead": 5, "raw": 40}],
+     "sites": {"pico_disp": [16, -59, 16]}}
+
+- `schem` is the settled vanilla schematic of `agni-pnr export-vanilla`; its `.ports.json` sidecar
+  gives the pads, its `.labels.json` the labels. `tv` is the design's vector file.
+- `period`, `high` and `in_lead` are the sign-off's numbers in redstone ticks (`selftest_timing.py`
+  reads them from `agni-pnr sim-mc-clocked --sta` on the same route); `raw` is the STA period
+  before the margin. A design without a `clock:` line in its vectors needs only `period`.
+- `sites`: a build that stands at a fixed place (lowest corner x, y, z).
+
+The pack is the pack of `schem2pack.py` (tiles, `agni:<design>`, `agni:all`, labels) plus:
+
+- `agni:test_<design>`: force-loads the build, checks the pads are there, saves the levers, runs
+  every vector on the sign-off's schedule, restores the levers, prints `PASS n/n` or `FAIL` with
+  the first failing vectors (inputs, expected and actual bits).
+- `agni:test_all`: every design in turn, then a summary.
+- `agni:test_stop`: stops, restores the levers and the force-loading.
+- `agni:site_<design>`: records where the build stands (`agni:<design>` and `agni:all` call it).
+
+`--tests-only` writes the test functions without tiles and placing functions: a small pack to put
+next to the pack a large build was placed from.
+
+How the functions work is in docs/mc_selftest.md; `selftest_check.py` runs them in MCHPRS.
+"""
+import argparse
+import json
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import schem2pack as sp  # noqa: E402
+
+NS = "agni"
+OBJ = "agni"
+FORCE_SPAN = 240  # blocks per /forceload rectangle: at most 16 x 16 chunks wherever the build stands
+GUARD_RT = 2  # redstone ticks added to a combinational step: a command's change lands one tick late
+LAMP_RT = 2  # a redstone lamp turns off 4 game ticks after its power goes
+DETAIL = 3  # failing vectors printed in full
+
+
+def comp(*parts):
+    """A text component that is valid both as JSON and as SNBT: a list of compounds with quoted keys.
+    A part is a string, (string, color), ("score", holder) or a ready dict."""
+    out = []
+    for p in parts:
+        if isinstance(p, dict):
+            out.append(p)
+        elif isinstance(p, tuple) and p[0] == "score":
+            c = {"score": {"name": p[1], "objective": OBJ}}
+            if len(p) > 2:
+                c["color"] = p[2]
+            out.append(c)
+        elif isinstance(p, tuple):
+            out.append({"text": p[0], "color": p[1]})
+        else:
+            out.append({"text": p})
+    for c in out:
+        for v in c.values():
+            if isinstance(v, str) and ('"' in v or "\\" in v or "'" in v or not v.isascii()):
+                raise ValueError(f"text {v!r}: quotes, backslashes and non-ASCII are kept out of commands")
+    return json.dumps(out, separators=(",", ":"))
+
+
+def say(*parts):
+    return "tellraw @a " + comp(*parts)
+
+
+def parse_tv(path):
+    ins, outs, clock, vectors = [], [], None, []
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("clock:"):
+            clock = line[6:].strip()
+        elif line.startswith("inputs:"):
+            ins = line[7:].split()
+        elif line.startswith("outputs:"):
+            outs = line[8:].split()
+        elif line.count("|") == 1:
+            a, b = (s.split() for s in line.split("|"))
+            if len(a) != len(ins) or len(b) != len(outs):
+                raise ValueError(f"{path}: malformed vector: {line}")
+            vectors.append(([int(v != "0") for v in a], [None if v in ("x", "-") else int(v != "0") for v in b]))
+    if not ins or not outs or not vectors:
+        raise ValueError(f"{path}: inputs, outputs and at least one vector are needed")
+    return ins, outs, clock, vectors
+
+
+def groups(names):
+    """Consecutive bits of one bus: [(bus, [index of each bit in names])]."""
+    out = []
+    for i, n in enumerate(names):
+        b = sp.bus(n)[0]
+        if out and out[-1][0] == b:
+            out[-1][1].append(i)
+        else:
+            out.append((b, [i]))
+    return out
+
+
+def rel(p, d=(0, 0, 0)):
+    return "~%d ~%d ~%d" % (p[0] + d[0], p[1] + d[1], p[2] + d[2])
+
+
+class Design:
+    def __init__(self, entry, default_site=None):
+        self.name = entry["name"]
+        self.schem = entry["schem"]
+        self.entry = entry
+        self.site = default_site
+        stem = os.path.splitext(self.schem)[0]
+        self.ports = json.load(open(stem + ".ports.json"))
+        self.size, blocks, _ = sp.read_schem(self.schem)
+        w, h, l = self.size
+        self.block = lambda p: blocks[(p[1] * l + p[2]) * w + p[0]] if 0 <= p[0] < w and 0 <= p[1] < h and 0 <= p[2] < l else "minecraft:air"
+        self.ins, self.outs, self.clock, self.vectors = parse_tv(entry["tv"])
+        if "max_vectors" in entry and len(self.vectors) > entry["max_vectors"]:
+            if self.clock:
+                raise ValueError(f"{self.name}: max_vectors on a clocked design would skip state")
+            n, m = len(self.vectors), entry["max_vectors"]
+            self.vectors = [self.vectors[round(i * (n - 1) / (m - 1))] for i in range(m)]
+        self.period = int(entry["period"])
+        self.levers = {}  # input name -> (pos, off state, on state, wire beside it or None)
+        self.audit = []
+        names = self.ins + ([self.clock] if self.clock else [])
+        for n in names:
+            if n not in self.ports["inputs"]:
+                raise ValueError(f"{self.name}: input {n} of {entry['tv']} has no pad in the sidecar")
+            p = tuple(self.ports["inputs"][n])
+            name, props = sp.split_state(self.block(p))
+            if name != "minecraft:lever":
+                raise ValueError(f"{self.name}: pad of {n} at {p} is {name}, not a lever: not a settled vanilla schematic")
+            if props.get("face") != "floor":
+                raise ValueError(f"{self.name}: lever of {n} is {props}: only floor levers are handled")
+            state = lambda on: "minecraft:lever[face=%s,facing=%s,powered=%s]" % (props["face"], props["facing"], "true" if on else "false")
+            wire = None
+            for d in ((0, 0, 1), (1, 0, 0), (-1, 0, 0), (0, 0, -1)):
+                q = (p[0] + d[0], p[1] + d[1], p[2] + d[2])
+                if self.block(q).startswith("minecraft:redstone_wire"):
+                    wire = q
+                    break
+            self.levers[n] = (p, state(False), state(True), wire)
+            # A command's setblock updates the six blocks around the lever. A click also updates the
+            # blocks around the block the lever stands on: nothing there may need that update.
+            base = (p[0], p[1] - 1, p[2])
+            for d in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0)):
+                q = (base[0] + d[0], base[1] + d[1], base[2] + d[2])
+                b = self.block(q).split("[")[0]
+                if b not in ("minecraft:air", "minecraft:stone", "minecraft:sandstone", "minecraft:glass", "minecraft:redstone_lamp"):
+                    self.audit.append(f"{n}: {b} at {q} touches the block under the lever at {p}")
+        self.pads = {}  # output name -> pos, or None for a constant output
+        for n in self.outs:
+            if n in self.ports.get("const_outputs", {}):
+                self.pads[n] = None
+                continue
+            if n not in self.ports["outputs"]:
+                raise ValueError(f"{self.name}: output {n} of {entry['tv']} has no pad in the sidecar")
+            p = tuple(self.ports["outputs"][n])
+            if not self.block(p).startswith("minecraft:redstone_wire"):
+                raise ValueError(f"{self.name}: pad of {n} at {p} is {self.block(p)}, not redstone wire")
+            self.pads[n] = p
+        self.lamps = {n: tuple(p) for n, p in self.ports.get("lamps", {}).items() if n in self.outs}
+        for vi, (_, exp) in enumerate(self.vectors):
+            for n, e in zip(self.outs, exp):
+                c = self.ports.get("const_outputs", {}).get(n)
+                if c is not None and e is not None and bool(e) != bool(c):
+                    raise ValueError(f"{self.name}: vector {vi + 1} expects {n}={e} but the output is tied to {int(c)}")
+        if self.clock:
+            self.high, self.lead = int(entry["high"]), int(entry["in_lead"])
+            if not (0 < self.high < self.period and 0 < self.lead < self.period):
+                raise ValueError(f"{self.name}: high {self.high} and in_lead {self.lead} must lie inside the period {self.period}")
+        else:
+            self.step = self.period + GUARD_RT + (LAMP_RT if self.lamps else 0)
+        self.slack = self.period - int(entry["raw"]) if entry.get("raw") else None
+
+    # the schedule, in game ticks from the first step
+    def timeline(self):
+        ev = []  # (game tick, order within the tick, action, argument)
+        n = len(self.vectors)
+        if not self.clock:
+            for k in range(n):
+                ev.append((2 * self.step * k, 2, "apply", k))
+                ev.append((2 * self.step * (k + 1), 1, "check", k))
+        else:
+            p, h, lead = self.period, self.high, self.lead
+            ev.append((0, 0, "clock", 0))
+            for k in range(n):
+                edge = p * (k + 1)
+                ev.append((2 * (edge - lead), 2, "apply", k))
+                ev.append((2 * edge, 3, "clock", 1))
+                ev.append((2 * (edge + h), 0, "clock", 0))
+                ev.append((2 * (edge + p - lead), 1, "check", k))
+        ev.sort()
+        steps = []
+        for t, _, act, arg in ev:
+            if not steps or steps[-1][0] != t:
+                steps.append((t, []))
+            steps[-1][1].append((act, arg))
+        return steps
+
+    def duration(self):
+        return self.timeline()[-1][0]
+
+
+def lever_cmds(d, name, on):
+    p, off_s, on_s, wire = d.levers[name]
+    out = ["setblock %s %s" % (rel(p), on_s if on else off_s)]
+    if wire:
+        # the wire beside the lever follows it in the same tick, or the setblock did not reach it
+        out.append("execute %s block %s minecraft:redstone_wire[power=15] run scoreboard players add #drv %s 1"
+                   % ("unless" if on else "if", rel(wire), OBJ))
+    return out
+
+
+def bits_text(d, names, values):
+    """`a=0111 b=0001 cin=0`."""
+    return " ".join("%s=%s" % (b, "".join("x" if values[i] is None else str(values[i]) for i in idx)) for b, idx in groups(names))
+
+
+def site_cmds(n):
+    """Record the block position these run at as the lowest corner of design n."""
+    return [
+        f"data modify storage {NS}:site {n} set value {{x:0,y:0,z:0}}",
+        'execute align xyz run summon minecraft:marker ~ ~ ~ {Tags:["agni_site"]}',
+    ] + [
+        f"execute store result storage {NS}:site {n}.{ax} int 1 run data get entity @e[type=minecraft:marker,tag=agni_site,sort=nearest,limit=1] Pos[{i}]"
+        for i, ax in enumerate("xyz")
+    ] + ["kill @e[type=minecraft:marker,tag=agni_site]"]
+
+
+BUSY = say(("agni: a test or a placement is running. /function agni:test_stop stops it.", "red"))
+
+
+def gen_design(d, fns, place):
+    """The functions of one design. `place`: the commands that place it with its lowest corner at
+    the position they run at, or None for a pack without tiles."""
+    n = d.name
+    base = f"zz/{n}"
+    fq = f"{NS}:{base}"
+    w, h, l = d.size
+    nv = len(d.vectors)
+    steps = d.timeline()
+    total = steps[-1][0]
+    secs = total / 20.0
+
+    # --- where the build stands
+    fns[f"site_{n}"] = [
+        f"# agni: the block position this runs at is the lowest corner of {n} (agni:{n} records it; by hand:",
+        f"# /execute positioned X Y Z run function {NS}:site_{n})",
+    ] + site_cmds(n) + [say((f"agni: {n} is at the position recorded", "gray"))]
+
+    # --- force-loading, shared by placing and testing. A rectangle spans at most 240 blocks, so it
+    # covers at most 16 x 16 chunks wherever the build stands: /forceload takes 256 a command.
+    rects = [(x0, z0, min(x0 + FORCE_SPAN, w) - 1, min(z0 + FORCE_SPAN, l) - 1)
+             for x0 in range(0, w, FORCE_SPAN) for z0 in range(0, l, FORCE_SPAN)]
+    force = []
+    for i, (x0, z0, x1, z1) in enumerate(rects):
+        # was it forced before? Then it stays forced after
+        force.append(f"execute store success score #fl{i} {OBJ} run forceload query ~{x0} ~{z0}")
+        force.append(f"forceload add ~{x0} ~{z0} ~{x1} ~{z1}")
+    fns[f"{base}/force"] = force + [f"scoreboard players set #forced {OBJ} 1", f"scoreboard players set #warned {OBJ} 0"]
+    fns[f"{base}/unforce"] = [
+        f"execute if score #forced {OBJ} matches 1 if score #fl{i} {OBJ} matches 0 run forceload remove ~{x0} ~{z0} ~{x1} ~{z1}"
+        for i, (x0, z0, x1, z1) in enumerate(rects)] + [f"scoreboard players set #forced {OBJ} 0"]
+    # every chunk of the footprint holds one of these columns
+    xs = sorted(set(list(range(0, w, 16)) + [w - 1]))
+    zs = sorted(set(list(range(0, l, 16)) + [l - 1]))
+    fns[f"{base}/probe"] = [f"scoreboard players set #w {OBJ} 0"] + [
+        f"execute unless loaded ~{x} ~0 ~{z} run scoreboard players set #w {OBJ} 1" for x in xs for z in zs]
+    fns[f"{base}/waiting"] = [
+        f"execute if score #warned {OBJ} matches 0 run " + say((f"agni {n}: waiting for its chunks to load", "gray")),
+        f"scoreboard players set #warned {OBJ} 1",
+        f"schedule function {NS}:zz/go 5t",
+    ]
+    setup = [
+        f"scoreboard players set #busy {OBJ} 1",
+        f"scoreboard players set #saved {OBJ} 0",
+        f"scoreboard players set #forced {OBJ} 0",
+        f'data modify storage {NS}:t d set value "{n}"',
+    ] + [f"data modify storage {NS}:t {ax} set from storage {NS}:site {n}.{ax}" for ax in "xyz"]
+
+    # --- placing: record the place, force-load it, wait, place
+    if place is not None:
+        fns[n] = [
+            f"# agni-pnr: {n} ({w}x{h}x{l}), lowest corner at ~2 ~1 ~2",
+            f"function {NS}:zz/init",
+            f"execute if score #busy {OBJ} matches 1 run " + BUSY,
+            f"execute unless score #busy {OBJ} matches 1 positioned ~2 ~1 ~2 run function {fq}/pstart",
+        ]
+        fns[f"{base}/pstart"] = site_cmds(n) + [f"scoreboard players set #pall {OBJ} 0", f"function {fq}/pbegin"]
+        fns[f"{base}/pbegin"] = setup + [f'data modify storage {NS}:t s set value "pload"', f"function {NS}:zz/go"]
+        fns[f"{base}/pload"] = [f"function {fq}/force", f'data modify storage {NS}:t s set value "pwait"', f"schedule function {NS}:zz/go 1t"]
+        fns[f"{base}/pwait"] = [
+            f"function {fq}/probe",
+            f"execute if score #w {OBJ} matches 1 run function {fq}/waiting",
+            f"execute if score #w {OBJ} matches 0 run function {fq}/place",
+        ]
+        fns[f"{base}/place"] = place + [
+            f"function {fq}/unforce",
+            say((f"agni: placed {n}. Flip the levers under the green labels, or /function agni:test_{n}", "yellow")),
+            f"execute if score #pall {OBJ} matches 0 run scoreboard players set #busy {OBJ} 0",
+            f"execute if score #pall {OBJ} matches 1 run schedule function {NS}:zz/pall_next 1t",
+        ]
+
+    # --- start of a test
+    fns[f"test_{n}"] = [
+        f"# agni: test {n} in the game: {nv} vectors of {os.path.basename(d.entry['tv'])}, {total} game ticks",
+        f"function {NS}:zz/init",
+        f"execute if score #busy {OBJ} matches 1 run " + BUSY,
+        f"execute unless score #busy {OBJ} matches 1 run function {fq}/start",
+    ]
+    fns[f"{base}/start"] = [f"scoreboard players set #all {OBJ} 0", f"function {fq}/start1"]
+    start1 = []
+    if d.site:
+        start1.append(f"execute unless data storage {NS}:site {n} run data modify storage {NS}:site {n} set value {{x:{d.site[0]},y:{d.site[1]},z:{d.site[2]}}}")
+    start1 += [
+        f"scoreboard players set #res {OBJ} 0",
+        f"scoreboard players set #r_{n} {OBJ} 0",
+        f"execute unless data storage {NS}:site {n} run function {fq}/nosite",
+        f"execute if data storage {NS}:site {n} run function {fq}/begin",
+    ]
+    fns[f"{base}/start1"] = start1
+    fns[f"{base}/nosite"] = [
+        say((f"agni test {n}: not placed in this world. " + (f"/function agni:{n} places it; for" if place is not None else "For")
+             + f" a build that stands already: /execute positioned X Y Z run function agni:site_{n} (its lowest corner).", "yellow")),
+        f"scoreboard players set #r_{n} {OBJ} 3",
+        f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t",
+    ]
+    how = (f"clock {d.period} rt, high {d.high} rt, inputs {d.lead} rt before the edge" if d.clock
+           else f"{d.step} rt per vector")
+    fns[f"{base}/begin"] = setup + [
+        f"scoreboard players set #pass {OBJ} 0",
+        f"scoreboard players set #fail {OBJ} 0",
+        f"scoreboard players set #drv {OBJ} 0",
+        f"scoreboard players set #k {OBJ} 0",
+    ] + [f"execute store result score #{ax} {OBJ} run data get storage {NS}:site {n}.{ax}" for ax in "xyz"] + [
+        f'data modify storage {NS}:t s set value "load"',
+        say((f"agni test {n}: {nv} vectors, build at ", "aqua"), ("score", "#x", "aqua"), (" ", "aqua"), ("score", "#y", "aqua"), (" ", "aqua"),
+            ("score", "#z", "aqua"), (f", {how}; {total} game ticks ({secs:.0f} s at 20 ticks/s)", "aqua")),
+        f"function {NS}:zz/go",
+    ]
+    fns[f"{base}/load"] = [f"function {fq}/force", f'data modify storage {NS}:t s set value "wait"', f"schedule function {NS}:zz/go 1t"]
+    fns[f"{base}/wait"] = [
+        f"function {fq}/probe",
+        f"execute if score #w {OBJ} matches 1 run function {fq}/waiting",
+        f"execute if score #w {OBJ} matches 0 run function {fq}/pre",
+    ]
+
+    # --- is the build there
+    pads = [p for p in d.pads.values() if p is not None]
+    pre = [f"scoreboard players set #bad {OBJ} 0"]
+    pre += [f"execute unless block {rel(v[0])} minecraft:lever run scoreboard players add #bad {OBJ} 1" for v in d.levers.values()]
+    pre += [f"execute unless block {rel(p)} minecraft:redstone_wire run scoreboard players add #bad {OBJ} 1" for p in pads]
+    pre += [f"execute unless score #bad {OBJ} matches 0 run function {fq}/nobuild",
+            f"execute if score #bad {OBJ} matches 0 run function {fq}/first"]
+    fns[f"{base}/pre"] = pre
+    fns[f"{base}/nobuild"] = [
+        say((f"agni test {n}: FAIL, no {n} at the recorded position: ", "red"), ("score", "#bad", "red"),
+            (f" of {len(d.levers) + len(pads)} pads are missing." + (f" /function agni:{n} places it." if place is not None else ""), "red")),
+        f"scoreboard players set #res {OBJ} 4",
+        f"function {fq}/fin",
+    ]
+    lev = list(d.levers.items())
+    first = [f"execute store success score #L{i} {OBJ} if block {rel(v[0])} minecraft:lever[powered=true]" for i, (_, v) in enumerate(lev)]
+    first += [f"scoreboard players set #saved {OBJ} 1", f"function {fq}/t0"]
+    fns[f"{base}/first"] = first
+    restore = []
+    if d.clock:
+        restore += [f"setblock {rel(d.levers[d.clock][0])} {d.levers[d.clock][1]}"]
+    for i, (_, v) in enumerate(lev):
+        restore.append(f"execute if score #L{i} {OBJ} matches 0 run setblock {rel(v[0])} {v[1]}")
+        restore.append(f"execute if score #L{i} {OBJ} matches 1 run setblock {rel(v[0])} {v[2]}")
+    fns[f"{base}/restore"] = restore
+
+    # --- the vectors: what applies and what checks each one; a failing one gets its own function
+    apply, check = {}, {}
+    every = max(1, math.ceil(nv / 8))
+    for k, (iv, ev) in enumerate(d.vectors):
+        a = []
+        for name, v in zip(d.ins, iv):
+            a += lever_cmds(d, name, v)
+        apply[k] = a
+        c = []
+        for j, name in enumerate(d.outs):
+            if d.pads[name] is not None:
+                c.append(f"execute store success score #o{j} {OBJ} unless block {rel(d.pads[name])} minecraft:redstone_wire[power=0]")
+        c.append(f"scoreboard players set #bad {OBJ} 0")
+        c.append(f"scoreboard players set #badl {OBJ} 0")
+        for j, name in enumerate(d.outs):
+            if d.pads[name] is not None and ev[j] is not None:
+                c.append(f"execute unless score #o{j} {OBJ} matches {ev[j]} run scoreboard players add #bad {OBJ} 1")
+        for j, name in enumerate(d.outs):
+            if name in d.lamps and ev[j] is not None:
+                lit = "true" if ev[j] else "false"
+                c.append(f"execute unless block {rel(d.lamps[name])} minecraft:redstone_lamp[lit={lit}] run scoreboard players add #badl {OBJ} 1")
+        c += [
+            f"scoreboard players set #k {OBJ} {k + 1}",
+            f"execute if score #bad {OBJ} matches 0 if score #badl {OBJ} matches 0 run scoreboard players add #pass {OBJ} 1",
+            f"execute unless score #bad {OBJ} matches 0 run function {fq}/f{k}",
+            f"execute if score #bad {OBJ} matches 0 unless score #badl {OBJ} matches 0 run function {fq}/f{k}",
+            "title @a actionbar " + comp(f"agni test {n}: vector {k + 1} of {nv}, ", ("score", "#fail"), " failed"),
+        ]
+        if nv > 16 and (k + 1) % every == 0 and k + 1 < nv:
+            c.append(say((f"agni test {n}: {k + 1} of {nv} vectors, ", "gray"), ("score", "#fail", "gray"), (" failed", "gray")))
+        check[k] = c
+        actual = ["  actual:   "]
+        for b, idx in groups(d.outs):
+            actual.append(f"{b}=")
+            for j in idx:
+                const = d.ports.get("const_outputs", {}).get(d.outs[j])
+                actual.append(str(int(const)) if d.pads[d.outs[j]] is None else ("score", f"#o{j}"))
+            actual.append(" ")
+        detail = f"execute if score #fail {OBJ} matches ..{DETAIL} run "
+        fns[f"{base}/f{k}"] = [
+            f"scoreboard players add #fail {OBJ} 1",
+            detail + say((f"agni test {n}: vector {k + 1} of {nv} FAILED: ", "red"), ("score", "#bad", "red"), (" pad bits wrong", "red"),
+                         *([(", ", "red"), ("score", "#badl", "red"), (" pad lamps wrong", "red")] if d.lamps else [])),
+            detail + say("  inputs:   " + bits_text(d, d.ins, iv)),
+            detail + say("  expected: " + bits_text(d, d.outs, ev)),
+            detail + say(*actual),
+        ]
+
+    # --- the schedule: one function per game tick that has something to do
+    for i, (t, acts) in enumerate(steps):
+        s = []
+        for act, arg in acts:
+            if act == "clock":
+                s += lever_cmds(d, d.clock, arg)
+            elif act == "apply":
+                s += apply[arg]
+            else:
+                s += check[arg]
+        if i + 1 < len(steps):
+            s.append(f'data modify storage {NS}:t s set value "t{i + 1}"')
+            s.append(f"schedule function {NS}:zz/go {steps[i + 1][0] - t}t")
+        else:
+            s.append(f"function {fq}/done")
+        fns[f"{base}/t{i}"] = s
+    settle = 2 * (d.period + GUARD_RT + LAMP_RT)
+    fns[f"{base}/done"] = [
+        f"function {fq}/restore",
+        f'data modify storage {NS}:t s set value "fin"',
+        f"schedule function {NS}:zz/go {settle}t",
+    ]
+    fns[f"{base}/fin"] = [
+        f"function {fq}/unforce",
+        f"execute unless score #res {OBJ} matches 4 run scoreboard players set #res {OBJ} 2",
+        f"execute unless score #res {OBJ} matches 4 if score #fail {OBJ} matches 0 if score #drv {OBJ} matches 0 if score #pass {OBJ} matches {nv} run scoreboard players set #res {OBJ} 1",
+        f"execute if score #res {OBJ} matches 1 run " + say((f"agni test {n}: PASS ", "green"), ("score", "#pass", "green"), (f"/{nv}", "green")),
+        f"execute if score #res {OBJ} matches 2 run " + say((f"agni test {n}: FAIL ", "red"), ("score", "#pass", "red"), (f"/{nv} vectors passed", "red")),
+        f"execute if score #res {OBJ} matches 2 unless score #drv {OBJ} matches 0 run "
+        + say(("  harness: ", "red"), ("score", "#drv", "red"),
+              (" lever writes did not move the wire beside the lever: a setblock that updates nothing, or a broken lever pad", "red")),
+        f"scoreboard players operation #r_{n} {OBJ} = #res {OBJ}",
+        f"scoreboard players operation #p_{n} {OBJ} = #pass {OBJ}",
+        f"scoreboard players set #saved {OBJ} 0",
+        f"execute if score #all {OBJ} matches 0 run scoreboard players set #busy {OBJ} 0",
+        f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t",
+    ]
+    fns[f"{base}/abort"] = [
+        f"execute if score #saved {OBJ} matches 1 run function {fq}/restore",
+        f"function {fq}/unforce",
+        say((f"agni: stopped {n}; levers and force-loading are as they were", "yellow")),
+    ]
+    read_slack = d.period - d.lead - int(d.entry["clk2out"]) if d.clock and d.entry.get("clk2out") is not None else None
+    return {"name": n, "vectors": nv, "game_ticks": total, "clocked": bool(d.clock), "period": d.period,
+            "high": getattr(d, "high", None), "in_lead": getattr(d, "lead", None), "step": getattr(d, "step", None),
+            "slack": d.slack, "read_slack": read_slack, "size": list(d.size), "forceload": len(rects), "wait_columns": len(xs) * len(zs),
+            "levers": {k: list(v[0]) for k, v in d.levers.items()}, "pads": {k: (list(v) if v else None) for k, v in d.pads.items()},
+            "lamps": {k: list(v) for k, v in d.lamps.items()}, "audit": d.audit}
+
+
+def gen_common(designs, fns, offsets):
+    """`offsets`: where agni:all puts each design, from the player's block ({name: (x, y, z)}), or None."""
+    names = [d.name for d in designs]
+    total = sum(d.duration() for d in designs)
+    fns["zz/init"] = [f"scoreboard objectives add {OBJ} dummy"]
+    # One scheduled function drives everything: where (x y z), which design (d) and which step (s)
+    # are in storage, so a scheduled run (as the server, at world spawn) finds the build again.
+    # `.0`: the corner itself, not the middle of its block.
+    fns["zz/go"] = [f"function {NS}:zz/go1 with storage {NS}:t"]
+    fns["zz/go1"] = [f"$execute positioned $(x).0 $(y) $(z).0 run function {NS}:zz/$(d)/$(s)"]
+    fns["zz/stop1"] = [f"$execute positioned $(x).0 $(y) $(z).0 run function {NS}:zz/$(d)/abort"]
+    fns["zz/stop_run"] = [
+        f"schedule clear {NS}:zz/go",
+        f"schedule clear {NS}:zz/all_next",
+        f"schedule clear {NS}:zz/pall_next",
+        f"execute if score #saved {OBJ} matches 0 if score #forced {OBJ} matches 0 run " + say(("agni: stopped", "yellow")),
+        f"execute unless score #saved {OBJ} matches 0 run function {NS}:zz/stop1 with storage {NS}:t",
+        f"execute if score #saved {OBJ} matches 0 unless score #forced {OBJ} matches 0 run function {NS}:zz/stop1 with storage {NS}:t",
+    ]
+    fns["test_stop"] = [
+        "# agni: stop the running test or placement; levers and force-loading go back to what they were",
+        f"function {NS}:zz/init",
+        f"execute if score #busy {OBJ} matches 1 run function {NS}:zz/stop_run",
+        f"execute unless score #busy {OBJ} matches 1 run " + say(("agni: nothing is running", "yellow")),
+        f"scoreboard players set #busy {OBJ} 0",
+        f"scoreboard players set #all {OBJ} 0",
+        f"scoreboard players set #pall {OBJ} 0",
+        f"scoreboard players set #saved {OBJ} 0",
+    ]
+    fns["test_all"] = [
+        "# agni: test every design of the pack in turn",
+        f"function {NS}:zz/init",
+        f"execute if score #busy {OBJ} matches 1 run " + BUSY,
+        f"execute unless score #busy {OBJ} matches 1 run function {NS}:zz/all_start",
+    ]
+    fns["zz/all_start"] = [
+        f"scoreboard players set #busy {OBJ} 1",
+        f"scoreboard players set #all {OBJ} 1",
+        f"scoreboard players set #ai {OBJ} 0",
+        f"scoreboard players set #saved {OBJ} 0",
+        f"scoreboard players set #forced {OBJ} 0",
+    ] + [f"scoreboard players set #r_{n} {OBJ} 0" for n in names] + [
+        say((f"agni test_all: {len(names)} designs ({', '.join(names)}), {total} game ticks: {total / 1200.0:.1f} min at 20 ticks/s; "
+             f"/tick sprint {int(math.ceil(total * 1.05 / 1000.0)) * 1000} runs them as fast as the machine can", "aqua")),
+        f"function {NS}:zz/all_next",
+    ]
+    nxt = [f"scoreboard players add #ai {OBJ} 1", f"scoreboard players operation #aj {OBJ} = #ai {OBJ}"]
+    nxt += [f"execute if score #aj {OBJ} matches {i + 1} run function {NS}:zz/{n}/start1" for i, n in enumerate(names)]
+    nxt += [f"execute if score #aj {OBJ} matches {len(names) + 1} run function {NS}:zz/all_done"]
+    fns["zz/all_next"] = nxt
+    done = [f"scoreboard players set #np {OBJ} 0", f"scoreboard players set #nf {OBJ} 0", f"scoreboard players set #ns {OBJ} 0"]
+    for d in designs:
+        n, nv = d.name, len(d.vectors)
+        done += [
+            f"execute if score #r_{n} {OBJ} matches 1 run scoreboard players add #np {OBJ} 1",
+            f"execute if score #r_{n} {OBJ} matches 2 run scoreboard players add #nf {OBJ} 1",
+            f"execute if score #r_{n} {OBJ} matches 4 run scoreboard players add #nf {OBJ} 1",
+            f"execute if score #r_{n} {OBJ} matches 3 run scoreboard players add #ns {OBJ} 1",
+            f"execute if score #r_{n} {OBJ} matches 1 run " + say((f"  {n}: PASS ", "green"), ("score", f"#p_{n}", "green"), (f"/{nv}", "green")),
+            f"execute if score #r_{n} {OBJ} matches 2 run " + say((f"  {n}: FAIL ", "red"), ("score", f"#p_{n}", "red"), (f"/{nv}", "red")),
+            f"execute if score #r_{n} {OBJ} matches 4 run " + say((f"  {n}: FAIL, no build at the recorded position", "red")),
+            f"execute if score #r_{n} {OBJ} matches 3 run " + say((f"  {n}: not placed", "yellow")),
+        ]
+    nd = len(designs)
+    done += [
+        f"execute if score #np {OBJ} matches {nd} run " + say((f"agni test_all: PASS {nd}/{nd} designs", "green")),
+        f"execute if score #nf {OBJ} matches 0 unless score #np {OBJ} matches {nd} run "
+        + say(("agni test_all: PASS ", "yellow"), ("score", "#np", "yellow"), (f"/{nd} designs, ", "yellow"), ("score", "#ns", "yellow"), (" not placed", "yellow")),
+        f"execute unless score #nf {OBJ} matches 0 run "
+        + say(("agni test_all: FAIL: ", "red"), ("score", "#np", "red"), (f" of {nd} designs passed, ", "red"), ("score", "#nf", "red"),
+              (" failed, ", "red"), ("score", "#ns", "red"), (" not placed", "red")),
+        f"scoreboard players set #busy {OBJ} 0",
+        f"scoreboard players set #all {OBJ} 0",
+    ]
+    fns["zz/all_done"] = done
+
+    if offsets is None:
+        return
+    # agni:all: the place of every design follows from the player's block; then one design at a time
+    fns["all"] = [
+        "# agni-pnr: every design, in rows starting at ~2 ~1 ~2",
+        f"function {NS}:zz/init",
+        f"execute if score #busy {OBJ} matches 1 run " + BUSY,
+        f"execute unless score #busy {OBJ} matches 1 run function {NS}:zz/pall_start",
+    ]
+    ps = ['execute align xyz run summon minecraft:marker ~ ~ ~ {Tags:["agni_site"]}'] + [
+        f"execute store result score #p{ax} {OBJ} run data get entity @e[type=minecraft:marker,tag=agni_site,sort=nearest,limit=1] Pos[{i}]"
+        for i, ax in enumerate("xyz")] + ["kill @e[type=minecraft:marker,tag=agni_site]"]
+    for n in names:
+        ps.append(f"data modify storage {NS}:site {n} set value {{x:0,y:0,z:0}}")
+        for ax, off in zip("xyz", offsets[n]):
+            ps += [f"scoreboard players operation #q {OBJ} = #p{ax} {OBJ}",
+                   f"scoreboard players add #q {OBJ} {off}",
+                   f"execute store result storage {NS}:site {n}.{ax} int 1 run scoreboard players get #q {OBJ}"]
+    ps += [
+        f"scoreboard players set #busy {OBJ} 1",
+        f"scoreboard players set #pall {OBJ} 1",
+        f"scoreboard players set #ai {OBJ} 0",
+        say((f"agni: placing {len(names)} designs ({', '.join(names)})", "aqua")),
+        f"function {NS}:zz/pall_next",
+    ]
+    fns["zz/pall_start"] = ps
+    nxt = [f"scoreboard players add #ai {OBJ} 1", f"scoreboard players operation #aj {OBJ} = #ai {OBJ}"]
+    nxt += [f"execute if score #aj {OBJ} matches {i + 1} run function {NS}:zz/{n}/pbegin" for i, n in enumerate(names)]
+    nxt += [f"execute if score #aj {OBJ} matches {len(names) + 1} run function {NS}:zz/pall_done"]
+    fns["zz/pall_next"] = nxt
+    fns["zz/pall_done"] = [
+        say(("agni: placed every design. Green labels = input levers, aqua = clock, gold = outputs. /function agni:test_all tests them.", "yellow")),
+        f"scoreboard players set #busy {OBJ} 0",
+        f"scoreboard players set #pall {OBJ} 0",
+    ]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("out")
+    ap.add_argument("--manifest", required=True)
+    ap.add_argument("--jar", help="the game's versions/<v>/<v>.jar: pack format, DataVersion and palette keys")
+    ap.add_argument("--version-json", help="the game's version.json, without --jar")
+    ap.add_argument("--palette-keys", choices=("id", "Name"), help="structure palette keys without --jar: `id` for 26.4 (tools/mc/README.md)")
+    ap.add_argument("--row-width", type=int, default=260)
+    ap.add_argument("--tests-only", action="store_true", help="no tiles and no placing functions: the tests alone")
+    a = ap.parse_args()
+    if a.jar:
+        v, sp.KEYS = sp.detect(a.jar)
+    elif a.version_json:
+        v = json.load(open(a.version_json))
+        if a.palette_keys:
+            sp.KEYS = ("id", "properties") if a.palette_keys == "id" else ("Name", "Properties")
+        elif not a.tests_only:
+            sys.exit("without --jar, say which palette keys the game reads: --palette-keys id (26.4) or Name")
+    else:
+        sys.exit("give --jar or --version-json")
+    fmt, data_version = v["pack_version"]["data_major"], v["world_version"]
+    man = json.load(open(a.manifest))
+    sites = man.get("sites", {})
+    designs = [Design(e, sites.get(e["name"])) for e in man["designs"]]
+
+    os.makedirs(a.out, exist_ok=True)
+    what = "self-test of agni-pnr builds" if a.tests_only else "agni-pnr redstone designs and their self-test"
+    json.dump({"pack": {"description": f"{what} ({v['id']})", "min_format": fmt, "max_format": fmt}},
+              open(os.path.join(a.out, "pack.mcmeta"), "w"), indent=2)
+    fns, report = {}, []
+    offsets = None if a.tests_only else {}
+    x, z, row_depth = 2, 2, 0
+    for d in designs:
+        place = None
+        if not a.tests_only:
+            size, tiles, ports, labels = sp.write_design(a.out, d.name, d.schem, data_version)
+            place = sp.place_cmds(d.name, size, tiles, ports, 0, 0, 0, labels)
+            if x > 2 and x + size[0] > a.row_width:
+                x, z, row_depth = 2, z + row_depth + 20, 0
+            offsets[d.name] = (x, 1, z)
+            x += size[0] + 16
+            row_depth = max(row_depth, size[2])
+        info = gen_design(d, fns, place)
+        report.append(info)
+        for line in d.audit:
+            print(f"AUDIT {d.name}: {line}", file=sys.stderr)
+        if d.clock and info["read_slack"] is not None and info["read_slack"] < 1:
+            # the pads are read when the next inputs go on, and a command's change lands one tick late
+            sys.exit(f"{d.name}: period {d.period} - in_lead {d.lead} leaves {info['read_slack']} rt after clk2out {d.entry['clk2out']}: "
+                     "the pads would be read before they settle; a longer period is needed")
+        print(f"{d.name}: {info['vectors']} vectors, {'clock %d/%d/%d rt' % (d.period, d.high, d.lead) if d.clock else '%d rt per vector' % d.step}, "
+              f"{info['game_ticks']} game ticks, {len(d.levers)} levers, {len([p for p in d.pads.values() if p])} pads, {len(d.lamps)} lamps"
+              + (f", read slack {info['read_slack']} rt" if info["read_slack"] is not None else ""))
+    gen_common(designs, fns, offsets)
+    names = ", ".join(d.name for d in designs)
+    if not a.tests_only:
+        fns["clear_labels"] = ["kill @e[type=minecraft:text_display,tag=agni]"]
+        fns["help"] = [
+            f'tellraw @s {{"text":"agni: /function agni:<design> places one design next to you ({names}); /function agni:all places them all; '
+            f'/function agni:test_<design> and /function agni:test_all test them in the game; /function agni:test_stop stops a test; '
+            f'/function agni:clear_labels removes the labels.","color":"yellow"}}']
+    else:
+        fns["test_help"] = [
+            f'tellraw @s {{"text":"agni: /function agni:test_<design> ({names}), /function agni:test_all, /function agni:test_stop. '
+            f'A build the test cannot find: /execute positioned X Y Z run function agni:site_<design> (its lowest corner).","color":"yellow"}}']
+    fn_dir = os.path.join(a.out, "data", NS, "function")
+    n_lines = 0
+    for name, lines in fns.items():
+        path = os.path.join(fn_dir, name + ".mcfunction")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        n_lines += len(lines)
+    json.dump({"pack_format": fmt, "data_version": data_version, "tests_only": a.tests_only, "offsets": offsets, "designs": report},
+              open(os.path.join(a.out, "agni_selftest.json"), "w"), indent=1)
+    print(f"{len(fns)} functions, {n_lines} lines, pack format {fmt}: {a.out}")
+
+
+if __name__ == "__main__":
+    main()
