@@ -11,7 +11,8 @@
 #   From the environment: BIN, PY, SCHEM (the chip with its generator; needs its ports.json),
 #   TV / TOK (vectors and symbols), ALL_AT / ALL_N (the "all" stretch: first cycle and cycles),
 #   SAMPLES=full|edge (the clock edge checked in every cycle, or in the first 200).
-# Run through tmp/heavy.sh with HEAVY_PEAK_GB set from docs/capacity.md.
+# Run through tmp/heavy.sh with HEAVY_PEAK_GB set from docs/capacity.md; pass the same number as
+# --mem-limit-gb so a run that outgrows its prediction stops itself.
 set -e
 NX=$1; NZ=$2; O=$3; shift 3
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +35,8 @@ LAPS="$IDLE,$((R0 + A0 * P)),$((R0 + (A0 + AN) * P)),$((R0 + (A0 + AN + 100) * P
 if [ "${SAMPLES:-full}" = full ]; then SAMPLE="$((R0 - 1)):$P:$CYC,$R0:$P:$CYC"; else SAMPLE="$((R0 - 1)):$P:$CYC,$R0:$P:200"; fi
 echo "== $N x $SCHEM: period $P rt, first rise $R0, $CYC cycles; all = cycles $A0..$((A0 + AN)), the others off at $OFF"
 echo "== laps: idle | start | all | (switch-off) | one"
+echo "== flags: $*"
 RUST_LOG=${RUST_LOG:-warn,mchprs_redpiler=trace} $BIN sim-world --schem $SCHEM --tile ${NX}x${NZ} --trace-copy $K "$@" \
   --at "$AT" --sample $SAMPLE --lap $LAPS --ticks $((R0 + CYC * P)) --out $O/free.trace --run-dir $O/run 2>&1 \
-  | grep -vE "Running pass|Printing circuit"
+  | grep --line-buffered -vE "Printing circuit"
 $PY $LLM/lm_free_check.py $O/free.trace --period $P --rise0 $R0 --tv $TV --tok $TOK

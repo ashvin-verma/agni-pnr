@@ -98,17 +98,18 @@ def cmd_check(a):
         elif f[:1] == ["s"]:
             got[int(f[1])] = f[2]
     col = {n: i for i, n in enumerate(ports)}
-    bits = sum(1 for n in ports if n.startswith("D["))
+    pre = a.prefix
+    bits = sum(1 for n in ports if n.startswith(pre + "D["))
     bad = missing = unread = 0
     for t, w in sorted(want.items()):
         if t not in got:
             missing += 1
             continue
         s = got[t]
-        if any(s[col[f"D[{i}]"]] == "x" for i in range(bits)):
+        if any(s[col[f"{pre}D[{i}]"]] == "x" for i in range(bits)):
             unread += 1
             continue
-        v = sum(int(s[col[f"D[{i}]"]]) << i for i in range(bits))
+        v = sum(int(s[col[f"{pre}D[{i}]"]]) << i for i in range(bits))
         if v != w:
             bad += 1
             if bad <= 5:
@@ -141,6 +142,7 @@ def main():
     c = sub.add_parser("check")
     c.add_argument("trace")
     c.add_argument("expect")
+    c.add_argument("--prefix", default="", help="the copy's port prefix in a trace of every copy, e.g. c3.")
     a = ap.parse_args()
     {"events": cmd_events, "check": cmd_check}[a.cmd](a)
 

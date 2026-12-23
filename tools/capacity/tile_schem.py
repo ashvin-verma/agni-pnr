@@ -35,7 +35,9 @@ def main():
     px, pz = w + a.gap, l + a.gap
     W, L = a.nx * px - a.gap, a.nz * pz - a.gap
     assert W <= 32767 and L <= 32767, f"{W} x {L}: a schematic side ends at 32,767 blocks"
-    out = np.zeros((h, L, W), dtype=ids.dtype)
+    air = palette.get("minecraft:air")
+    assert air is not None, "no minecraft:air in the palette: nothing to fill the gaps with"
+    out = np.full((h, L, W), air, dtype=ids.dtype)
     for ix in range(a.nx):
         for iz in range(a.nz):
             out[:, iz * pz:iz * pz + l, ix * px:ix * px + w] = ids
@@ -61,7 +63,7 @@ def main():
     if not ports["lamps"]:
         del ports["lamps"]
     json.dump(ports, open(cg.sidecar(a.out), "w"), indent=1)
-    placed = int(np.count_nonzero(out))
+    placed = int(np.count_nonzero(out != air))
     print(f"{a.out}: {a.nx} x {a.nz} copies of {w} x {h} x {l} = {W} x {h} x {L}, "
           f"{W * h * L:,} blocks of volume, {placed:,} placed, {os.path.getsize(a.out):,} bytes")
 
