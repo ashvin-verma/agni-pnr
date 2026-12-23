@@ -28,8 +28,12 @@ grep -q "TB PASS" $T/${D}_rtl.log
 # N/8 unified-buffer banks and N/4 accumulator RAMs (register-file macros; RAM macros at RB > 5).
 # Case tables yosys turns into ROMs (memory_bmux2rom) are mapped back to gates.
 NMEM=$((N * N / 32 + N / 8 + 2 + N / 8 + N / 4)); OUT=${D}_synth
+# SYNTH=depth: map with the depth-aware recipe (../synth/depth.abc, docs/synth_depth.md) instead of
+# Yosys' default area script, and write <design>_depth_synth.json. Same RTL, vectors and checks.
+ABC="abc -g AND,NAND,OR,NOR,XOR,MUX"
+if [ "$SYNTH" = depth ]; then ABC="$ABC -script ../synth/depth.abc"; OUT=${D}_depth_synth; fi
 yosys -q -p "read_verilog $SRC; synth -top $D -flatten -run begin:fine; memory_map t:\$mem_v2 n:*bmux2rom* %i; techmap; opt; \
-dfflegalize -cell \$_DFF_P_ 01; abc -g AND,NAND,OR,NOR,XOR,MUX; opt_clean; delete t:\$scopeinfo; opt_clean; \
+dfflegalize -cell \$_DFF_P_ 01; $ABC; opt_clean; delete t:\$scopeinfo; opt_clean; \
 select -assert-count $NMEM t:\$mem_v2; tee -q -o ${OUT}.stat stat; write_json ${OUT}.json; write_verilog -noattr ${OUT}.v"
 grep -E "^ +[0-9]+ +cells$|mem_v2|DFF_P" ${OUT}.stat | head -4
 iverilog -g2012 $TBF -DGATE -s tpu_tb -o $T/${D}_gate.vvp tpu_tb.v ${OUT}.v
