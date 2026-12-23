@@ -491,6 +491,31 @@ torch at the same ticks. (The burnout of l4a_m7 has been seen by the log only.) 
 verdict covers the cycles it measured and no others, and the workload estimate is no safe guide to
 where a torch burns.
 
+**Every cycle of the other builds (2026-12-23).** The published and installed builds whose signed-off
+world is still on disk, replayed with the levers of their sign-off's at-speed run (period, high time,
+input delay and vectors read from the run itself), every tick measured by the log. Besides the two LM
+chip builds above, no torch of any of them passes 5:
+
+| build | cells | measured in its sign-off | most turn-offs then | every cycle: rt | turn-offs | most in 30 rt | torches at 6 / 7 / 8 | verdict |
+|---|---|---|---|---|---|---|---|---|
+| lamp-digit CPU on its clock generator (`lamps_l8_s2`), published free run | 5,718 | 200 of 1,000 cycles | 3 | 332,317 (1,100 cycles) | 1,348,723 | 3 | 0 / 0 / 0 | clean |
+| the same, one full count (about 92,100 cycles, then the program repeats) | 5,718 | – | – | 27,817,104 | 115,582,772 | 3 | 0 / 0 / 0 | clean |
+| tpu16 seed 1 | 19,357 | 200 of 256 | 4 | 67,385 | 1,913,907 | 4 | 0 / 0 / 0 | clean |
+| tpu16 seed 2 | 19,357 | 200 of 256 | 4 | 66,354 | 1,915,276 | 4 | 0 / 0 / 0 | clean |
+| tpu16b64 seed 1 | 19,422 | 200 of 438 | 4 | 121,838 | 3,455,729 | 4 | 0 / 0 / 0 | clean |
+| tpu8 seed 1 | 5,636 | 200 of 229 | 3 | 50,183 | 541,927 | 3 | 0 / 0 / 0 | clean |
+| tpu8 on RAM macros | 5,639 | 200 of 229 | 4 | 45,167 | 569,146 | 4 | 0 / 0 / 0 | clean |
+| vx_soc2 GPU SoC | 36,255 | 200 of 5,781 | 3 | 2,965,661 | 92,876,134 | 4 | 0 / 0 / 0 | clean |
+| pico_tdma8n, MNIST | 16,169 | 200 of 1,128 | 4 | 541,494 | 4,199,638 | 4 | 0 / 0 / 0 | clean |
+| pico_tdma8n, fast MNIST | 18,950 | 200 of 380 | 4 | 316,991 | 1,459,053 | 4 | 0 / 0 / 0 | clean |
+| pico_tdma8n_rf (546 rt) | 16,531 | not measured | – | 4,297,604 | 30,458,243 | 5 (11 torches) | 0 / 0 / 0 | clean |
+| pico_soc seed 11 (483 rt) | 11,571 | not measured | – | 727,880 | 3,736,456 | 3 | 0 / 0 / 0 | clean |
+| pico_disp flat, seed 1 | 5,718 | 200 of 1,000 | 5 | 456,455 | 1,239,891 | 5 (3 torches) | 0 / 0 / 0 | clean |
+| pico_disp, the seven stacked runs (4, 6 and 8 layers) | 5,718 | 200 of 1,000 each | 3 each | 286,285 to 332,331 | 1,203,586 to 1,269,777 | 3 each | 0 / 0 / 0 | clean |
+
+Not in the table: `vx_soc` (no signed-off world kept). Each figure holds for the stimulus of that run.
+Logs: `D:/agni-ops/burnfast/logs/every_*.log`.
+
 **Measured: time (2026-12-23).** Wall time of the same measurement on both engines. The machine
 was shared with other jobs all day, so compare within a row; "archived" figures are sign-offs of
 2026-12-09 to 2026-12-23 on the interpreted engine.
@@ -576,7 +601,7 @@ more components in one tick is not seen (the static ceiling is the component cou
 scheduled ticks in the same world (water, other redstone) add to the game's count. And that
 MCHPRS schedules a tick exactly where vanilla does is [S] for the fork, [U] against the game.
 
-**Measured (2026-12-23).** Every design is far below the limit; the largest peak is 4 % of it.
+**Measured (2026-12-23).** Every design is far below the limit; the largest peak is 4.3 % of it.
 
 | design | cells | run | peak scheduled ticks in one redstone tick | where | mean per rt | of 65,536 |
 |---|---|---|---|---|---|---|
@@ -585,16 +610,16 @@ MCHPRS schedules a tick exactly where vanilla does is [S] for the fork, [U] agai
 | SERV seed 1 | 5,343 | sign-off: 3,869 cycles at 362 rt | 453 | rt 399,528, cycle 1,103 | 75 | 0.69 % |
 | rombank32b | 3,448 | sign-off: 122 cycles at 409 rt | 1,108 | rt 19,487, cycle 47 | 337 | 1.7 % |
 | pico_tdma8n SoC | 16,169 | `sim-world` replay, 60 cycles at 480 rt | 449 | rt 28,132, cycle 58 | 113 | 0.7 % |
-| pico_lm (picorv32 + LM chip) | 11,935 | replay, 900 of 2,983 cycles at 544 rt | 2,609 | rt 408,328, cycle 750 | 278 | 4.0 % |
+| pico_lm (picorv32 + LM chip) | 11,935 | replay, all 2,983 cycles at 544 rt | 2,799 | rt 526,909, cycle 968 | 306 | 4.3 % |
 | tpu16 | 19,357 | replay, all 256 cycles at 263 rt | 1,294 | rt 49,654, cycle 188 | 486 | 2.0 % |
-| vx_soc2 GPU SoC (115,556 torches) | 36,255 | replay, 200 of 5,781 cycles at 513 rt | 883 | rt 37,218, cycle 72 | 306 | 1.3 % |
+| vx_soc2 GPU SoC (115,556 torches) | 36,255 | replay, all 5,781 cycles at 513 rt | 1,002 | rt 2,681,210, cycle 5,226 | 319 | 1.5 % |
 
 The sign-off rows cover the whole testbench; the replays cover the cycles given (a signed-off,
 self-contained world on its published clock, reset released in cycle 4), so a later cycle of the
 longer programs could be higher. The interpreted engine counted the same in every comparison of
 section 3.3 (p11: 19,071,214 ticks and a peak of 170 on both; pico_tdma8n and vx_soc2: the same
 totals, peaks and peak ticks). The peak does not follow the cell count: it follows how much
-switches on one edge (pico_lm's 2,609 against vx_soc2's 883 on three times the cells), which is
+switches on one edge (pico_lm's 2,799 against vx_soc2's 1,002 on three times the cells), which is
 what a dense memory that moves many bits at once would raise.
 
 ## 4. Analog nets

@@ -70,16 +70,27 @@ fn bit_to_net_id(bit: &serde_json::Value) -> Option<NetId> {
 }
 
 pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
-    parse_at(json_str, None)
+    parse_at(json_str, None, shift_on())
 }
 
 /// The same for a netlist read from `file`: a tape bank's image
 /// (`netlist::tape`) is taken relative to the file's directory.
 pub fn parse_yosys_json_at(json_str: &str, file: impl AsRef<std::path::Path>) -> Result<Netlist> {
-    parse_at(json_str, Some(file.as_ref()))
+    parse_at(json_str, Some(file.as_ref()), shift_on())
 }
 
-fn parse_at(json_str: &str, file: Option<&std::path::Path>) -> Result<Netlist> {
+/// `synthesis.memories.shift: macro`
+fn shift_on() -> bool {
+    crate::config::get().synthesis.memories.shift == crate::config::RegfileMap::Macro
+}
+
+/// `parse_yosys_json` with the lowering of `agni_shift` given.
+#[cfg(test)]
+fn parse_mapped(json_str: &str, shift: bool) -> Result<Netlist> {
+    parse_at(json_str, None, shift)
+}
+
+fn parse_at(json_str: &str, file: Option<&std::path::Path>, shift: bool) -> Result<Netlist> {
     let yosys: YosysJson = serde_json::from_str(json_str).context("failed to parse Yosys JSON")?;
 
     if yosys.modules.is_empty() {
@@ -110,7 +121,7 @@ fn parse_at(json_str: &str, file: Option<&std::path::Path>) -> Result<Netlist> {
     // otherwise randomize cell ids -> placement -> the entire routing
     // result run-to-run. Sort by cell name for a stable, reproducible flow.
     // `$scopeinfo` is yosys bookkeeping left by `flatten`, not hardware.
-    let lowered = lower_memories(&module.cells, file)?;
+    let lowered = lower_memories(&module.cells, file, shift)?;
     let mut ordered_cells: Vec<(&String, &YosysCell)> =
         lowered.iter().filter(|(_, c)| c.cell_type != "$scopeinfo").collect();
     ordered_cells.sort_by(|a, b| a.0.cmp(b.0));
@@ -266,7 +277,11 @@ fn parse_at(json_str: &str, file: Option<&std::path::Path>) -> Result<Netlist> {
 /// (RD_COLLISION_X_MASK) - the macro is write-first.
 /// Without it (`synthesis.memories.regfile: none`), a `$mem_v2` cell is
 /// passed through unchanged and `CellLibrary::check_netlist` rejects it.
-fn lower_memories(cells: &HashMap<String, YosysCell>, file: Option<&std::path::Path>) -> Result<HashMap<String, YosysCell>> {
+fn lower_memories(
+    cells: &HashMap<String, YosysCell>,
+    file: Option<&std::path::Path>,
+    shift: bool,
+) -> Result<HashMap<String, YosysCell>> {
     let on = crate::config::get().synthesis.memories.regfile == crate::config::RegfileMap::Macro;
     let ram = crate::config::get().synthesis.memories.ram == crate::config::RegfileMap::Macro;
     // (unit tests cannot set the configuration: they always lower)
@@ -279,6 +294,11 @@ fn lower_memories(cells: &HashMap<String, YosysCell>, file: Option<&std::path::P
         // `CellLibrary::check_netlist` rejects it
         if c.cell_type == super::tape::MODULE && tape {
             out.insert(name.clone(), lower_tape(name, c, file, &mut images)?);
+            continue;
+        }
+        // `synthesis.memories.shift: macro`: the black-box module agni_shift
+        if shift && crate::celllib::shift::is_module(&c.cell_type) {
+            out.insert(name.clone(), lower_shift(name, c)?);
             continue;
         }
         // a memory without write ports is a ROM: always lowered
@@ -601,6 +621,64 @@ fn lower_ram(name: &str, c: &YosysCell) -> Result<Vec<(String, YosysCell)>> {
     Ok(out)
 }
 
+/// `synthesis.memories.shift: macro`: an instance of the module `agni_shift`
+/// (examples/shift/agni_shift.v: clk, adv, d[W], q[W], parameters W and L)
+/// becomes one `$__AGNI_SHIFT_{L}x{W}_` macro cell (`celllib::shift`) with
+/// one-bit ports C, ADV, D[b], Q[b]. W is the width of the connections; L is
+/// the parameter, which a black box only has where the instance sets it. An
+/// output bit nobody reads stays open. A constant input is an error naming it.
+fn lower_shift(name: &str, c: &YosysCell) -> Result<YosysCell> {
+    let fail = |why: String| -> Result<YosysCell> {
+        bail!("synthesis.memories.shift: loop {} is not supported by the shift loop macro: {}", name, why)
+    };
+    let conn = |k: &str| -> Vec<serde_json::Value> { c.connections.get(k).cloned().unwrap_or_default() };
+    let (clk, adv, d, q) = (conn("clk"), conn("adv"), conn("d"), conn("q"));
+    let w = d.len();
+    if clk.len() != 1 || adv.len() != 1 || w == 0 || q.len() != w {
+        return fail(format!("ports clk {} adv {} d {} q {} bits wide", clk.len(), adv.len(), w, q.len()));
+    }
+    if w > 64 {
+        return fail(format!("W = {} (need 1..64)", w));
+    }
+    if !c.parameters.contains_key("L") {
+        return fail("the instance does not set the parameter L".into());
+    }
+    let len = param_int(c, "L")?;
+    if len == 0 || len > 4096 {
+        return fail(format!("L = {} (need 1..4096)", len));
+    }
+    if c.parameters.contains_key("W") && param_int(c, "W")? != w as u64 {
+        return fail(format!("W = {} but d is {} bits wide", param_int(c, "W")?, w));
+    }
+    let mut connections = HashMap::new();
+    let mut port_directions = HashMap::new();
+    let mut add = |k: String, v: &serde_json::Value, out: bool| {
+        port_directions.insert(k.clone(), if out { "output" } else { "input" }.to_string());
+        connections.insert(k, vec![v.clone()]);
+    };
+    add("C".into(), &clk[0], false);
+    add("ADV".into(), &adv[0], false);
+    for b in 0..w {
+        add(format!("D[{}]", b), &d[b], false);
+        add(format!("Q[{}]", b), &q[b], true);
+    }
+    let mut constant: Vec<&String> = connections
+        .iter()
+        .filter(|(k, v)| port_directions[*k] == "input" && matches!(v[0], serde_json::Value::String(_)))
+        .map(|(k, _)| k)
+        .collect();
+    constant.sort();
+    if let Some(k) = constant.first() {
+        return fail(format!("input {} is a constant", k));
+    }
+    Ok(YosysCell {
+        cell_type: format!("{}{}x{}_", crate::celllib::SHIFT_PREFIX, len, w),
+        parameters: HashMap::new(),
+        port_directions,
+        connections,
+    })
+}
+
 fn lower_mem(name: &str, c: &YosysCell) -> Result<YosysCell> {
     let fail = |why: String| -> Result<YosysCell> {
         bail!("AGNI_MEM_MACRO: memory {} is not a supported register file: {}", name, why)
@@ -703,4 +781,76 @@ fn lower_mem(name: &str, c: &YosysCell) -> Result<YosysCell> {
         port_directions,
         connections,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEMO: &str = "examples/shift/shifttest_synth.json";
+
+    /// The bank of the shift loop demonstration with its four black boxes
+    /// lowered, on the gate model with ideal wires against the RTL's vectors:
+    /// the lowering's pins and the model's latency are the module's.
+    #[test]
+    fn shift_loops_lower_to_the_modules_behaviour() {
+        let json = std::fs::read_to_string(DEMO).unwrap();
+        let nl = parse_mapped(&json, true).unwrap();
+        let loops = nl.cells.iter().filter(|c| c.cell_type == "$__AGNI_SHIFT_16x8_").count();
+        assert_eq!(loops, 4);
+        let lib = crate::celllib::CellLibrary::for_netlist(&nl);
+        assert!(lib.dff_fall, "D is held while the clock crosses the word");
+        lib.check_netlist(&nl).unwrap();
+        let pins = lib.capture_pins("$__AGNI_SHIFT_16x8_").unwrap();
+        let of = |n: &str| pins.iter().find(|p| p.0 == n).map(|p| (p.1, p.2)).unwrap();
+        assert!(of("ADV").0 > of("D[0]").0 && of("ADV").1 < of("D[0]").1, "{:?}", pins);
+
+        let mut sim = crate::sim::redstone::PostPnrSim::new_ideal(&nl, &lib).unwrap();
+        let tv = std::fs::read_to_string("examples/shift/shifttest.tv").unwrap();
+        let names = |k: &str| -> Vec<String> {
+            let l = tv.lines().find_map(|l| l.strip_prefix(k)).unwrap();
+            l.split_whitespace().map(|s| s.to_string()).collect()
+        };
+        let (ins, outs) = (names("inputs:"), names("outputs:"));
+        let mut cycles = 0;
+        for l in tv.lines().filter(|l| l.contains('|')) {
+            let v: Vec<&str> = l.split_whitespace().filter(|s| *s != "|").collect();
+            for (n, x) in ins.iter().zip(&v) {
+                sim.set_input(n, *x == "1");
+            }
+            sim.propagate();
+            sim.step_clock("clk").unwrap();
+            for (n, x) in outs.iter().zip(&v[ins.len()..]) {
+                assert!(*x == "x" || sim.read_output(n) == Some(*x == "1"), "cycle {}: {} is not {}", cycles, n, x);
+            }
+            cycles += 1;
+        }
+        assert!(cycles > 600);
+    }
+
+    /// Without the knob the black box stays, and the netlist check names the
+    /// knob; what the macro cannot do is an error, not an approximation.
+    #[test]
+    fn shift_loops_are_refused_with_a_reason() {
+        let json = std::fs::read_to_string(DEMO).unwrap();
+        let nl = parse_mapped(&json, false).unwrap();
+        let lib = crate::celllib::CellLibrary::new();
+        let e = lib.check_netlist(&nl).unwrap_err().to_string();
+        assert!(e.contains("synthesis.memories.shift"), "{}", e);
+
+        let y: YosysJson = serde_json::from_str(&json).unwrap();
+        let cells = &y.modules.values().find(|m| !m.cells.is_empty()).unwrap().cells;
+        let good = cells.values().find(|c| c.cell_type == "agni_shift").unwrap();
+        assert!(lower_shift("u", good).is_ok());
+        let bad = |f: &dyn Fn(&mut YosysCell), why: &str| {
+            let mut c = good.clone();
+            f(&mut c);
+            let e = lower_shift("u", &c).err().expect(why).to_string();
+            assert!(e.contains(why), "{}", e);
+        };
+        bad(&|c| { c.parameters.remove("L"); }, "does not set the parameter L");
+        bad(&|c| c.connections.get_mut("adv").unwrap()[0] = "1".into(), "input ADV is a constant");
+        bad(&|c| c.connections.get_mut("d").unwrap()[3] = "0".into(), "input D[3] is a constant");
+        bad(&|c| { c.connections.get_mut("q").unwrap().pop(); }, "bits wide");
+    }
 }

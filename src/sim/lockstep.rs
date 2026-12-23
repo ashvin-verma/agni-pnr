@@ -114,6 +114,13 @@ impl PinMap {
                     meta.store.iter().map(|w| w.iter().map(|q| to_world(*at + *q, origin)).collect()).collect();
                 m.mems.push((c.id, [store, Vec::new()]));
             }
+            if let Some(crate::celllib::mem::MacroKind::Shift(meta)) = lib.macros.get(&c.cell_type).map(|i| &i.kind) {
+                // word i is what stage i holds: the gate model moves its
+                // words along with the loop, so the map stays the same
+                let store: Vec<Vec<BlockPos>> =
+                    meta.store.iter().map(|w| w.iter().map(|q| to_world(*at + *q, origin)).collect()).collect();
+                m.mems.push((c.id, [store, Vec::new()]));
+            }
             m.cells.insert(c.id, (c.name.clone(), c.cell_type.clone()));
             for p in &d.ports {
                 let Some(&net) = c.connections.get(&p.name).and_then(|v| v.first()) else { continue };
@@ -145,12 +152,7 @@ impl PinMap {
             .collect()
     }
     fn is_dff(&self, id: u32) -> bool {
-        let t = &self.cells[&id].1;
-        t.contains("DFF")
-            || t.starts_with("$__AGNI_RF_")
-            || t.starts_with("$__AGNI_ROM_")
-            || t.starts_with("$__AGNI_RAM_")
-            || t.starts_with(crate::netlist::tape::PREFIX)
+        crate::celllib::is_seq_type(&self.cells[&id].1)
     }
     fn name(&self, net: NetId) -> &str {
         self.net_names.get(&net).map(|s| s.as_str()).unwrap_or("")
@@ -959,7 +961,23 @@ impl StatePlan {
                 .macros
                 .get(&pins.cells[cid].1)
                 .map_or(0, |m| m.timing.access as i64);
-            let (lo, hi) = window(*cid, d, 0, &mut empty);
+            // a shift loop's words move after the RISE: stable from `settle`
+            // after it to the next one
+            let settle = match lib.macros.get(&pins.cells[cid].1).map(|m| &m.kind) {
+                Some(crate::celllib::mem::MacroKind::Shift(meta)) => meta.timing.as_ref().map(|t| t.settle as i64),
+                _ => None,
+            };
+            let (lo, hi) = match settle {
+                Some(s) => {
+                    let ca = clk_arr.get(cid).copied().unwrap_or(0) as i64;
+                    let (lo, hi) = (ca + s + g, p + ca - 1 - g);
+                    if lo > hi {
+                        empty += 1;
+                    }
+                    (lo.min((lo + hi) / 2), hi.max((lo + hi) / 2))
+                }
+                None => window(*cid, d, 0, &mut empty),
+            };
             for (pl, plane) in planes.iter().enumerate() {
                 for (wd, word) in plane.iter().enumerate() {
                     for b in 0..word.len() {

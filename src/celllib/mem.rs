@@ -838,6 +838,8 @@ pub enum MacroKind {
     Tape(std::sync::Arc<super::bank::BankMeta>, super::bank::BankTiming),
     /// 1R1W RAM of stacked planes (`ram::ram`)
     Ram(std::sync::Arc<super::ram::RamMeta>),
+    /// shift loop (`shift::shift`)
+    Shift(std::sync::Arc<super::shift::ShiftMeta>),
 }
 
 /// A generated macro as the flow uses it.

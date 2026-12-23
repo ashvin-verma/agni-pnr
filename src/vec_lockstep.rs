@@ -136,6 +136,7 @@ fn mem_bit_pos(
             bit = 0;
             &cell
         }
+        Some(MacroKind::Shift(meta)) => &meta.store,
         _ => anyhow::bail!("--break-mem: cell {} ({}) has no storage", c.name, c.cell_type),
     };
     let rel = store.get(word).and_then(|w| w.get(bit)).with_context(|| format!("--break-mem: {} has no such bit ({})", c.name, s))?;

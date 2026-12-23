@@ -1133,10 +1133,29 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   `sim::burnout::SchedPeak` counts every redstone tick of the first sign-off run on either engine
   (`Compiler::scheduled_ticks_run` on redpiler), `sim-mc` and `sim-world` too; metrics `sched_ticks_peak`,
   `sched_ticks`. All delays are even in game ticks, so a redstone tick's count is one game tick's count.
-  Measured peaks: p11 170, SHA-256 1,550, pico_lm 2,609 (900 cycles), tpu16 1,294, vx_soc2 883 (200
-  cycles): at most 4 % of the limit. It measures one workload; the static ceiling is the count of
+  Measured peaks: p11 170, SHA-256 1,550, pico_lm 2,799, tpu16 1,294, vx_soc2 1,002 (all cycles): at most
+  4.3 % of the limit. It measures one workload; the static ceiling is the count of
   repeaters, torches and comparators.
 - **`sim-world` measures by default now** (no `--interp`: every tick through the log; it measured nothing
   before) and prints how many torches reached 5, 6, 7, ... turn-offs and `VAN.BURN.2 digest`: the same lever script with and without `--interp all` gives
   the same digest when the engines agree. That checks any signed-off self-contained world (levers `clk`,
   `resetn`) on both engines without the flow, in a minute or two.
+
+## Shift loop macro (branch shift-loop, 2026-12-23)
+
+`docs/ram_macro.md` section 8. A store written and scanned in a fixed order (a key/value cache): one
+chain of repeater latches per bit, one stage per word, moved one place per advance. 29.9 blocks^3 and
+13.1 placed blocks per bit at 512 x 64, against 448 and 91 for the RAM macro.
+- **Use**: RTL instances of `agni_shift #(.W, .L)` (or `agni_shift_bank`, which keeps all but one loop
+  still); synthesis reads `examples/shift/agni_shift_bb.v` (a black box, L must be set); then
+  `synthesis.memories.shift: macro`. Off by default. `examples/shift/demo.sh`, `farm/designs/shifttest.yaml`.
+- **One rule keeps a stage safe**: along a chain the next latch's lock switches at most 1 rt after this
+  latch's (`tl(next) <= tl(this) + d - 1`). Then no two ticks meet and nothing relies on a lock dropping
+  a scheduled tick; it still works at +3, is decided by tick order at +4 and fails at +5 (the window map
+  in 8.2). `shift::sta` checks every pair on the blocks. DRC reports VAN.PRI.2 (PRACTICE) on the
+  chains: the tie it warns about never happens under this rule.
+- **Ticks per game tick are the budget** (Java Edition runs 65,536 in the whole world): an advance of
+  512 x 64 runs 270,978 ticks, at most 4,050 in one game tick (static = measured). `macros.shift_ticks`
+  bounds the pick; a rail repeater at every stage is what spreads the wave. Never let two loops
+  advance in one clock without adding their peaks.
+- **Geometry change = bump `shift::GEOMETRY_VERSION`** (the timing cache is keyed by it).
