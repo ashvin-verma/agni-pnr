@@ -221,6 +221,8 @@ replaces that block.
   samples (J lamp states judged; ...); T seen both lit and dark`, with the first wrong states
   (time, port, pad, lamp), and record the metrics `lamps`, `lamp_errors`, `lamp_samples` and
   `lamps_toggled` (in `SIGNOFF_METRICS`: a period sweep does not overwrite the sign-off run's).
+  A command with two sign-off runs (at-speed and every-pin) prints the line once per run;
+  `lamp_errors` and `lamp_samples` are the sums over the runs, `lamps_toggled` the most of any run.
 - Fault injection (`pads_tests`): a foreign repeater facing a lamp gives `ERC.LAMP.1` and
   `LVS.LAMP`; a block in the open sky `DRC.PAD.1`; a lamp turned to stone or listed under the
   wrong pad `LVS.PORT`; lamps missing from the sidecar and a stray lamp `LVS.BLOCK.UNEXPLAINED`;
@@ -325,4 +327,15 @@ and wrong for 39 lamps; it needs a way to leave the names of a display out.
   PASS and lockstep 0 of 12 as before (nothing else can see a dead lamp), `pad lamps: 6 lamps,
   5 wrong states`, each listed as `lamp(q[0]) at 92 rt: the pad is on, the lamp is dark`,
   `SIGN-OFF FAIL: pad lamps`, CHECK FAIL, exit code 1.
-- 7-design suite: routes identical. Tests: 206 pass.
+- **The lamp digits of `pico_disp`** (`farm/designs/pico_disp_lamps.yaml`, 6 layers, seed 1; 84
+  pinned segment pads, `export.output_lamps`, clocked sign-off): the placement checks and the
+  lamp errors let it through unchanged, route state a7e783e9db24fa35 and 307 rt as in
+  docs/cpu_display.md section 6, LVS PASS, lockstep 0 of 1,001, CHECK PASS. New: `pad lamps:
+  85 lamps, 0 wrong states over 1001 output samples (85085 lamp states judged); 84 seen both
+  lit and dark` in the at-speed run and again in the every-pin run (metric `lamp_samples`
+  2002). The 85th lamp is under `trap` on the port row, which stays 0 in these vectors.
+- Final tree (master 75af6a1 merged): 7-design suite routes identical, p11 `route_state_hash`
+  6c0f20dd73808367, `cargo test --release` 211 pass, 0 fail.
+- Not measured: a CPU bus design (`sim-cpu-mc`, wishbone, programs) with lamps. That path uses
+  the same `Engine::advance_to_sample` and `lamp_verdict` and is covered by the unit test
+  `pads_tests::clocked_lamps` only.

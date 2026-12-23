@@ -259,7 +259,7 @@ ignored sweeps in `src/celllib/rom_tests.rs`. `TEMP`/`TMP` (the temp dir) are th
 | `burnout_window` | the burnout measurement: `mode`, `windows` ([start, end) cycles), `hot_score`, `cycles_measured`, `cycles`, `period`, `torch_offs`, `max_offs_30rt`, `interp_rt`, `interp_s`, `compiles`, `compile_s` |
 | `burn_repair` | measured-burnout repair, when it ran: `rounds`, `filters`, `new_repeaters`, `burnouts_before` (docs/vanilla_compat.md section 3.2); `burnouts` is then the last round's measurement, and the route hashes describe the route before the filters |
 | `vectors` | vectors passed (`settle`, `vectors`) |
-| `lamps`, `lamp_errors`, `lamp_samples`, `lamps_toggled` | pad lamps (`export.output_lamps` / `input_lamps`, docs/pads.md): lamps in the world, lamp states that differ from their pad (any fails the check), vectors or output samples at which they were judged, lamps seen both lit and dark |
+| `lamps`, `lamp_errors`, `lamp_samples`, `lamps_toggled` | pad lamps (`export.output_lamps` / `input_lamps`, docs/pads.md): lamps in the world, lamp states that differ from their pad (any fails the check), vectors or output samples at which they were judged, lamps seen both lit and dark; `lamp_errors` and `lamp_samples` add up over the sign-off runs of a command |
 | `check` | PASS / FAIL |
 | `seed`, `place_engine`, `positions_hash`, `gpl_s`, `signoff_argv` | `flow` |
 | `gpl_sta`, `gpl_hpwl` | gpl's own placement STA period (rt) and HPWL of the placement it wrote (`flow` with `place.engine: gpl`; docs/gpl.md section 6 for how well the period predicts the routed one) |
