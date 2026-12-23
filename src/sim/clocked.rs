@@ -73,6 +73,9 @@ pub struct Engine {
     offs_buf: Vec<(BlockPos, u64)>,
     /// when the engine was built (wall time of a run, for the burnout report)
     pub born: Instant,
+    /// the last output sample instant at which the pad lamps were judged
+    /// (`advance_to_sample`; a harness may ask for one instant several times)
+    lamp_t: Option<u64>,
 }
 
 /// Level checks scheduled at exact ticks: `advance_to` reads every probe
@@ -132,6 +135,7 @@ impl Engine {
             rp_ticks: 0,
             offs_buf: Vec::new(),
             born: Instant::now(),
+            lamp_t: None,
         };
         e.mc_off = e.mc.now;
         for n in e.mc.input_names() {
@@ -389,6 +393,31 @@ impl Engine {
         }
     }
 
+    /// `advance_to(t)` for an output sample instant. With pad lamps in the
+    /// world (`export.output_lamps` / `input_lamps`) their pads are also read
+    /// 2 rt and 1 rt before `t`, and at `t` every lamp is judged against its
+    /// pad (`McSim::judge_lamps`: a lamp goes dark 2 rt after its pad, so a
+    /// dark pad counts only if it was dark at all three instants). The result
+    /// adds up in `mc.lamps`. Without lamps this is `advance_to`.
+    pub fn advance_to_sample(&mut self, t: u64) -> Result<()> {
+        if self.mc.lamps.is_empty() || self.lamp_t == Some(t) {
+            return self.advance_to(t);
+        }
+        self.lamp_t = Some(t);
+        let mut before: Vec<Vec<bool>> = Vec::new();
+        for back in [2u64, 1] {
+            if t >= back && self.now <= t - back {
+                self.advance_to(t - back)?;
+                self.sync();
+                before.push(self.mc.pad_levels());
+            }
+        }
+        self.advance_to(t)?;
+        self.sync();
+        self.mc.judge_lamps_at(self.now, false, &before);
+        Ok(())
+    }
+
     /// Read the probes due now (state after the clock events of `now`,
     /// before its tick: the same instant `level_at` sees after
     /// `advance_to(now)`).
@@ -545,7 +574,9 @@ pub fn build_probes(
                 });
                 let flop = drv
                     .as_ref()
-                    .filter(|(_, t, _)| t.contains("DFF") || t.starts_with("$__AGNI_RF_") || t.starts_with("$__AGNI_ROM_"))
+                    .filter(|(_, t, _)| {
+                        t.contains("DFF") || t.starts_with("$__AGNI_RF_") || t.starts_with("$__AGNI_ROM_") || t.starts_with("$__AGNI_RAM_")
+                    })
                     .map(|(name, _, _)| name.clone());
                 let label = match (&n.name, &drv) {
                     (Some(nm), _) => nm.clone(),
@@ -707,9 +738,11 @@ pub fn run_clocked_vectors(
 
     for k in 0..n {
         // sample previous vector right before this one's inputs change
-        eng.advance_to(apply_t(k))?;
         if k > 0 {
+            eng.advance_to_sample(apply_t(k))?;
             sample(eng, k - 1, &mut gate, &gate_outs, &gate_nets)?;
+        } else {
+            eng.advance_to(apply_t(k))?;
         }
         let tv = &tb.vectors[k];
         for (name, v) in &tv.inputs {
@@ -736,7 +769,7 @@ pub fn run_clocked_vectors(
         } else {
             start + p * n as u64
         };
-        eng.advance_to(end)?;
+        eng.advance_to_sample(end)?;
         sample(eng, n - 1, &mut gate, &gate_outs, &gate_nets)?;
     }
 
@@ -1221,10 +1254,11 @@ impl<'a> McCpuPort<'a> {
     pub fn next_edge(&self) -> u64 {
         self.edge(self.cycle)
     }
-    /// Advance to the output sample point of the current cycle.
+    /// Advance to the output sample point of the current cycle (pad lamps are
+    /// judged there, `Engine::advance_to_sample`).
     pub fn to_sample(&mut self) -> Result<()> {
         let t = self.sample_time();
-        self.eng.advance_to(t)
+        self.eng.advance_to_sample(t)
     }
     /// Output sample instant of the current cycle.
     pub fn sample_time(&self) -> u64 {

@@ -78,7 +78,9 @@ against the template, and a wrong origin shows up as a mismatch.
      The sources are the DRC deck's `lamp_sources` (dust on top or pointing in, a diode facing
      it, an adjacent torch or lever, whatever powers a solid next to it); each one other than
      the pad itself must be reached from that driver and from no other. A listed lamp that is
-     missing, or not directly under its pad, is `LVS.PORT`.
+     missing, or not directly under its pad, is `LVS.PORT`. With a lamp key on in the config
+     (`lvs::Opts::lamps`; the sign-off and the `lvs` command read `export.output_lamps` /
+     `input_lamps`), a pad the key covers that is not listed with a lamp is `LVS.PORT` too.
    - `LVS.FLOAT` (info, does not fail): routing blocks no driver reaches.
    - `LVS.LEAK.SAME` (info): a cell's output driver (an interior element with a designed edge
      into an output pin node of its own cell, e.g. the NOT's torch) also powers a routing block
@@ -94,6 +96,9 @@ LVS PASS = no finding except the info rules.
 never reserves its pad. The sidecar lists it under `const_outputs` (name -> value) and not under
 `outputs`; `McSim::read_output` returns the constant, as the clocked harnesses already did
 (`clocked::const_output_bits`). LVS checks the value against the netlist and expects no pad.
+A constant output named in `place.pads` is the exception: the netlist reader gives it a tie cell
+and a net, so it is an ordinary output with a pad (docs/pads.md, "Constant outputs"), and LVS
+needs the design's config to read the same netlist.
 Before this, the sidecar advertised a pad position for each of them, and LVS found 4 of
 picorv32's 102 constant outputs sitting on other nets' wires (`eoi[0]` on the clock,
 `trace_data[7..9]` on a flop output): a user reading those advertised ports would have seen a
@@ -171,7 +176,7 @@ Fault injection (unit tests in `src/lvs/tests.rs`, and `lvs --edit` on real runs
 | dust beside an input pin, every cell block intact (adder4) | `LVS.CELL.CTX` only: 45/45 connections still "match" |
 | stray torch; support removed under routing dust (xor_gate) | `LVS.BLOCK.UNEXPLAINED`; `LVS.BLOCK.UNSUPPORTED` |
 | one repeater removed in the romseq ROM body (`--edit 9,1,31=minecraft:air`) | `LVS.CELL.MISMATCH` + `LVS.CELL.CTX` |
-| pad lamps (sevenseg as a digit, `src/pads_tests.rs`): lamp turned to stone; listed under the wrong pad; not listed; a stray lamp under routing dust; an undriven repeater facing a lamp | `LVS.PORT`; `LVS.PORT`; `LVS.BLOCK.UNEXPLAINED` x11; `LVS.BLOCK.UNEXPLAINED`; `LVS.LAMP` |
+| pad lamps (sevenseg as a digit, `src/pads_tests.rs`): lamp turned to stone; listed under the wrong pad; not listed; a stray lamp under routing dust; an undriven repeater facing a lamp; one lamp turned to stone and taken off the list, with the lamp key known to LVS | `LVS.PORT`; `LVS.PORT`; `LVS.BLOCK.UNEXPLAINED` x11; `LVS.BLOCK.UNEXPLAINED`; `LVS.LAMP`; `LVS.PORT` (clean without the key) |
 
 **Found in existing layouts:** the constant-output pads (section 2, "Constant outputs"): on
 picorv32 p11, `eoi[0]`'s advertised pad held the clock wire and `trace_data[7..9]` a flop's

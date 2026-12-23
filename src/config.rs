@@ -88,6 +88,11 @@ section!(Memories {
     /// macro; `none` leaves it unmapped, which is an error unless synthesis
     /// mapped memories to flops. AGNI_MEM_MACRO
     regfile: RegfileMap = RegfileMap::None,
+    /// other `$mem_v2` with one write port and one or two read ports (any
+    /// power-of-two depth up to 4096, width up to 64): `macro` lowers each
+    /// read port to a generated 1R1W RAM macro (docs/ram_macro.md); a
+    /// register-file shape still goes to `regfile` when that is on
+    ram: RegfileMap = RegfileMap::None,
 });
 
 section!(
@@ -211,6 +216,11 @@ section!(Macros {
     /// ROM words per row (log2) for every ROM, clamped to the shape; 0 = the
     /// 1-D layout; auto = the lowest estimated access (`rom::pick_mux`). AGNI_ROM_MUX
     rom_mux: Option<i32> = None,
+    /// RAM macro: number of stacked planes (banks) for every RAM, a power of two
+    /// clamped to the shape; auto = the lowest estimated access with at most 2 planes
+    /// up to 128 words (the body then fits a layer of the stack) and at most 16 above
+    /// (`ram::pick_planes`, docs/ram_macro.md)
+    ram_planes: Option<i32> = None,
     /// stacked layers (3 or more): macros whose bodies go inside the stack instead of under
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)
@@ -495,6 +505,9 @@ section!(Period {
     margin: f64 = 1.10,
     period_rt: Option<u32> = None,
     high_rt: Option<u32> = None,
+    /// hold slack the clock high time and the input delay are planned for. A pin behind a
+    /// slowed repeater (a glitch filter, hold padding) gets that repeater's delay at least,
+    /// and `signoff.hold_pad` does nothing below 4 rt (docs/hold_pad.md section 2.2)
     hold_margin_rt: i32 = 16,
     in_lead_rt: Option<u32> = None,
     apply_delay_rt: Option<u32> = None,
@@ -969,6 +982,11 @@ fn merge(dst: &mut Value, src: Value, at: &str) -> Result<()> {
             for (k, v) in m {
                 let path = if at.is_empty() { k.clone() } else { format!("{}.{}", at, k) };
                 if OPAQUE.contains(&path.as_str()) {
+                    if k.contains('.') {
+                        // flattened (`place.pads: {...}` at the top level): the value still goes in whole
+                        set_path(dst, &path, v)?;
+                        continue;
+                    }
                     let d = dst
                         .as_object_mut()
                         .with_context(|| format!("config key '{}': parent is not a section", path))?;
@@ -1341,10 +1359,16 @@ mod tests {
         let m = r.place.pads.as_ref().unwrap().load().unwrap();
         assert_eq!(m.len(), 2);
         assert_eq!(m["seg[0]"], (4, -12));
-        let r = resolve(&[a, b], &[], &env_of(&[])).unwrap().cfg;
+        let r = resolve(&[a, b.clone()], &[], &env_of(&[])).unwrap().cfg;
         let m = r.place.pads.as_ref().unwrap().load().unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m["seg[1]"], (0, -20));
+        // a flattened key at the top level takes the map whole as well
+        let c = dir.join("agni_cfg_pads_c.yaml");
+        std::fs::write(&c, "place.pads: {\"seg[2]\": [6, -30]}\nplace.pad_clearance: 2\n").unwrap();
+        let r = resolve(&[b.clone(), c], &[], &env_of(&[])).unwrap().cfg;
+        let m = r.place.pads.as_ref().unwrap().load().unwrap();
+        assert_eq!((m.len(), m["seg[2]"], r.place.pad_clearance), (1, (6, -30), 2));
         // a JSON file by path; a missing or malformed file is an error at resolve time
         let j = dir.join("agni_cfg_pads.json");
         std::fs::write(&j, "{\"a[3]\": [0, -9], \"b\": [2, -9]}").unwrap();
