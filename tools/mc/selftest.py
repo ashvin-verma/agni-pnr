@@ -206,19 +206,25 @@ class Design:
         if not (2 <= self.high <= self.period - 2):
             raise ValueError(f"{self.name}: high {self.high} must leave two ticks on each side of the period {self.period}")
         col = self.ins.index(f["reset"])
-        on = [i for i, (iv, _) in enumerate(self.vectors) if iv[col] == 1]
+        self.release = int(f.get("release", 1))  # the reset lever's state when the design runs
+        on = [i for i, (iv, _) in enumerate(self.vectors) if iv[col] == self.release]
         if not on:
-            raise ValueError(f"{self.name}: {f['reset']} is never 1 in the vectors")
-        runs = []
+            raise ValueError(f"{self.name}: {f['reset']} is never {self.release} in the vectors")
+        rows = []
+        if on[0] > 0 and all(v is not None for v in self.vectors[on[0] - 1][1]):
+            rows.append(self.vectors[on[0] - 1][1])  # the outputs in reset
         for iv, ev in self.vectors[on[0]:]:
-            if iv[col] != 1:
+            if iv[col] != self.release:
                 break
+            rows.append(ev)
+        runs = []
+        for ev in rows:
             if runs and runs[-1][0] == ev:
                 runs[-1][1] += 1
             else:
                 runs.append([ev, 1])
         self.nv = int(f.get("values", 3))
-        if len(runs) < self.nv + 3:
+        if len(runs) < self.nv + 2:
             raise ValueError(f"{self.name}: the vectors hold {len(runs) - 2} complete values after reset, {self.nv} asked for")
         self.states = [(ev, n) for ev, n in runs[: self.nv + 2]]
         if any(v is None for ev, _ in self.states for v in ev):
@@ -243,7 +249,7 @@ class Design:
         try:
             return "".join(seg[sum(ev[f"seg[{3 * (7 * d + sg)}]"] << sg for sg in range(7))] for d in (3, 2, 1, 0))
         except KeyError:
-            return f"state {i}"
+            return bits_text(self, self.outs, self.states[i][0])
 
     # the schedule, in game ticks from the first step
     def timeline(self):
@@ -448,7 +454,8 @@ def gen_design(d, fns, place):
     if d.free:
         # The clock ring remembers a pulse for a period: a lever put back on too soon doubles the
         # clock. The test leaves the design stopped and in reset, whatever it was doing before.
-        restore = [f"setblock {rel(d.levers[d.free[k]][0])} {d.levers[d.free[k]][1]}" for k in ("reset", "run")]
+        restore = [f"setblock {rel(d.levers[d.free['reset']][0])} {d.levers[d.free['reset']][2 - d.release]}",
+                   f"setblock {rel(d.levers[d.free['run']][0])} {d.levers[d.free['run']][1]}"]
     fns[f"{base}/restore"] = restore
 
     def actual_line(lead):
@@ -556,7 +563,10 @@ def gen_design(d, fns, place):
     return {"name": n, "vectors": nv, "game_ticks": total, "clocked": bool(d.clock), "free_run": bool(d.free), "period": d.period,
             "high": getattr(d, "high", None), "in_lead": getattr(d, "lead", None), "step": getattr(d, "step", None),
             "slack": d.slack, "read_slack": read_slack, "size": list(d.size), "forceload": len(rects), "wait_columns": len(xs) * len(zs),
-            "levers": {k: list(v[0]) for k, v in d.levers.items()}, "pads": {k: (list(v) if v else None) for k, v in d.pads.items()},
+            "free": None if not d.free else {"run": d.free["run"], "reset": d.free["reset"], "release": d.release, "high": d.high,
+                                             "clk_wire": list(d.clk_wire), "max_cycles": d.max_cycles,
+                                             "states": [[d.state_text(i), c, list(ev)] for i, (ev, c) in enumerate(d.states)]},
+            "outs": d.outs, "levers": {k: list(v[0]) for k, v in d.levers.items()}, "pads": {k: (list(v) if v else None) for k, v in d.pads.items()},
             "lamps": {k: list(v) for k, v in d.lamps.items()}, "audit": d.audit}
 
 
@@ -573,7 +583,7 @@ def gen_free(d, fns, fq, base, reads, actual_line):
     def step(name, dt):
         return [f'data modify storage {NS}:t s set value "{name}"', f"schedule function {NS}:zz/go {dt}t"]
 
-    fns[f"{base}/t0"] = lever_cmds(d, rst, 0) + lever_cmds(d, run, 0) + [
+    fns[f"{base}/t0"] = lever_cmds(d, rst, 1 - d.release) + lever_cmds(d, run, 0) + [
         f"scoreboard players set #{v} {OBJ} 0" for v in ("cyc", "st", "n", "to", "cbad", "rel", "end")
     ] + [say((f"agni test {n}: clock stopped, reset held; the clock starts in {off_wait} game ticks", "gray"))] + step("fr_on", off_wait)
     fns[f"{base}/fr_on"] = lever_cmds(d, run, 1) + step("fr_seek", 1)
@@ -611,7 +621,7 @@ def gen_free(d, fns, fq, base, reads, actual_line):
         f"execute if score #end {OBJ} matches 0 run function {fq}/fr_cont",
     ]
     fns[f"{base}/fr_cont"] = step("fr_e", 2 * p - 2 * h - 2)
-    fns[f"{base}/fr_rel"] = lever_cmds(d, rst, 1) + [
+    fns[f"{base}/fr_rel"] = lever_cmds(d, rst, d.release) + [
         f"scoreboard players set #rel {OBJ} 1",
         say((f"agni test {n}: reset released in cycle 3; the display should show {', '.join(d.state_text(i) for i in range(1, nv + 1))}", "gray")),
     ]

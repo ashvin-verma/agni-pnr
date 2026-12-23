@@ -430,6 +430,8 @@ def main():
            and lines[-1] == f"agni test {other}: PASS {by[other]['vectors']}/{by[other]['vectors']}" and not clean(g), lines[-1])
     g.world.close()
 
+    for tag in ("quick", "wrongbit", "short"):  # the variant packs: megabytes of functions, made again in seconds
+        shutil.rmtree(os.path.join(a.out, f"pack_{tag}"), ignore_errors=True)
     json.dump({"rows": [{"name": n, "ok": ok, "detail": d} for n, ok, d in ck.rows], "models": summary,
                "seconds": round(time.time() - t_start, 1)}, open(os.path.join(a.out, "check.json"), "w"), indent=1)
     print(f"{len(ck.rows) - ck.failed} of {len(ck.rows)} checks ok, {time.time() - t_start:.0f} s -> {a.out}/check.log")

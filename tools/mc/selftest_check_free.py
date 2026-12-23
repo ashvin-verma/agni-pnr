@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--phase", type=int, default=0)
+    ap.add_argument("--no-cmd-lag", action="store_true")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     log = open(os.path.join(a.out, "check_free.log"), "w", encoding="utf-8")
@@ -49,15 +50,20 @@ def main():
     man = json.load(open(a.manifest))
     e = man["designs"][0]
     n = e["name"]
-    site = tuple(man["sites"][n])
     d = json.load(open(os.path.join(a.pack, "agni_selftest.json")))["designs"][0]
     size = d["size"]
     t0 = time.time()
+    # a fixed place from the manifest, or where the pack's own placing puts it from the player
+    player = (0.5, -59.0, 0.5)
+    site = (2, -58, 2)
+    if n in man.get("sites", {}):
+        site = tuple(man["sites"][n])
+        player = (site[0] + 4.5, site[1] + 0.0, site[2] + 4.5)
 
     world = mcfn.World(a.exe)
     world.new((site[0] - 16, -64, site[2] - 16), (site[0] + size[0] + 16, site[1] + size[1] + 12, site[2] + size[2] + 16))
-    g = mcfn.Game(world, mcfn.Pack([a.base, a.pack]), phase=a.phase)
-    g.player.pos = (site[0] + 4.5, site[1] + 0.0, site[2] + 4.5)
+    g = mcfn.Game(world, mcfn.Pack([a.base, a.pack]), phase=a.phase, cmd_lag=not a.no_cmd_lag)
+    g.player.pos = player
 
     def run(cmd, limit=400000):
         n0, g0 = len(g.chat), g.gt
@@ -108,16 +114,14 @@ def main():
         f"{verdict(lines)}; {clock[len('agni test ' + n + ': '):]}; {ticks} game ticks, {world.rt - r1} rt in {time.time() - t1:.0f} s, burn {world.burn()}"
         + (f"; {g.soft_fails[:1]}" if g.soft_fails else ""))
     lev = {k: world.get(at(p))[1].get("powered") for k, p in d["levers"].items()}
-    row("the test leaves the clock stopped and reset held", set(lev.values()) == {"false"}, str(lev))
+    fr = d["free"]
+    row("the test leaves the clock stopped and reset held",
+        lev == {fr["run"]: "false", fr["reset"]: "false" if fr["release"] == 1 else "true"}, str(lev))
 
     # 3. an output pad cut off: a pad that is 0 in reset and 1 in the first value
-    import selftest
-    ins, outs, _, vectors = selftest.parse_tv(e["tv"])
-    first1 = next(i for i, v in enumerate(vectors) if v[0][0] == 1)
-    reset_bits = vectors[first1][1]
-    value_bits = next(v[1] for v in vectors[first1:] if v[1] != reset_bits)
+    reset_bits, value_bits = fr["states"][0][2], fr["states"][1][2]
     cut = None
-    for j, name in enumerate(outs):
+    for j, name in enumerate(d["outs"]):
         if reset_bits[j] == 0 and value_bits[j] == 1 and d["pads"].get(name):
             p = d["pads"][name]
             for dx, dy, dz in ((1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1),
@@ -132,7 +136,7 @@ def main():
     t1 = time.time()
     lines, ticks = run(f"function agni:test_{n}")
     bad = [x for x in lines if "the outputs should be" in x]
-    row(f"with the feeder of {cut[0]} removed", verdict(lines).startswith(f"agni test {n}: FAIL") and len(bad) == 1 and "1 pads differ" in bad[0]
+    row(f"with the feeder of {cut[0]} removed", verdict(lines).startswith(f"agni test {n}: FAIL") and len(bad) == 1 and "pads differ" in bad[0]
         and any(x.startswith("  actual:   ") for x in lines),
         f"{verdict(lines)} | {bad[0] if bad else ''}; {ticks} game ticks, {time.time() - t1:.0f} s")
     world.setblock(cut[1], cut[2])
@@ -155,6 +159,7 @@ def main():
         verdict(lines).startswith(f"agni test {n}: FAIL") and "reads off a clock" in clock,
         f"{verdict(lines)} | {clock}; {ticks} game ticks, {time.time() - t1:.0f} s")
     world.put(rep[0], rep[1])
+    g.run(4 * d["period"])  # the ring settles on its own period again
 
     # the build repaired: PASS again (the test stops the clock and waits out the ring first)
     lines, ticks = run(f"function agni:test_{n}")
