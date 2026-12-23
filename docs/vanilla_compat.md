@@ -490,7 +490,7 @@ Neither build may ship. The filters of the second treated the torches the window
 torch burns elsewhere. Two checks of the measurement on l4a: kept to the sign-off's own 200 cycles the
 replay gives the sign-off's figures exactly (1,016,589 turn-offs; 27 torches at 7, 270 at 6, 411 at
 5), and the interpreted engine over rt 875,000-876,800 sees the same eight turn-offs of the same
-torch at the same ticks. (The burnout of l4a_m7 has been seen by the log only.) So a `window`
+torch at the same ticks (and those of l4a_m7 over rt 1,180,600-1,182,400). So a `window`
 verdict covers the cycles it measured and no others, and the workload estimate is no safe guide to
 where a torch burns.
 

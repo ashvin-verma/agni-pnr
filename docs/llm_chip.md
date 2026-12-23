@@ -408,7 +408,7 @@ levers of the sign-off run:
 | `l4a`, the published one | 544 rt | 7 | **8: one torch burns out** | 1 / 192 / 384 / 394 | rt 875,685 to 875,715, cycle 1,609, torch at schematic (506, 25, 939) |
 | `l4a_m7`: the same route, 33 glitch filters on the torches the windows showed at 7 | 557 rt | 6 | **8: one torch burns out** | 1 / 135 / 400 / 401 | rt 1,181,282 to 1,181,312, cycle 2,120, torch at (466, 25, 1225) |
 
-The interpreted engine sees the same burnout in `l4a` at the same ticks. The two torches are not the
+The interpreted engine, run around both places, sees the same two burnouts at the same ticks. The two torches are not the
 same one: filtering the torches the windows showed did not reach the one that burns. Neither build
 is fit for a vanilla world. The chip is being signed off again on the same placement with every
 cycle measured; its result replaces this line.
