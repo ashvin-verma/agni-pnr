@@ -1158,4 +1158,9 @@ chain of repeater latches per bit, one stage per word, moved one place per advan
   512 x 64 runs 270,978 ticks, at most 4,050 in one game tick (static = measured). `macros.shift_ticks`
   bounds the pick; a rail repeater at every stage is what spreads the wave. Never let two loops
   advance in one clock without adding their peaks.
+- **In a chip** (8.8, 8.9): two loops of 512 x 64 at `place.layers: 4` pass the full bar at 200 rt
+  (`farm/designs/shiftbig.yaml`, 7 min); a body of more than 4 layers, which is what the pick gives from
+  128 x 32 up, always lies under the stack and its footprint sets the die (about 3,100 blocks^2 per kbit);
+  `macros.shift_layers: 4` lets it go inside for 1.6 to 2.0 times the footprint. The clock high time
+  comes from hold at the D pins; `signoff.hold_pad` covers macro pins (not run on a loop design).
 - **Geometry change = bump `shift::GEOMETRY_VERSION`** (the timing cache is keyed by it).
