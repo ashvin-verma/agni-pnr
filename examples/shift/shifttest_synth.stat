@@ -1,0 +1,24 @@
+
+9. Printing statistics.
+
+=== shifttest ===
+
+        +----------Local Count, excluding submodules.
+        | 
+      216 wires
+      300 wire bits
+       22 public wires
+      106 public wire bits
+        8 ports
+       22 port bits
+      217 cells
+       51   $_AND_
+       19   $_DFF_P_
+       41   $_MUX_
+       56   $_NAND_
+       13   $_NOR_
+        8   $_NOT_
+       10   $_OR_
+       15   $_XOR_
+        4   agni_shift
+

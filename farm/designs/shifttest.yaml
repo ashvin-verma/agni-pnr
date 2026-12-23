@@ -1,0 +1,13 @@
+# Shift loop test design: a bank of four 16 x 8 shift loops written, scanned with stops, rewound
+# and rewritten, every word checked; clocked vectors, full-pin lockstep with the contents check
+# (docs/ram_macro.md section 8)
+design:
+  top: shifttest
+  netlist: examples/shift/shifttest_synth.json
+synthesis:
+  memories: {shift: macro}
+test:
+  kind: vectors
+  vectors: examples/shift/shifttest.tv
+signoff:
+  drc: on  # the deck is automatic only for large designs

@@ -7,6 +7,7 @@ pub mod comparator;
 pub mod mem;
 pub mod rom;
 pub mod ram;
+pub mod shift;
 pub mod macro_sta;
 #[cfg(test)]
 mod mem_tests;
@@ -15,7 +16,19 @@ mod rom_tests;
 #[cfg(test)]
 mod ram_tests;
 #[cfg(test)]
+mod shift_tests;
+#[cfg(test)]
 mod primitives_tests;
+
+/// Cell type prefixes of the generated hard macros.
+pub const SHIFT_PREFIX: &str = "$__AGNI_SHIFT_";
+const MACRO_PREFIXES: [&str; 4] = ["$__AGNI_RF_", "$__AGNI_ROM_", "$__AGNI_RAM_", SHIFT_PREFIX];
+
+/// Flop or generated macro: the outputs are registers. By name only, for code
+/// that has no library at hand (`CellLibrary::is_seq` otherwise).
+pub fn is_seq_type(t: &str) -> bool {
+    t.contains("DFF") || MACRO_PREFIXES.iter().any(|p| t.starts_with(p))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
@@ -179,6 +192,13 @@ impl CellLibrary {
             }
             lib.use_dff_fall();
         }
+        // and for shift loops (D is held while the clock crosses the word)
+        if nl.cells.iter().any(|c| c.cell_type.starts_with(SHIFT_PREFIX)) && !lib.dff_fall {
+            if matches!(dff, DffMode::Classic | DffMode::Pulse) {
+                panic!("shift loop macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
+            }
+            lib.use_dff_fall();
+        }
         for c in &nl.cells {
             if c.cell_type.starts_with("$__AGNI_RF_") && !lib.cells.contains_key(&c.cell_type) {
                 lib.add_regfile(&c.cell_type);
@@ -190,6 +210,31 @@ impl CellLibrary {
             if c.cell_type.starts_with("$__AGNI_RAM_") && !lib.cells.contains_key(&c.cell_type) {
                 lib.add_ram(&c.cell_type);
             }
+            if c.cell_type.starts_with(SHIFT_PREFIX) && !lib.cells.contains_key(&c.cell_type) {
+                lib.add_shift(&c.cell_type);
+            }
+        }
+        // per shape: the static bound of one loop's scheduled ticks (sign-off
+        // counts the design's own, VAN.TICK.1)
+        let loops: serde_json::Map<String, serde_json::Value> = lib
+            .macros
+            .iter()
+            .filter_map(|(t, m)| match &m.kind {
+                mem::MacroKind::Shift(meta) => {
+                    let spec = shift::ShiftSpec::new(meta.bits as i32, meta.len as i32, meta.layers as i32, meta.seg as i32);
+                    Some((
+                        t.clone(),
+                        serde_json::json!({
+                            "layers": meta.layers, "seg": meta.seg, "ticks_peak": meta.timing.as_ref().map(|s| s.peak),
+                            "ticks_per_advance": shift::activity(&spec).total(),
+                        }),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        if !loops.is_empty() {
+            crate::run::metric("shift_loops", loops);
         }
         lib
     }
@@ -264,6 +309,45 @@ impl CellLibrary {
         );
     }
 
+    /// Generate a shift loop macro (`shift::shift`), on the macro tier like
+    /// the RAM. Timing: static analysis of its blocks plus a redpiler spot
+    /// check, cached by shape (`shift::timed`).
+    fn add_shift(&mut self, t: &str) {
+        let (len, bits) = shift::parse_name(t).unwrap_or_else(|| panic!("bad shift loop macro name {}", t));
+        if mem::macro_tier() == 0 {
+            panic!("{}: shift loops are tier-only (macros.placement: edge is not supported)", t);
+        }
+        let spec = shift::configured(bits, len);
+        let (mut def, mut meta, st) = shift::timed(&spec).unwrap_or_else(|e| panic!("{}: shift loop timing failed: {:#}", t, e));
+        assert_eq!(def.name, t);
+        let timing = st.flow();
+        def.delay_ticks = timing.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        let keepout = mem::logic_keepout(&def);
+        let act = shift::activity(&spec);
+        log::info!(
+            "macro {}: shift loop of {} words x {} bits in {} layers, a rail repeater every {} stages, {}x{}x{} blocks ({} placed, {:.1} per bit), access {} rt after the fall, D setup {} / hold {} rt, ADV setup {} / hold {} rt, high >= {} rt, body {} below the logic, keep-out {:?}",
+            t, len, bits, spec.layers, spec.seg, def.width, def.height, def.depth, def.blocks.len(),
+            def.blocks.len() as f64 / (len as f64 * bits as f64), timing.access, st.rf.setup, st.rf.hold, st.adv.0, st.adv.1,
+            timing.min_high, shift::body_depth(spec.layers), keepout
+        );
+        log::info!(
+            "macro {}: an advancing clock runs at most {} scheduled ticks in one game tick, {} in all (static; Java Edition runs 65,536 per game tick in the whole world)",
+            t, st.peak, act.total()
+        );
+        meta.timing = Some(st);
+        self.cells.insert(t.to_string(), def);
+        self.macros.insert(
+            t.to_string(),
+            mem::MacroInfo { timing, kind: mem::MacroKind::Shift(std::sync::Arc::new(meta)), tier: shift::body_depth(spec.layers), keepout },
+        );
+    }
+
     /// Generate a register-file macro. Panics on a shape without an MCHPRS
     /// timing proof (only reachable with AGNI_MEM_MACRO=1).
     fn add_regfile(&mut self, t: &str) {
@@ -308,6 +392,21 @@ impl CellLibrary {
     pub fn capture_pins(&self, t: &str) -> Option<Vec<(String, i32, i32)>> {
         if let Some(m) = self.macros.get(t) {
             let d = self.cells.get(t)?;
+            // a shift loop's ADV is needed earlier and held shorter than its D
+            let adv = match &m.kind {
+                mem::MacroKind::Shift(meta) => meta.timing.as_ref().map(|s| (s.adv, (s.rf.setup, s.rf.hold))),
+                _ => None,
+            };
+            if let Some((adv, data)) = adv {
+                let of = |n: &str| if n == "ADV" { adv } else { data };
+                return Some(
+                    d.ports
+                        .iter()
+                        .filter(|p| p.direction == PortDirection::Input && p.name != "C")
+                        .map(|p| (p.name.clone(), of(&p.name).0, of(&p.name).1))
+                        .collect(),
+                );
+            }
             return Some(
                 d.ports
                     .iter()
@@ -391,7 +490,9 @@ impl CellLibrary {
             return Ok(());
         }
         let list: Vec<String> = missing.iter().map(|(t, n)| format!("{} x{}", t, n)).collect();
-        let hint = if missing.contains_key("$mem_v2") {
+        let hint = if missing.keys().any(|t| shift::is_module(t)) {
+            "; the shift loop module agni_shift needs synthesis.memories.shift: macro (or read examples/shift/agni_shift.v in synthesis to build it from flops)"
+        } else if missing.contains_key("$mem_v2") {
             "; a $mem_v2 register file needs synthesis.memories.regfile: macro (was AGNI_MEM_MACRO=1), any other memory with one write port synthesis.memories.ram: macro, or synthesize memories to flops"
         } else {
             ""
