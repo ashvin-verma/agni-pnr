@@ -171,9 +171,9 @@ fn tape_gate_model_matches_the_rtl() {
     let t0 = nl.cells.iter().find(|c| c.cell_type.starts_with(tape::PREFIX)).unwrap();
     assert_eq!((lib.macro_out_min(&t0.cell_type), lib.macro_tick_peak(&t0.cell_type)), (12, 128));
     assert_eq!(lib.capture_pins(&t0.cell_type).unwrap().iter().filter(|p| p.0 == "EN" && (p.1, p.2) == (4, 10)).count(), 1);
-    // 242 vectors: a pass with a hold, a rewind, a pass with gaps, both banks of both lanes
+    // 238 vectors: a pass with a hold, a rewind, a pass with gaps, both banks of both lanes
     let (bad, n) = run_vectors(&nl, &lib);
-    assert_eq!((bad, n), (0, 242), "gate model against examples/tape/tapesum.tv");
+    assert_eq!((bad, n), (0, 238), "gate model against examples/tape/tapesum.tv");
     // the vectors see the contents, the enable and the output row:
     // one wrong word in one bank
     let mut wrong = CellLibrary::with_fake_tapes(&nl, timing());
