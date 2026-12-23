@@ -1,5 +1,5 @@
 // Weight tape: a read-only store that is read in address order
-// (docs/dense_rom.md, section 7). A pointer in ordinary cells, LANES lanes
+// (docs/dense_rom.md, section 12). A pointer in ordinary cells, LANES lanes
 // of tape banks (module agni_tape_bank below: the macro, a black box for
 // synthesis) and, with more than one bank per lane, the mux that picks the
 // bank read.
@@ -147,7 +147,7 @@ module agni_tape #(
 `endif
 endmodule
 
-// Tape bank: the macro of the weight tape (docs/dense_rom.md, section 7;
+// Tape bank: the macro of the weight tape (docs/dense_rom.md, section 12;
 // generator src/celllib/bank.rs). This file is the behavioural model of
 // exactly that macro. Under synthesis (Yosys defines SYNTHESIS) the module
 // is a black box: agni-pnr builds the macro from WIDTH, DEPTH, LATENCY and

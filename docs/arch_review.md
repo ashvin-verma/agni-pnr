@@ -931,7 +931,7 @@ draft], and what three model sizes cost:
 | store | blocks³ per bit | 1M int8 weights | 5.09M ternary weights | 5.09M int8 weights (CraftGPT's count) | static? | events per rt at 1M int8 weights |
 |---|---|---|---|---|---|---|
 | ROM R1 (today) | about 57 [M: 858 x 1083 x 4 for 1024 x 64 on pico_lm; 18-36 is placed blocks per bit] | about 456M | about 580M | about 2.3G | yes | 0 when idle |
-| wave ROM (`docs/dense_rom.md`) | 9.85 [E: generator geometry, 197 x 12 x 273 for 1024 x 64 in 4 planes; 6.0 in the array; not yet run in MCHPRS] | about 79M | about 100M | about 401M | yes | 0 when idle; about 620 per rt during a read of one 1024 x 64 macro [E] |
+| wave ROM (`docs/dense_rom.md`) | 9.85 [M: 197 x 12 x 273 for 1024 x 64 in 4 planes; 6.0 in the array]; as the tape bank, 32 bits x 3,584 words read in order, 10.13, or 11.1 as a chip pays it [M] | about 79M | about 100M | about 401M | yes | 0 when idle; about 620 per rt during a read of one 1024 x 64 macro [E] |
 | container analog ROM [E] | about 5 | about 40M | about 51M | about 204M | yes; free in redpiler | 0 |
 | repeater delay line | 4 | 32M | 41M | 163M | no | about 4M [E] |
 | comparator delay line | 1 | 8M | 10M | 41M | no | about 2M [E] |

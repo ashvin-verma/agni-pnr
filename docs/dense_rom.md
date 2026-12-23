@@ -17,7 +17,8 @@ bit" is always bounding volume divided by stored bits, never placed blocks.
 
 ## 0. Bottom line
 
-**Status: @STATUS@** Section 5 has the
+**Status: the wave ROM cell and the tape bank are proven in MCHPRS on both engines, the 64 kbit
+ROM macro on redpiler, and the tape bank is signed off inside routed designs.** Section 5 has the
 measurements of the ROM, section 12 those of the tape bank.
 
 - **The target is reachable with static, digital, palette-only storage.** The wave ROM cell
@@ -429,7 +430,11 @@ The 40 % zero weights save events (a 0 sends nothing down the bus), not volume.
 
 ### 7.3 Moving the data instead of the select: the shift loop
 
-A candidate from the RAM-macro work (`D:/agni-wt/ram-macro/docs/ram_macro.md` section 8, an
+**Built since** (`docs/ram_macro.md` section 8, for the key/value cache): 29.9 blocks³ per bit at
+512 x 64 and 270,978 scheduled ticks per advance, against 10.13 and 18,041 per read for the tape
+bank. The comparison below was made with estimates; its verdict stands.
+
+A candidate from the RAM-macro work (`docs/ram_macro.md` section 8, at the time an
 estimate by hand, not built): one chain per bit of the word, one stage per word, shifted one
 place per clock. The stage is the library flop's master and slave repeaters, with the two lock
 lines shared along the chain as rails. Its figures [E, theirs]: 16 blocks³ per bit in the
@@ -740,10 +745,11 @@ again; then the last plane border and the last word.
 
 | run | engine | contents | clocks | wrong |
 |---|---|---|---|---|
-| 9 small shapes (1 to 7 planes, 1 to 4 stacks, both slot counts, both latencies, early) | redpiler | 7 each: random, ternary, ones, zeros, a lone 1, a lone 0, checkerboard | 97-446 each | 0 |
-| the first 3 of them, and 3 on the tier | interpreted | the busiest | 97-256 each | 0 |
+| 9 small shapes (1 to 7 planes, 1 to 4 stacks, both slot counts, both latencies, early) | redpiler | 7 each: random, ternary, ones, zeros, a lone 1, a lone 0, checkerboard | 97-448 each | 0 |
+| the same 9 shapes | interpreted | the same 7 each | 97-448 each | 0 |
+| 3 small shapes on the tier (late, early, LATENCY 1) | both | random | 256 each | 0 |
 | **3,584 x 32** | redpiler | random; ternary | 4,288 each | 0 |
-| **3,584 x 32** | interpreted | random | @DEFI@ |
+| **3,584 x 32** | interpreted | random | the run in progress when this was written |   |
 | 3,584 x 32 early | redpiler | random | 4,288 | 0 |
 | 1,792 x 32 early | redpiler | random | 2,240 | 0 |
 | 1,792 x 32, LATENCY 1 | redpiler and interpreted | random | 2,176 each | 0 |
@@ -781,7 +787,25 @@ setting off is an error that names it.
 
 **Routed designs** (gpl, full sign-off):
 
-@ROUTED@
+| design | row | seed | cells, banks | die | period (raw) | set by | clocks | most ticks in one game tick |
+|---|---|---|---|---|---|---|---|---|
+| `tapesum`: 2 lanes x 4 bits x 96 words in banks of 64 and 32, bank mux, checksum | late | 1, 2 | 128 + 4 | 272 x 272, 288 x 272 | **142, 142** (129) | the tape's inner path | 238 | 62 |
+| `tape32`: one full default bank, 32-bit signature | late | 1, 2 | 202 + 1 | 224 x 752 | **178, 178** (161) | the design's own paths (tape 139) | 3,721 | 366, 367 |
+| the same | early | 1 | 202 + 1 | 224 x 752 | **196** (178) | the tape's inner path | 3,721 | 361 |
+
+All of them: 0 failed nets, 0 HARD, 0 router and 0 hold violations, 0 wrong state bits at speed, 0 of
+all cycles different in the every-pin run (first rows included), 0 burnouts over every cycle, LVS PASS,
+CHECK PASS. `tapesum` runs over its 96 words with a hold, a rewind and a second pass with gaps; `tape32`
+over all 3,584 words with a hold of 12 clocks, a rewind and the first 100 words again. Logs:
+`D:/agni-ops/dense-rom/runs/f_*.log`.
+
+**Engine check** (`diag.burn_compare`, the first macro of wave cells to go through it): redpiler and the
+interpreted engine agree on every torch turn-off of the 200 cycles compared (18,635 on `tapesum`,
+27,398 on `tape32`) and on the number of scheduled ticks of the whole run (812,225 and 84,010,177).
+
+`tape32` sets `flow.large_nets: 200`: with 237 nets on a die 750 rows deep the small-design router, which
+has no sink repair, leaves a net open. A single macro that would not fit the die even after its eight
+growth steps now raises the die to its own size (`placer::effective_area`); before, this was an error.
 
 Refusals and faults, on `tapesum` (logs in `D:/agni-ops/dense-rom/runs`):
 
@@ -812,7 +836,7 @@ Default banks, volume as a chip pays it (11.1 per bit of a full bank).
 - The most in one game tick is 400 per bank measured, 1,759 by the static bound. The game allows
   65,536 in the whole world: by the bound that is 37 banks read in the same clock, by the
   measurement 160. A chip with 16 lanes is at 6,400 (28,000 by the bound).
-- Simulation: 8 ms per bank read on redpiler (the proof of a whole bank, 4,288 clocks, takes 34 s). The
+- Simulation: 8 ms per bank read on redpiler (the proof of a whole bank, 4,288 clocks, takes 23-34 s). The
   store of a 2 Mbit pass is some minutes of simulation on one core, which is more than section 7
   expected of T2 ("seconds").
 - 2 Mbit as 16 lanes is one default bank per lane (1.84 Mbit) or a second, short bank behind each.
@@ -824,7 +848,7 @@ Default banks, volume as a chip pays it (11.1 per bit of a full bank).
 - A head shorter than 95 rows. It uses 4 of the body's 16 levels.
 - Two or more bodies on top of each other under one die.
 - The proof at library build is one bank after the other: a design with many distinct banks spends
-  34 s per default bank the first time.
+  23-34 s per default bank the first time.
 - Nothing here was run in the real game.
 
 ## Sources
