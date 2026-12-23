@@ -23,6 +23,8 @@ pub struct PostPnrSim {
     pub(super) dffs: Vec<Dff>,
     /// register-file macros (`$__AGNI_RF_*`): write-first 1W2R memories
     pub(super) mems: Vec<Mem>,
+    /// tape bank macros (`$__AGNI_TAPE_*`)
+    pub(super) tapes: Vec<Tape>,
     pub(super) net_index: HashMap<NetId, usize>,
     pub(super) input_ports: HashMap<String, usize>,
     pub(super) output_ports: HashMap<String, usize>,
@@ -84,6 +86,25 @@ pub(super) struct Mem {
     pub(super) reads: Vec<(Vec<usize>, Vec<usize>)>,
     pub(super) data: Vec<u64>,
     pub(super) shift: bool,
+    last_c: bool,
+}
+
+/// Tape bank macro at gate level (`celllib::bank`): on C's rise the output
+/// row takes the first row's word (LATENCY 2) and the first row takes the
+/// addressed word if EN is high (an address past the last word reads 0),
+/// else it holds. D shows the output row, with LATENCY 1 the first row.
+/// Both rows power up at 0.
+pub(super) struct Tape {
+    pub(super) cell: u32,
+    pub(super) c: usize,
+    pub(super) en: usize,
+    pub(super) addr: Vec<usize>,
+    pub(super) d: Vec<usize>,
+    pub(super) data: std::sync::Arc<crate::celllib::bank::BankMeta>,
+    pub(super) latency: i32,
+    /// the first row and the output row
+    pub(super) row1: u64,
+    pub(super) row2: u64,
     last_c: bool,
 }
 
@@ -169,6 +190,7 @@ impl PostPnrSim {
         let mut comb_unordered = Vec::new();
         let mut dffs = Vec::new();
         let mut mems = Vec::new();
+        let mut tapes = Vec::new();
 
         for cell in &netlist.cells {
             if cell.cell_type == "$_PROBE_" {
@@ -230,6 +252,20 @@ impl PostPnrSim {
                             reads: vec![(bus("A", ab)?, bus("D", meta.bits)?)],
                             data: meta.data.clone(),
                             shift: false,
+                            last_c: false,
+                        });
+                    }
+                    crate::celllib::mem::MacroKind::Tape(meta, _) => {
+                        tapes.push(Tape {
+                            cell: cell.id,
+                            c: pin("C".into())?,
+                            en: pin("EN".into())?,
+                            addr: bus("A", meta.spec.abits() as usize)?,
+                            d: bus("D", meta.spec.bits as usize)?,
+                            data: meta.clone(),
+                            latency: meta.spec.latency,
+                            row1: 0,
+                            row2: 0,
                             last_c: false,
                         });
                     }
@@ -395,6 +431,7 @@ impl PostPnrSim {
             comb,
             dffs,
             mems,
+            tapes,
             net_index,
             input_ports,
             output_ports,
@@ -407,6 +444,9 @@ impl PostPnrSim {
         }
         for i in 0..sim.mems.len() {
             sim.mems[i].last_c = sim.read_net(sim.mems[i].c);
+        }
+        for i in 0..sim.tapes.len() {
+            sim.tapes[i].last_c = sim.read_net(sim.tapes[i].c);
         }
         Ok(sim)
     }
@@ -496,6 +536,30 @@ impl PostPnrSim {
                 }
                 self.mems[mi].last_c = c_now;
             }
+            for ti in 0..self.tapes.len() {
+                let rd = |d: usize| self.values[d] && self.delivered_ok[d];
+                let t = &self.tapes[ti];
+                let c_now = rd(t.c);
+                if c_now && !t.last_c {
+                    let read = rd(t.en).then(|| {
+                        let a = t.addr.iter().enumerate().fold(0usize, |a, (i, &d)| a | (rd(d) as usize) << i);
+                        t.data.data.get(a).copied().unwrap_or(0)
+                    });
+                    let t = &mut self.tapes[ti];
+                    t.row2 = t.row1;
+                    if let Some(w) = read {
+                        t.row1 = w;
+                    }
+                    let out = if t.latency >= 2 { t.row2 } else { t.row1 };
+                    for (i, &d) in t.d.iter().enumerate() {
+                        let v = out >> i & 1 == 1;
+                        if self.values[d] != v {
+                            captures.push((d, v));
+                        }
+                    }
+                }
+                self.tapes[ti].last_c = c_now;
+            }
             if captures.is_empty() {
                 return;
             }
@@ -529,6 +593,11 @@ impl PostPnrSim {
         self.set_input(clock, false);
         self.propagate();
         Ok(())
+    }
+
+    /// Both rows of every tape bank: (cell id, first row, output row).
+    pub fn tape_rows(&self) -> Vec<(u32, u64, u64)> {
+        self.tapes.iter().map(|t| (t.cell, t.row1, t.row2)).collect()
     }
 
     /// Contents of every writable macro (not ROMs): (cell id, words; a shift

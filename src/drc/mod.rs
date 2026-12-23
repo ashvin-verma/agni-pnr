@@ -112,7 +112,7 @@ pub const RULES: &[RuleInfo] = &[
     rule!("DRC.OWN.2", Drc, Hard, "input-port pad not owned by its net's wire (sim-mc swaps every pad for a lever)"),
     rule!("DRC.VIA.1", Drc, Hard, "path step is not a unit horizontal move with |dy|<=1"),
     rule!("DRC.HR.1", Drc, Hard, "staircase head (cell above the lower step) is solid or a wire"),
-    rule!("DRC.SUP.1", Drc, Hard, "wire/repeater/torch/lever without a solid block below (vanilla pops it; MCHPRS ignores)"),
+    rule!("DRC.SUP.1", Drc, Hard, "wire/repeater/torch/lever without a solid block below (vanilla pops it; MCHPRS ignores); dust may also lie on glass"),
     rule!("ERC.DRV.1", Erc, Hard, "first hop off an input lever climbs a staircase (a lever cannot power an up-diagonal)"),
     rule!("DRC.REP.1", Drc, Practice, "repeater input/output are not same-y same-net conductors"),
     rule!("DRC.SP.1", Drc, Practice, "foreign routed conductor cardinally adjacent at the same level"),
@@ -1219,8 +1219,12 @@ fn check_paths(lay: &Layout, rep: &mut Report) {
 fn check_support(lay: &Layout, elems: &[Pos3], rep: &mut Report) {
     for &p in elems {
         let b = lay.blk(p);
+        // dust may lie on glass, the one transparent block of `VANILLA_PALETTE`
+        // (Minecraft Wiki, Redstone Dust): the one-way ladders of the tape bank
+        // and the wave ROM. `wire_neighbors` models what it does to conduction
+        let on_glass = b == Blk::Wire && lay.blk(down(p)) == Blk::Transparent;
         // levers are harness objects (sim-mc swaps them onto port pads)
-        if b.needs_support() && b != Blk::Lever && !lay.solid(down(p)) {
+        if b.needs_support() && b != Blk::Lever && !lay.solid(down(p)) && !on_glass {
             rep.add("DRC.SUP.1", p, || {
                 format!("{:?} ({}) rests on {:?}", b, fmt_key(lay.key(p)), lay.blk(down(p)))
             });

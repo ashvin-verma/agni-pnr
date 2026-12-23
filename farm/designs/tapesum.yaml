@@ -1,0 +1,12 @@
+# Weight tape, smallest design: two lanes of 4 bits, 96 words in banks of 64 (four tape bank
+# macros and the bank mux), a checksum over a full pass, a hold and a rewind (docs/dense_rom.md)
+design:
+  top: tapesum
+  netlist: examples/tape/tapesum_synth.json
+synthesis:
+  memories: {tape: macro}
+test:
+  kind: vectors
+  vectors: examples/tape/tapesum.tv
+signoff:
+  drc: on  # the deck is automatic only for large designs

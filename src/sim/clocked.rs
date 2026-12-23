@@ -833,6 +833,12 @@ pub struct StaReport {
     /// longest register-file macro access after the fall (the clock low
     /// time must cover it even for unread outputs); 0 without macros
     pub macro_access: i32,
+    /// longest inner register-to-register path of a macro, raw: a tape bank
+    /// with an output row takes the word one fall of C launched at the next
+    /// fall (`celllib::bank::BankTiming::period_floor`). A path of the
+    /// design like `reg2reg`: it is part of the raw period and gets the same
+    /// margin. 0 without such macros
+    pub macro_floor: i32,
     /// pulsed-latch flops (`AGNI_DFF=pulse`): flops launch on the rise and
     /// only macro outputs launch `launch` rt later, on the fall. The three
     /// fields above that start with reg2reg/clk2out/settle then cover the
@@ -855,7 +861,32 @@ impl StaReport {
     /// pulse generator).
     fn pulse_floor(&self) -> i32 {
         let p = if self.pulse { 2 * crate::celllib::seq::PULSE_MIN_HALF } else { 0 };
-        p.max(if self.launch > 0 { self.launch as i32 + MIN_LOW.max(self.macro_access) } else { 0 })
+        p.max(if self.launch > 0 { self.launch as i32 + MIN_LOW.max(self.macro_access) } else { 0 }).max(self.macro_floor)
+    }
+    /// For the CLOCK line's list of paths: the macros' inner path, and
+    /// whether it is what sets the raw period `raw`. Empty without one.
+    pub fn macro_floor_note(&self, raw: u32) -> String {
+        if self.macro_floor <= 0 {
+            return String::new();
+        }
+        format!(
+            ", tape first row to output row {}{}",
+            self.macro_floor,
+            if raw as i32 <= self.macro_floor { " = the raw period (the tape sets the clock)" } else { "" }
+        )
+    }
+    /// Sign-off rule for a run at `period`: it must cover the macros' inner
+    /// path with the margin every path gets (true by construction when the
+    /// period is raw STA x margin; a period given by hand can be below).
+    pub fn check_macro_floor(&self, period: u32, margin: f64) -> anyhow::Result<()> {
+        let need = (self.macro_floor as f64 * margin).ceil() as u32;
+        if self.macro_floor > 0 && period < need {
+            anyhow::bail!(
+                "SIGN-OFF FAIL: period {} rt is below the tape bank's inner path (first row to output row): {} rt raw x margin {} = {} rt",
+                period, self.macro_floor, margin, need
+            );
+        }
+        Ok(())
     }
     /// One line for pulsed-latch runs (after `launch` is set), else None.
     pub fn pulse_line(&self) -> Option<String> {
@@ -1121,6 +1152,7 @@ pub fn sta(
         flops: clk_arr.len(),
         launch: 0,
         macro_access: lib.macros.values().map(|m| m.timing.access).max().unwrap_or(0),
+        macro_floor: lib.macro_period_floor(),
         pulse: lib.dff_pulse,
         reg2reg_mac: NEG,
         clk2out_mac: NEG,
@@ -1162,6 +1194,12 @@ pub fn sta(
             continue;
         }
         let ca = clk_arr.get(&c.id).copied().unwrap_or(0);
+        // the every-pin run also reads a tape bank's first row, which is final
+        // only just before the output row takes it: not a path of the published
+        // period (`macro_floor` is), but of the settled one
+        if let Some(t) = lib.macros.get(&c.cell_type).and_then(|m| m.tape()) {
+            r.settle = r.settle.max(ca + t.row1_ready);
+        }
         for (port, setup, _) in lib.capture_pins(&c.cell_type).unwrap_or_default() {
             let Some(inet) = c.connections.get(&port).and_then(|v| v.first()) else { continue };
             let d = drv(&mut cx, *inet, wd, pn);

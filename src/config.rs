@@ -93,6 +93,11 @@ section!(Memories {
     /// read port to a generated 1R1W RAM macro (docs/ram_macro.md); a
     /// register-file shape still goes to `regfile` when that is on
     ram: RegfileMap = RegfileMap::None,
+    /// the banks of a weight tape (`agni_tape_bank`, a black box of the netlist;
+    /// examples/tape/agni_tape.v): `macro` lowers each to the generated tape
+    /// bank with the contents of its image file (docs/dense_rom.md section 7);
+    /// `none` leaves them unmapped, which is an error
+    tape: RegfileMap = RegfileMap::None,
     /// the module `agni_shift` (examples/shift/agni_shift.v, a store read and
     /// written in a fixed order), kept as a black box by synthesis: `macro`
     /// lowers every instance to a generated shift loop macro
@@ -229,6 +234,21 @@ section!(Macros {
     /// ROM words per row (log2) for every ROM, clamped to the shape; 0 = the
     /// 1-D layout; auto = the lowest estimated access (`rom::pick_mux`). AGNI_ROM_MUX
     rom_mux: Option<i32> = None,
+    /// wave ROM (docs/dense_rom.md): every ROM it fits (up to 64 bits wide, 4 or more
+    /// words per plane) is built as a wave ROM with this many planes (1, 2 or 4): 6
+    /// blocks³ per bit in the array instead of 48, access 3 rt per word of a plane.
+    /// unset = the classic ROM
+    rom_wave: Option<i32> = None,
+    /// tape banks (docs/dense_rom.md): words per plane of one stack, 16 or 32, for
+    /// every bank. unset = 32 with an output row (LATENCY 2) unless its period floor
+    /// x `signoff.period.margin` is above `signoff.period.period_rt` and 16 words
+    /// meet it; 16 without the output row (`CellLibrary::tape_shape`)
+    tape_slots: Option<i32> = None,
+    /// tape banks with an output row: when D is final after the clock's fall. late =
+    /// the row's lock pulse walks with the data (shortest inner path, for fast clocks of
+    /// small designs); early = it takes the fastest line (D earlier by 25 to 40 rt, the
+    /// inner path longer by as much, for engines whose own first stage reads D)
+    tape_out: TapeOut = TapeOut::Late,
     /// RAM macro: number of stacked planes (banks) for every RAM, a power of two
     /// clamped to the shape; auto = the lowest estimated access with at most 2 planes
     /// up to 128 words (the body then fits a layer of the stack) and at most 16 above
@@ -735,6 +755,7 @@ macro_rules! enum_kebab {
 
 enum_kebab!(DffMode { Auto = "auto", Fall = "fall", Classic = "classic", Pulse = "pulse" });
 enum_kebab!(CellVariant { Std = "std", Cmp = "cmp" });
+enum_kebab!(TapeOut { Late = "late", Early = "early" });
 enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
@@ -1096,6 +1117,11 @@ impl Config {
         }
         if !(self.place.wall_weight >= 0.0) {
             bail!("place.wall_weight = {}: expected 0 (off) or a positive weight", self.place.wall_weight);
+        }
+        if let Some(s) = self.macros.tape_slots {
+            if s != 16 && s != 32 {
+                bail!("macros.tape_slots = {}: 16 or 32 words per plane", s);
+            }
         }
         for (k, v) in [("stack_step_gain", self.macros.stack_step_gain), ("stack_min_gain", self.macros.stack_min_gain)] {
             if !(0.0..1.0).contains(&v) {

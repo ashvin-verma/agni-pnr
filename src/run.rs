@@ -204,6 +204,31 @@ pub fn start(cmd: &str, run_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Record a file the flow read that the command line does not name (the
+/// image of a tape bank, named by the netlist): its hash joins `inputs` in
+/// manifest.json. No-op without a run directory.
+pub fn add_input(path: &Path) {
+    let Some(dir) = dir() else { return };
+    let Some(h) = fnv_file(path) else { return };
+    let mf = dir.join("manifest.json");
+    let Ok(text) = std::fs::read_to_string(&mf) else { return };
+    let Ok(mut v) = serde_json::from_str::<Value>(&text) else { return };
+    let key = path.display().to_string().replace('\\', "/");
+    if let Some(m) = v.get_mut("inputs").and_then(|i| i.as_object_mut()) {
+        if m.get(&key).and_then(|x| x.as_str()) == Some(h.as_str()) {
+            return;
+        }
+        m.insert(key, Value::String(h));
+    } else {
+        return;
+    }
+    if let Ok(t) = serde_json::to_string_pretty(&v) {
+        if let Err(e) = std::fs::write(&mf, t) {
+            eprintln!("run: cannot update {}: {}", mf.display(), e);
+        }
+    }
+}
+
 pub fn dir() -> Option<PathBuf> {
     STATE.lock().ok()?.as_ref().map(|s| s.dir.clone())
 }
