@@ -76,10 +76,6 @@ impl Geo {
     pub fn zl(&self) -> i32 {
         self.zh + 3
     }
-    /// first array row (tails)
-    pub fn zt(&self) -> i32 {
-        self.zh - 2 * self.n + 1
-    }
     pub fn words(&self) -> i32 {
         2 * self.n * self.p
     }

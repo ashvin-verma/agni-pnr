@@ -1171,7 +1171,6 @@ pub(crate) fn clock_plan(
         if lockstep_gate && two && structural > period { format!(", checked at {} rt", structural) } else { String::new() },
         classic
     );
-
     if st.port_lead > 0 {
         println!(
             "PORT clock: tree (source-synchronous I/O): inputs apply {} rt and outputs are sampled at {} rt after each lever rise (the I/O frame lags the lever by the earliest clock arrival, {} rt = the port latency)",

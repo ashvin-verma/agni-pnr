@@ -58,6 +58,13 @@
 //! per slot, chosen by the slot bits) to the lock line of the first row. A
 //! second edge detector on C's fall, not gated by EN, makes the lock pulse
 //! of the output row.
+//!
+//! **D late or early** (`BankSpec::early`). The output row is at the D pins
+//! (south face), C at the north face. By default its lock pulse walks south
+//! on the shared repeater rows like the word: shortest inner path, D late.
+//! `early` gives the pulse its own line, with a repeater only every 16 rows
+//! and every 4 groups, and starts it one repeater after C: D is final about
+//! 40 rt earlier (3,584 words) and the inner path that much longer.
 use super::mem::{self, Builder, RfTiming, GUARD};
 use super::wave::{stage_plan, GLASS, LEVEL_LEAD, LOCK_LEAD, LOCK_LOW, TOKEN, TW_MIN, XB, XC, ZF};
 use super::{CellDef, Pos3};
@@ -237,8 +244,6 @@ pub struct BankMeta {
     pub flop_d: Vec<Pos3>,
     /// the first row's output block of every bit (cell-relative): powered = 1
     pub row1: Vec<Pos3>,
-    /// the output row's output block of every bit; empty with LATENCY 1
-    pub row2: Vec<Pos3>,
     /// the block that is word 0, bit 0 (`BankMeta::cell`)
     pub cell0: Pos3,
 }
@@ -756,24 +761,24 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
             }
             1 + 2 + n
         } else {
-        for (x, z) in [(XB - 3, 6), (XB - 4, 6), (XB - 4, 7), (XB - 5, 6), (XB - 6, 6), (XB - 6, 7), (XB - 6, 8)] {
-            b.wn(x, 0, z, "nc");
-        }
-        b.rep(XB - 5, 0, 8, "west", LOCK_LOW as u32);
-        b.cmp(XB - 4, 0, 8, "north");
-        b.wn(XB - 4, 0, 9, "p2");
-        b.solid(XB - 4, 0, 10);
-        b.wall_torch(XB - 4, 0, 11, "south");
-        for x in 4..=6 {
-            b.wn(x, 0, z_lk2, "lk2a");
-        }
-        b.rep(3, 0, z_lk2, "east", 1);
-        for x in 0..=2 {
-            b.wn(x, 0, z_lk2, "lk2b");
-        }
-        let z_next = descend(&mut b, 0, z_lk2, y2, "lk2b");
-        // repeater, torch, comparator, torch; the crossing's and the descent's repeater
-        4 + 2 + lines.lay(&mut b, 0, y2, z_next, zc - 2, "lk2")
+            for (x, z) in [(XB - 3, 6), (XB - 4, 6), (XB - 4, 7), (XB - 5, 6), (XB - 6, 6), (XB - 6, 7), (XB - 6, 8)] {
+                b.wn(x, 0, z, "nc");
+            }
+            b.rep(XB - 5, 0, 8, "west", LOCK_LOW as u32);
+            b.cmp(XB - 4, 0, 8, "north");
+            b.wn(XB - 4, 0, 9, "p2");
+            b.solid(XB - 4, 0, 10);
+            b.wall_torch(XB - 4, 0, 11, "south");
+            for x in 4..=6 {
+                b.wn(x, 0, z_lk2, "lk2a");
+            }
+            b.rep(3, 0, z_lk2, "east", 1);
+            for x in 0..=2 {
+                b.wn(x, 0, z_lk2, "lk2b");
+            }
+            let z_next = descend(&mut b, 0, z_lk2, y2, "lk2b");
+            // repeater, torch, comparator, torch; the crossing's and the descent's repeater
+            4 + 2 + lines.lay(&mut b, 0, y2, z_next, zc - 2, "lk2")
         };
         b.rep(0, y2, zc - 1, "north", 1);
         b.wn(0, y2, zc, "lk2d");
@@ -1091,7 +1096,6 @@ pub(crate) fn build(spec: &BankSpec, data: &[u64]) -> (CellDef, BankMeta, BankIn
     let two = spec.latency == 2;
     let outs = |zl: i32| -> Vec<Pos3> { (0..spec.bits).map(|g| Pos3::new(spec.xa(g) + 1, 0, zl + 5)).collect() };
     let mut row1 = outs(rows.zl1());
-    let mut row2 = if two { outs(rows.zl2()) } else { Vec::new() };
     let mut cell0 = Pos3::new(spec.xa(0), spec.f(0), rows.zh(0) - 1);
     let width = (X0 + 3 * spec.bits).max(slot_x(spec.abits()) + 7);
     let mut depth = if two { rows.zl2() } else { rows.zl1() } + 6;
@@ -1099,7 +1103,7 @@ pub(crate) fn build(spec: &BankSpec, data: &[u64]) -> (CellDef, BankMeta, BankIn
         let mut no_planes: Vec<mem::PlaneIo> = Vec::new();
         let (nb, d_new) = mem::tierize(&b, &mut ports, &mut no_planes, &mut flop_c, spec.tier, depth);
         let sh = Pos3::new(0, -spec.tier, spec.tier + 4);
-        for q in flop_q.iter_mut().chain(flop_d.iter_mut()).chain(row1.iter_mut()).chain(row2.iter_mut()) {
+        for q in flop_q.iter_mut().chain(flop_d.iter_mut()).chain(row1.iter_mut()) {
             *q = *q + sh;
         }
         cell0 = cell0 + sh;
@@ -1111,7 +1115,7 @@ pub(crate) fn build(spec: &BankSpec, data: &[u64]) -> (CellDef, BankMeta, BankIn
     let blocks = b.finish();
     let (lo, hi) = blocks.iter().fold((i32::MAX, i32::MIN), |(l, h), p| (l.min(p.pos.y), h.max(p.pos.y)));
     let def = CellDef { name: String::new(), width, height: hi - lo + 1, depth, delay_ticks: 0, ports, blocks };
-    let meta = BankMeta { spec: spec.clone(), data: data.to_vec(), flop_c, flop_q, flop_d, row1, row2, cell0 };
+    let meta = BankMeta { spec: spec.clone(), data: data.to_vec(), flop_c, flop_q, flop_d, row1, cell0 };
     (def, meta, info)
 }
 

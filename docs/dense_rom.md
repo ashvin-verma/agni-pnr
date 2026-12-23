@@ -608,6 +608,225 @@ agni-pnr flow --config farm/designs/tape32.yaml --set macros.cache=DIR [--set ma
 A design opts in with `macros.rom_wave: 4` (1, 2 or 4 planes) in its `design.yaml`; unset, every
 ROM is the classic one and nothing changes.
 
+## 12. The tape bank as built
+
+T2 of section 7.2 as a macro: `src/celllib/bank.rs`, proofs in `src/celllib/bank_tests.rs`.
+Where this section and the estimates of sections 7 and 8 disagree, this section is right.
+
+### 12.1 What it is
+
+A wide-word synchronous ROM with a read enable: pins C, EN, A[], D[].
+
+```
+  first row    word <= EN ? image[A] : word     at every rise of C
+  output row   D    <= word                     at every rise of C   (LATENCY 2)
+  LATENCY 1:   D = word
+```
+
+The step counter is not in the macro. `examples/tape/agni_tape.v` is a pointer in ordinary cells,
+one bank per lane (or several with a select mux), and the behavioural model of the bank. EN low is
+a hold: no launch, no strobe, both rows keep their words. A rewind is the counter's business.
+
+Shape: `planes` (1..7) x `stacks` (a power of two, at most 32) x `slots` (16 or 32 words per plane
+of a stack). A bank of 7 x 2^k words is full. An address past the last word reads 0.
+
+### 12.2 Layout
+
+- **Stacks stand one behind the other along z**, not side by side: a word is all groups of one
+  slot, as in the wave ROM, so the array is as wide as the word (3 blocks per bit) and the depth
+  grows with the words. (Section 7.2 proposed a word along time in one group. This is the same wave
+  with the roles of group and slot exchanged; it needs no group gate, no exit line across the
+  groups and no 64-latch capture row, only the latch row that was already proven.)
+- **Select strip** (8 columns west of the array): the launch line LT, the lock line LK, the stack
+  address rails and the lock line LK2 of the output row lie one above the other in column 0, the
+  plane lines in column 4. Each stack has a roof gate (the launch passes if no rail mismatches its
+  number: a glass ladder is the wired OR) and one plane gate per plane.
+- **One latency for all stacks.** All lines along z carry their repeaters on the same rows. The
+  launch walks south to its stack and the word walks the rest of the way on exit lines over the
+  roof, so launch plus exit is the same rt for every stack, and the lock pulse, which walks the
+  whole way, needs no knowledge of the stack. The generator asserts it.
+- **Output row** (LATENCY 2): a second latch row south of the first. Its lock pulse comes from its
+  own edge detector on C's fall, not gated by EN, and walks past the stacks like everything else.
+  That walk is why the inner path is short: the data and the pulse that takes it travel together.
+- **Head**: the wave ROM's pulse generator, an EN gate, the rail and plane decoder rows, the delay
+  band (3 rt per slot). The upper planes' decoder rows lie over the band's repeater chains.
+
+### 12.3 Timing contract
+
+All in rt after C's fall at the pin; 4 rt of guard on every edge except where noted.
+
+| number | meaning | where it goes |
+|---|---|---|
+| `access`, `d_min` | D final, D's earliest change | STA, hold |
+| `setup`, `hold`, `min_high` | A and EN around C's rise, clock high | STA, hold, high plan |
+| `period_floor` | the word launched by one fall is at the output latch as that unlocks after the next fall | a register-to-register path in the raw period, x 1.10, in the CLOCK line; sign-off fails below it |
+| `row1_ready`, `row1_min` | the first row's window | lockstep (its own sample window) and the settled period |
+| `out_hold` | rt from the output row's close to the first row's earliest change | asserted >= 4 when the library is built |
+| `tick_peak` | bound on scheduled ticks in one game tick, any contents | exported per shape (`CellLibrary::macro_tick_peak`) |
+
+The first row may show a glitch of 1 rt inside its own opening window: a latch that unlocks can
+still see the tail of the slot before. With LATENCY 2 nothing looks at it then (the output row is
+closed, and was never seen to glitch in any run). With LATENCY 1 it is on D, inside the access time.
+
+### 12.4 Measured numbers per shape
+
+32-bit words unless noted, 7 planes, 32 slots, on the macro tier (`ROM_TIER_D` 8, riser repeaters
+included). Boxes, windows and floors come from the built blocks (`bank_shapes`); the shapes marked
+* were run word by word in MCHPRS (12.5). "early" is `macros.tape_out: early`.
+
+| shape | bare body | bare, per bit | in a chip, per bit | D final | inner path raw, x 1.10 | row hold | ticks per game tick |
+|---|---|---|---|---|---|---|---|
+| **3,584 x 32** * (default) | 104 x 16 x 698 | **10.13** | **11.1** | 104 | 139, 153 | 38 | 1,759 |
+| 3,584 x 32 early * | same | 10.13 | 11.1 | 65 | 178, 196 | 54 | 1,759 |
+| 3,584 x 32, 16 slots | 104 x 16 x 761 | 11.04 | 12.1 | 122 | 90, 100 | 37 | 1,998 |
+| 1,792 x 32 | 104 x 16 x 406 | 11.78 | 13.2 | 80 | 139, 153 | 38 | 1,203 |
+| 1,792 x 32 early * | same | 11.78 | 13.2 | 47 | 172, 190 | 48 | 1,203 |
+| 1,792 x 32, 16 slots, LATENCY 1 * | 104 x 16 x 431 | 12.51 | 14.0 | 173 | none | none | 1,239 |
+| 7,168 x 32 | 111 x 16 x 1278 | 9.90 | 10.7 | 152 | 143, 158 | 42 | 2,859 |
+| 3,584 x 64 | 200 x 16 x 698 | 9.74 | 10.7 | 136 | 139, 153 | 38 | 3,274 |
+| 2,048 x 32, 4 planes | 104 x 14 x 680 | 15.11 | 16.7 | 103 | 138, 152 | 37 | 1,739 |
+
+Setup 4, hold 15-18, clock high at least 26-29 rt for all of them.
+
+**Which volume to use.** Three numbers can be quoted for the default bank:
+
+- **10.13**, the bare body (104 x 16 x 698): compare cells and generators with it.
+- 14.36, the body with its risers as a box from the pins down (104 x 22 x 720).
+- **11.1**, what the bank adds to a chip: use this one in a chip's budget. The body lies under the
+  logic tier. Of the 22 levels of the box above, the top 5 (y -4 to 0) are levels the chip has
+  anyway: they carry its cells' supports and its wires, and are closed only over the two riser
+  strips. The bank adds the levels from y -5 (one level of air) to -21: 17 levels x 104 x 720.
+  A bank with nothing over it costs 14.4.
+
+A die with two or more macros is also given at least twice their footprint by default
+(`place.macro_pack` 0.5). A chip whose area is mostly weights has to raise that, or its budget
+doubles.
+
+**Against the estimates.** Volume: 9.4 expected with the head, 10.13 built. The array with its
+select strip is 8.4; the head's 95 rows and the 27 rows of the last roof gate and the two latch rows
+make the rest. Inner path: 221 expected, 139 built, because the output row's pulse and the word
+travel together. D: about 45 expected, 104 built, for the same reason.
+
+**Why D is late, and the early variant.** The output row is at the D pins, and the word already
+crosses the long lines before it, inside the full period. What is late is the row's lock pulse: C
+enters on the north face and the row is on the south face, 700 rows away. On the data's repeater
+grid the pulse needs 48 rt for the stacks and 1 rt per bit across the row. The early variant takes
+the pulse from C with one repeater instead of an edge detector, runs its line with a repeater every
+16 rows (the longest run dust carries) and crosses the row with one repeater per four bits. That
+moves 39 rt from D to the inner path at 3,584 words and 33 at 1,792; the volume does not change and
+the hold of the row grows.
+
+- The aim was D at or under 50 rt with an inner path at or under 200 raw. It holds at 1,792 words
+  (47 and 172) and **not at 3,584** (65 and 178): about 42 of the 65 rt are the pulse on 700 rows of
+  dust, so no fall-triggered pulse gets there. The default therefore stays `late`.
+- For an engine that reads D in its own first stage `early` is still the better setting. With tpu16's
+  figures (raw 221 rt, clock high 54) the time left after D is 63 rt with `late` and 102 rt with
+  `early`, and the inner path (178) is below the raw period either way.
+- D at the north face, beside C, was worked out and not built: the word would then cross the bank
+  twice inside the period, about 240 rt raw at 3,584 words.
+- Taking the output row's pulse from C's rise instead of its fall would give D 104 rt after the
+  *rise* (50 after the fall at a clock high of 54) with an inner path of 139 + high. It needs outputs
+  that launch on the rise in the STA and the hold plan; not built.
+
+### 12.5 Proof
+
+`bank::run` clocks the whole macro through its pins in MCHPRS: A and EN are applied exactly `setup`
+before C's rise and replaced by their complement `hold` after it, C is high for `min_high`, and the
+period is the **raw floor itself**, without the sign-off's margin. Both rows are read at every rt
+and every bit may change only in its own two rt. The clocks (`proof_ops`): every address once in a
+scrambled order, addresses past the last word included; then the tape as it is used: from word 0
+over a stack border, a hold of 40 clocks with the address moving, on, a rewind and the same words
+again; then the last plane border and the last word.
+
+| run | engine | contents | clocks | wrong |
+|---|---|---|---|---|
+| 9 small shapes (1 to 7 planes, 1 to 4 stacks, both slot counts, both latencies, early) | redpiler | 7 each: random, ternary, ones, zeros, a lone 1, a lone 0, checkerboard | 97-446 each | 0 |
+| the first 3 of them, and 3 on the tier | interpreted | the busiest | 97-256 each | 0 |
+| **3,584 x 32** | redpiler | random; ternary | 4,288 each | 0 |
+| **3,584 x 32** | interpreted | random | @DEFI@ |
+| 3,584 x 32 early | redpiler | random | 4,288 | 0 |
+| 1,792 x 32 early | redpiler | random | 2,240 | 0 |
+| 1,792 x 32, LATENCY 1 | redpiler and interpreted | random | 2,176 each | 0 |
+
+Where it breaks (`bank_floor_sweep`, `bank_default_floor`): the claimed floor carries 4 rt of guard. At
+3,584 x 32 the reads are right down to 4 rt below it (135 rt) and wrong from 5 rt below (11 of 4,288
+clocks at 134, 104 at 133). The small shapes fail from 5 or 6 rt below.
+
+When a design is built, `bank::bank` repeats the proof on redpiler with the design's own words, at
+the raw floor (both rows looked at when they must be final and just before they may change), and
+remembers it in `macros.cache` by shape and contents.
+
+### 12.6 In the flow
+
+`synthesis.memories.tape: macro` (off by default). A netlist with an `agni_tape_bank` and the
+setting off is an error that names it.
+
+- **RTL**: `agni_tape` in `examples/tape/agni_tape.v`, pins `clk, rewind, advance, q`, parameters
+  LANES, WIDTH, DEPTH, LATENCY, IMAGE and BANK_DEPTH (3584). It holds the pointer, the banks and,
+  with several banks per lane, the select mux. `agni_tape_bank` is a black box under synthesis and
+  the model of the macro in simulation.
+- **Lowering** (`netlist/tape.rs`, `yosys_json::lower_tape`): one `$__AGNI_TAPE_{depth}x{bits}_L{n}_{hash}`
+  per bank, with the words of the image file in INIT. The path is relative to the netlist; the
+  file's hash goes into the run manifest's `inputs`. The image must have exactly the declared lines.
+- **Shape**: 7 planes, the densest slot count whose floor x margin meets
+  `signoff.period.period_rt`; `macros.tape_slots` forces it, `macros.tape_out` picks the row.
+- **STA**: `macro_floor` is a path of the raw period and stands in the CLOCK line; a period given by
+  hand below it x margin is `SIGN-OFF FAIL`. The every-pin run waits until the first rows are final.
+- **Lockstep**: the first row is compared in its own window at speed, and with every pin in the
+  every-pin run; the output row is the D pins. `--break-mem CELL:WORD:BIT` removes the block of a
+  stored bit.
+- **DRC**: dust on glass is allowed (`DRC.SUP.1`; the ladders), as in the game [W: Redstone Dust,
+  placement]. LVS checks every block of the macro, so the contents too.
+- `CellLibrary::macro_tick_peak` gives the bound of scheduled ticks per game tick of a bank.
+
+**Routed designs** (gpl, full sign-off):
+
+@ROUTED@
+
+Refusals and faults, on `tapesum` (logs in `D:/agni-ops/dense-rom/runs`):
+
+| case | result |
+|---|---|
+| `synthesis.memories.tape: none` | error: "the banks of a weight tape need synthesis.memories.tape: macro" |
+| 32 slots forced, period 141 rt (floor 129 raw) | `SIGN-OFF FAIL: ... 129 rt raw x margin 1.1 = 142 rt` |
+| the block of a stored bit removed | both sign-off runs fail |
+| the same, the word read at the last edge of the run, so that it never reaches D | all 436 pins and 16 ports agree, the first-row check fails: CHECK FAIL |
+
+The last case is why the first row is compared by itself. The vector harness did not do that in its
+every-pin run at first; the at-speed run did.
+
+### 12.7 The box and the events for 0.5, 1 and 2 Mbit
+
+Default banks, volume as a chip pays it (11.1 per bit of a full bank).
+
+| store | banks (exact) | bare bodies, blocks³ | in a chip, blocks³ | floor, blocks² | bank reads per pass | scheduled ticks per pass | redpiler time per pass |
+|---|---|---|---|---|---|---|---|
+| 0.5 Mbit (0.26M ternary weights) | 5 (4.6) | 5.8M | **6.4M** | 0.37M | 16,384 | 0.30 G | 2.2 min |
+| 1 Mbit (0.52M) | 10 (9.1) | 11.6M | **12.7M** | 0.75M | 32,768 | 0.59 G | 4.4 min |
+| 2 Mbit (1.05M) | 19 (18.3) | 22.1M | **24.2M** | 1.42M | 65,536 | 1.18 G | 8.7 min |
+
+- Events: one read of the default bank is **18,041 scheduled ticks** with ternary weights (19,387 with
+  random bits), a clock without a read 897 (the address moving), counted on the interpreted engine
+  (`bank_default_events`). A pass reads every word once. Section 7's estimate for this organisation
+  was 1.0-1.3 G at 2 Mbit; the T1 tape would have cost 17-20 G and the shift loop 39 G.
+- The most in one game tick is 400 per bank measured, 1,759 by the static bound. The game allows
+  65,536 in the whole world: by the bound that is 37 banks read in the same clock, by the
+  measurement 160. A chip with 16 lanes is at 6,400 (28,000 by the bound).
+- Simulation: 8 ms per bank read on redpiler (the proof of a whole bank, 4,288 clocks, takes 34 s). The
+  store of a 2 Mbit pass is some minutes of simulation on one core, which is more than section 7
+  expected of T2 ("seconds").
+- 2 Mbit as 16 lanes is one default bank per lane (1.84 Mbit) or a second, short bank behind each.
+- With today's ROM (57 per bit) 2 Mbit is 120M blocks³.
+
+### 12.8 Not done
+
+- D at or under 50 rt with 3,584 words (12.4).
+- A head shorter than 95 rows. It uses 4 of the body's 16 levels.
+- Two or more bodies on top of each other under one die.
+- The proof at library build is one bank after the other: a design with many distinct banks spends
+  34 s per default bank the first time.
+- Nothing here was run in the real game.
+
 ## Sources
 
 - MCHPRS (github.com/MCHPR/MCHPRS, this repo's pinned fork at rev f5cd320): `redstone/repeater.rs`,

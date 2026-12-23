@@ -332,7 +332,6 @@ impl CellLibrary {
                 flop_q: Vec::new(),
                 flop_d: Vec::new(),
                 row1: (0..spec.bits).map(|b| Pos3::new(2 * b, -3, 6)).collect(),
-                row2: if spec.latency >= 2 { (0..spec.bits).map(|b| Pos3::new(2 * b, 0, 8)).collect() } else { Vec::new() },
                 cell0: Pos3::new(0, -4, 4),
             };
             lib.cells.insert(t.clone(), def);
