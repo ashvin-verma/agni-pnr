@@ -1,0 +1,13 @@
+# pico_soc_rf.yaml with the depth-aware netlist (docs/synth_depth.md) on 4 layers: 296 / 277 rt on gpl seeds
+# 1-2, against 326 / 355 rt with today's netlist on 4 layers. Netlist: SYNTH=depth RF=1 examples/rom/run.sh pico_soc.
+design:
+  top: pico_soc
+  netlist: examples/rom/pico_soc_rf_depth_synth.json
+synthesis:
+  memories:
+    regfile: macro
+place:
+  layers: 4
+test:
+  kind: vectors
+  vectors: examples/rom/pico_soc.tv

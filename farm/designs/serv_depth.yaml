@@ -1,0 +1,11 @@
+# serv.yaml with the depth-aware netlist (docs/synth_depth.md) on 4 layers: 207 / 184 rt on gpl seeds 1-2,
+# against 215 / 223 rt with today's netlist on 4 layers; 3,700 cells instead of 5,343. Netlist:
+# examples/serv/synth_dffe_depth.ys (not tracked; in the corpus dir).
+design:
+  top: serv_rf_top
+  netlist: C:/Users/ashvi/agni-pnr/tmp/corpus/serv_seq_depth_synth.json
+place:
+  layers: 4
+test:
+  kind: vectors
+  vectors: examples/serv/serv.tv

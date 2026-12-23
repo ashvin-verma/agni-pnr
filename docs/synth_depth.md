@@ -755,8 +755,8 @@ proposal 1 adds files and changes none:
 | run a CPU or SERV | `--config farm/designs/pico_soc_rf.yaml` (2D, today's netlist) | the same still works and still gives today's result; the recommended run is `--config farm/designs/pico_soc_rf_depth.yaml`: the recipe's netlist, `place.layers: 4` |
 | a new design | the mapping line `abc -g AND,NAND,OR,NOR,XOR,MUX` | a CPU or anything with long carries: add `-script ../synth/depth.abc t:$_DFF* %n`; check with `tools/synth/depth.py` and a gpl screen first |
 
-New files: `farm/designs/{picorv32_macro,pico_soc_rf,serv}_depth.yaml`. They are not on the branch;
-they are what the proposal asks for.
+New files: `farm/designs/{picorv32_macro,pico_soc_rf,serv}_depth.yaml`, added with the merge of this branch
+(2026-12-23) with the netlists of the runs above (same content hash as in their manifests).
 
 ### 9.3 Netlists
 
