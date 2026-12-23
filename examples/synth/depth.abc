@@ -1,0 +1,23 @@
+# Depth-aware mapping for agni-pnr (docs/synth_depth.md). Use from a design's folder
+# (examples/<design>/), after techmap / opt / dfflegalize:
+#     abc -g AND,NAND,OR,NOR,XOR,MUX -script ../synth/depth.abc [t:$_DFF* %n]
+# Yosys reads its own unit-delay library for -g first; the first command below replaces it by
+# the cell library's (same gate names, so Yosys reads the result back as $_AND_ ... $_MUX_):
+# delays = delay_ticks + 2 rt of wire per gate, areas = padded cell mass (tools/synth/genlib.py).
+# The rest is Yosys' default script without `dc2`: dc2 rewrites for area with no level control
+# and turns every carry tree of techmap ($lcu, Brent-Kung) into a ripple chain. Structural
+# choices (&dch) and the mapper's own area recovery (&nf) stay.
+# The selection `t:$_DFF* %n` (everything but the flops) is needed on netlists with enable
+# flops ($_DFFE_PP_): with the flops selected, Yosys runs abc once per clock-enable domain and
+# no run sees a whole path.
+read_library ../synth/agni.genlib
+strash
+&get -n
+&fraig -x
+&put
+scorr
+strash
+&get -n
+&dch -f
+&nf
+&put

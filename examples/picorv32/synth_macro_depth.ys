@@ -1,0 +1,20 @@
+# picorv32 with the register file kept as an unmapped $mem_v2 cell for the
+# register-file hard macro (synthesis.memories.regfile: macro), mapped with the
+# depth-aware recipe (../synth/depth.abc, docs/synth_depth.md). Otherwise as
+# synth_macro.ys: same RTL, same flops, same ports.
+# Usage (from examples/picorv32/):
+#   yosys -p "read_verilog <path>/picorv32.v; script synth_macro_depth.ys"
+# That gives 5718 cells, 83 rt of gates + 2 rt per level. The netlist routed in
+# docs/synth_depth.md (5675 cells, 86 rt) is the same commands run from one script file
+# (`python tools/synth/synth.py picorv32_macro OUT`): Yosys' cell order depends on how the
+# session starts, and abc's result with it. Both are proven equivalent to today's reference netlist.
+
+synth -top picorv32 -run begin:fine
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01
+abc -g AND,NAND,OR,NOR,XOR,MUX -script ../synth/depth.abc
+opt_clean
+stat
+select -assert-count 1 t:$mem_v2
+write_json picorv32_macro_depth.json

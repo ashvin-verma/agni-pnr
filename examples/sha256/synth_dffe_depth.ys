@@ -1,0 +1,17 @@
+# sha256, enable flops kept ($_DFFE_PP_). Run from examples/sha256/.
+# As synth_dffe.ys, mapped with the depth-aware recipe (../synth/depth.abc,
+# docs/synth_depth.md).
+read_verilog  ../../third_party/sha256_secworks/sha256.v ../../third_party/sha256_secworks/sha256_core.v ../../third_party/sha256_secworks/sha256_k_constants.v ../../third_party/sha256_secworks/sha256_w_mem.v
+synth -top sha256 -flatten -run begin:fine
+techmap -map adff2dffe.v
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFFE_PP_ 01
+# flops left out of abc's selection: with them in, Yosys maps every clock-enable domain in
+# its own abc run (docs/synth_depth.md section 1.2)
+abc -g AND,NAND,OR,NOR,XOR,MUX -script ../synth/depth.abc t:$_DFF* %n
+opt_clean
+stat
+write_json sha256_seq_depth_synth.json
+write_verilog -noattr sha256_seq_depth_synth.v

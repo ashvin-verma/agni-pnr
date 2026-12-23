@@ -1,0 +1,15 @@
+# Yosys' default script for `abc -g` (area; today's flow), written out for comparison with
+# depth.abc. `abc -g AND,NAND,OR,NOR,XOR,MUX` without -script runs exactly this on Yosys' own
+# unit-delay library.
+strash
+&get -n
+&fraig -x
+&put
+scorr
+dc2
+dretime
+strash
+&get -n
+&dch -f
+&nf
+&put
