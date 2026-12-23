@@ -239,6 +239,30 @@ fn bank_default_interp() {
     assert_eq!(prove(&spec(32, 32, 16, 7, 2, 8), "random", Backend::Interp).wrong, 0);
 }
 
+/// Events of the default bank: scheduled ticks per clock (what a read costs,
+/// and what a clock without one costs) and the most in one rt, interpreted.
+#[test]
+#[ignore = "400 clocks of the default bank per contents, interpreted"]
+fn bank_default_events() {
+    let s = spec(32, 32, 16, 7, 2, 8);
+    for kind in ["random", "ternary"] {
+        let data = contents(&s, kind);
+        let (def, meta, info) = build(&s, &data);
+        let t = timing_of(&def, &meta, &info).unwrap();
+        let mut ops: Vec<(bool, u64)> = proof_ops(&s).into_iter().take(300).collect();
+        let reads = run(&def, &meta, &info, &t, Backend::Interp, &ops, t.period_floor, Look::Ends).unwrap();
+        ops.iter_mut().for_each(|o| o.0 = false);
+        ops.truncate(100);
+        let idle = run(&def, &meta, &info, &t, Backend::Interp, &ops, t.period_floor, Look::Ends).unwrap();
+        println!(
+            "BANK|events|{}|{}|{} scheduled ticks per read clock, {} per clock without a read|most in one rt {} (bound {})|{} wrong",
+            name(&s), kind, reads.ticks_sum / reads.clocks as u64, idle.ticks_sum / idle.clocks as u64, reads.ticks, t.tick_peak, reads.wrong + idle.wrong
+        );
+        assert_eq!(reads.wrong + idle.wrong, 0);
+        assert!(reads.ticks as u32 <= t.tick_peak);
+    }
+}
+
 /// The same bank and half of it with the fast line to the output row.
 #[test]
 #[ignore = "4,300 and 2,200 clocks per run"]
