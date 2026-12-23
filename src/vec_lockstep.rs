@@ -127,6 +127,7 @@ fn mem_bit_pos(
     let store = match lib.macros.get(&c.cell_type).map(|m| &m.kind) {
         Some(MacroKind::Rf(meta)) => &meta.planes[0].store,
         Some(MacroKind::Ram(meta)) => &meta.store,
+        Some(MacroKind::Shift(meta)) => &meta.store,
         _ => anyhow::bail!("--break-mem: cell {} ({}) has no writable storage", c.name, c.cell_type),
     };
     let rel = store.get(word).and_then(|w| w.get(bit)).with_context(|| format!("--break-mem: {} has no word {} bit {}", c.name, word, bit))?;

@@ -246,8 +246,14 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
 fn lower_memories(cells: &HashMap<String, YosysCell>) -> Result<HashMap<String, YosysCell>> {
     let on = crate::config::get().synthesis.memories.regfile == crate::config::RegfileMap::Macro;
     let ram = crate::config::get().synthesis.memories.ram == crate::config::RegfileMap::Macro;
+    let shift = crate::config::get().synthesis.memories.shift == crate::config::RegfileMap::Macro;
     let mut out = HashMap::with_capacity(cells.len());
     for (name, c) in cells {
+        // `synthesis.memories.shift: macro`: the black-box module agni_shift
+        if shift && crate::celllib::shift::is_module(&c.cell_type) {
+            out.insert(name.clone(), lower_shift(name, c)?);
+            continue;
+        }
         // a memory without write ports is a ROM: always lowered
         if c.cell_type == "$mem_v2" && param_int(c, "WR_PORTS").ok() == Some(0) {
             out.insert(name.clone(), lower_rom(name, c)?);
@@ -485,6 +491,64 @@ fn lower_ram(name: &str, c: &YosysCell) -> Result<Vec<(String, YosysCell)>> {
         out.push((if port == 0 { name.to_string() } else { format!("{}$r{}", name, port) }, cell));
     }
     Ok(out)
+}
+
+/// `synthesis.memories.shift: macro`: an instance of the module `agni_shift`
+/// (examples/shift/agni_shift.v: clk, adv, d[W], q[W], parameters W and L)
+/// becomes one `$__AGNI_SHIFT_{L}x{W}_` macro cell (`celllib::shift`) with
+/// one-bit ports C, ADV, D[b], Q[b]. W is the width of the connections; L is
+/// the parameter, which a black box only has where the instance sets it. An
+/// output bit nobody reads stays open. A constant input is an error naming it.
+fn lower_shift(name: &str, c: &YosysCell) -> Result<YosysCell> {
+    let fail = |why: String| -> Result<YosysCell> {
+        bail!("synthesis.memories.shift: loop {} is not supported by the shift loop macro: {}", name, why)
+    };
+    let conn = |k: &str| -> Vec<serde_json::Value> { c.connections.get(k).cloned().unwrap_or_default() };
+    let (clk, adv, d, q) = (conn("clk"), conn("adv"), conn("d"), conn("q"));
+    let w = d.len();
+    if clk.len() != 1 || adv.len() != 1 || w == 0 || q.len() != w {
+        return fail(format!("ports clk {} adv {} d {} q {} bits wide", clk.len(), adv.len(), w, q.len()));
+    }
+    if w > 64 {
+        return fail(format!("W = {} (need 1..64)", w));
+    }
+    if !c.parameters.contains_key("L") {
+        return fail("the instance does not set the parameter L".into());
+    }
+    let len = param_int(c, "L")?;
+    if len == 0 || len > 4096 {
+        return fail(format!("L = {} (need 1..4096)", len));
+    }
+    if c.parameters.contains_key("W") && param_int(c, "W")? != w as u64 {
+        return fail(format!("W = {} but d is {} bits wide", param_int(c, "W")?, w));
+    }
+    let mut connections = HashMap::new();
+    let mut port_directions = HashMap::new();
+    let mut add = |k: String, v: &serde_json::Value, out: bool| {
+        port_directions.insert(k.clone(), if out { "output" } else { "input" }.to_string());
+        connections.insert(k, vec![v.clone()]);
+    };
+    add("C".into(), &clk[0], false);
+    add("ADV".into(), &adv[0], false);
+    for b in 0..w {
+        add(format!("D[{}]", b), &d[b], false);
+        add(format!("Q[{}]", b), &q[b], true);
+    }
+    let mut constant: Vec<&String> = connections
+        .iter()
+        .filter(|(k, v)| port_directions[*k] == "input" && matches!(v[0], serde_json::Value::String(_)))
+        .map(|(k, _)| k)
+        .collect();
+    constant.sort();
+    if let Some(k) = constant.first() {
+        return fail(format!("input {} is a constant", k));
+    }
+    Ok(YosysCell {
+        cell_type: format!("{}{}x{}_", crate::celllib::SHIFT_PREFIX, len, w),
+        parameters: HashMap::new(),
+        port_directions,
+        connections,
+    })
 }
 
 fn lower_mem(name: &str, c: &YosysCell) -> Result<YosysCell> {

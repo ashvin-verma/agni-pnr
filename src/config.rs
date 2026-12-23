@@ -93,6 +93,11 @@ section!(Memories {
     /// read port to a generated 1R1W RAM macro (docs/ram_macro.md); a
     /// register-file shape still goes to `regfile` when that is on
     ram: RegfileMap = RegfileMap::None,
+    /// the module `agni_shift` (examples/shift/agni_shift.v, a store read and
+    /// written in a fixed order), kept as a black box by synthesis: `macro`
+    /// lowers every instance to a generated shift loop macro
+    /// (docs/ram_macro.md section 8)
+    shift: RegfileMap = RegfileMap::None,
 });
 
 section!(
@@ -221,6 +226,12 @@ section!(Macros {
     /// up to 128 words (the body then fits a layer of the stack) and at most 16 above
     /// (`ram::pick_planes`, docs/ram_macro.md)
     ram_planes: Option<i32> = None,
+    /// shift loop macro: most scheduled block ticks one loop may run per game tick
+    /// (Java Edition runs 65,536 in the whole world); layers and rail repeaters are
+    /// picked for the smallest box within it (`shift::pick`, docs/ram_macro.md 8.4)
+    shift_ticks: u32 = crate::celllib::shift::TICK_BUDGET,
+    /// shift loop macro: number of layers for every loop, 1 to 8; auto = the pick above
+    shift_layers: Option<i32> = None,
     /// stacked layers (3 or more): macros whose bodies go inside the stack instead of under
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)
