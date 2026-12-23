@@ -64,7 +64,7 @@ def instance(rng, nflop=12, ngate=30, nin=2, nout=2):
     return D
 
 
-bad = 0; gains = []; gains1 = []
+bad = 0; gains = []; gains1 = []; gp = {}
 for seed in range(int(sys.argv[1]) if len(sys.argv) > 1 else 300):
     rng = random.Random(seed)
     D = instance(rng, nflop=rng.randrange(4, 30), ngate=rng.randrange(5, 80))
@@ -79,5 +79,19 @@ for seed in range(int(sys.argv[1]) if len(sys.argv) > 1 else 300):
             bad += 1
             print(f"seed {seed} caps_only {co}: high {top} -> reported {got}, measured {hi}; R {d.R0}->{R} I {d.I0}->{I} C {d.C0}->{C} O {d.O0}->{O}")
         (gains1 if co else gains).append(top - hi)
+    # delay of its own before every capture pin (padplan.py --size): the same checks
+    room = {f"{r[0]}:{r[1]}": 4 * rng.choice([0, 0, 1, 1, 2, 5]) for r in D["caps"]}
+    for name, kw in (("4", dict(priv_rt=4)), ("16", dict(priv_rt=16)), ("400", dict(priv_rt=400)), ("400g", dict(priv_rt=400, priv_gate=True)),
+                     ("room", dict(priv_caps=room))):
+        d = pad2.Design(D, **kw)
+        ht, got, pads, xs, _ = d.best()
+        need, R, I, C, O = d.check(pads)
+        hi = max(need, d.floor)
+        if not (hi == got and hi <= top and R <= d.R0 and I <= d.I0 and C <= d.C0 and O <= d.O0):
+            bad += 1
+            print(f"seed {seed} private {name}: high {top} -> reported {got}, measured {hi}; R {d.R0}->{R} I {d.I0}->{I} C {d.C0}->{C} O {d.O0}->{O}")
+        gp.setdefault(name, []).append(top - hi)
 print(f"{len(gains)} instances, {bad} failures; mean high gain: capture pins only {sum(gains1) / len(gains1):.1f} rt, gate inputs too {sum(gains) / len(gains):.1f} rt; "
       f"gate inputs at least as good in {sum(1 for a, b in zip(gains, gains1) if a >= b)} of {len(gains)}")
+print("mean high gain with delay of its own per capture pin: " + ", ".join(f"up to {k} rt {sum(v) / len(v):.1f}" for k, v in gp.items())
+      + f" (400g: gate inputs too; room: 0-20 rt per pin at random); never worse than the pass in {sum(1 for a, b in zip(gp['400'], gains) if a >= b)} of {len(gains)}")
