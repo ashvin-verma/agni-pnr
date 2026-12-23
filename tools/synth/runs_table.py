@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Before / after tables of routed flow runs for docs/synth_depth.md.
 
-    python tools/synth/runs_table.py [--rows] [--floors] [--order DESIGN,...] LABEL=RUNS_DIR [LABEL=RUNS_DIR ...]
+    python tools/synth/runs_table.py [--rows] [--floors] [--common] [--order DESIGN,...] LABEL=RUNS_DIR [LABEL=RUNS_DIR ...]
 
 RUNS_DIR holds one run directory per run, named <design>_s<seed> (`agni-pnr flow --run-dir`).
 Prints, per design, one line per LABEL: the seeds' periods and the medians of raw STA, reg2reg,
 clock high, period, cells, blocks, die, place-and-route seconds, hard-pass failures and how many
 runs meet the full bar (0 failed nets, 0 HARD DRC, 0 router / hold violations, lockstep clean,
-0 burnouts, LVS PASS, CHECK PASS). `--rows` also prints every run; `--floors` the timing floors of
+0 burnouts, LVS PASS, CHECK PASS). `--common` keeps, per design, only the seeds that every LABEL
+has (a LABEL may be given for several directories). `--rows` also prints every run; `--floors` the timing floors of
 runs made with `signoff.timing_report` (raw period with no wire delay / no gate delay / no skew, and
 what the 12 worst endpoints are made of).
 """
@@ -80,17 +81,32 @@ def main():
         i = args.index("--order")
         order = args[i + 1].split(",")
         del args[i:i + 2]
-    args = [a for a in args if a not in ("--rows", "--floors")]
+    common = "--common" in args
+    args = [a for a in args if a not in ("--rows", "--floors", "--common")]
     groups = []
     for a in args:
         label, d = a.split("=", 1)
-        runs = {}
+        # a LABEL given twice is one group over both directories (the first run of a seed counts)
+        runs = next((r for l, r in groups if l == label), None)
+        if runs is None:
+            runs = {}
+            groups.append((label, runs))
         for name in sorted(os.listdir(d)):
             m = re.fullmatch(r"(.+)_s(\d+)", name)
             q = load(os.path.join(d, name)) if m else None
-            if q:
+            if q and int(m.group(2)) not in [s for s, _ in runs.get(m.group(1), [])]:
                 runs.setdefault(m.group(1), []).append((int(m.group(2)), q))
-        groups.append((label, runs))
+    for _, runs in groups:
+        for d in runs:
+            runs[d].sort(key=lambda x: x[0])
+    if common:
+        # only the seeds every LABEL has for the design, so that medians compare like with like
+        for d in {d for _, runs in groups for d in runs}:
+            have = [set(s for s, _ in runs[d]) for _, runs in groups if d in runs]
+            keep = set.intersection(*have)
+            for _, runs in groups:
+                if d in runs:
+                    runs[d] = [x for x in runs[d] if x[0] in keep]
     designs = []
     for _, runs in groups:
         for d in runs:

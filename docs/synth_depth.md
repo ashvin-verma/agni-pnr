@@ -179,6 +179,10 @@ Three checks, all on the netlists that were routed.
 The reset and I/O contract cannot move: abc is handed combinational logic only. The flops, their
 initial values, the ports and the memories are the cells the front end made.
 
+The default path is untouched (the only Rust change is the unit test of 1.3): `cargo test --release`
+193 passed, 0 failed; `farm farm/suite.yaml` routes identical on all 7 designs; picorv32+macro p11
+`route_state_hash` 6c0f20dd73808367, full bar, as on master 4078b1f.
+
 ## 5. What else was tried
 
 Static numbers are cells / gate delay + 2 rt per level; the recipe is 5675 / 86 on picorv32+macro,
@@ -198,12 +202,12 @@ Static numbers are cells / gate delay + 2 rt per level; the recipe is 5675 / 86 
 | Level-aware rewriting in place of `dc2`: `dc2 -l` | 5876 / 165; twice 5842 / 195 | | no: half the gain, more cells |
 | `resyn2` (balance, rewrite, refactor) before the choices | 5922 / 99 | | no |
 | `compress2rs`-style area script on our library | 5650 / 201 | | no |
-| No structural choices (`&nf` straight after `strash`) | 6531 / 102; SHA-256 12833 / 210 | SHA_NODCH | no: the choices are worth 13% of the cells and 16% of the depth on picorv32 |
-| Mapper without area recovery (`map -r`) | 6621 / 86; endpoints within 10% of the worst 34 -> 6 | | no: the worst path is the same, 17% more cells buy slack on paths that were not critical |
+| No structural choices (`&nf` straight after `strash`) | 6531 / 102; SHA-256 12833 / 210 | | no: the choices are worth 13% of the cells and 16% of the depth on picorv32 |
+| Mapper without area recovery (`map -r`) | 6621 / 86; endpoints within 10% of the worst 34 -> 6 | picorv32 249 -> 254, 180 -> 176 | no: the worst path is the same; 17% more cells and 10% more wire buy slack on paths that were not critical, and the placed period does not move |
 | A delay target for the mapper (`&nf -D`, `map -D`) | the same netlist | | nothing: the mapper relaxes a target it cannot meet to the best it found |
 | Wire hop in the library: 0 / 1 / 2 / 3 / 4 rt | 5828 / 93, 5713 / 88, 5675 / 86, 5633 / 87, 5629 / 89 | | 2 rt kept: 1 to 4 rt are within 3% of each other, no hop is 8% deeper with 3% more cells |
-| Enable flops on the CPUs (`dfflegalize -cell $_DFFE_PP_`, one abc run) | picorv32 5479 / 86, pico_soc_rf 5496 / 83, tdma 16606 / 85 | DFFE_SCREEN | DFFE_VERDICT |
-| Carry-save SHA-256 round by hand (RTL experiment, vectors equal) | merged round sums 12454 / 179 (Sklansky 12854 / 159); with carry-save W 13254 / 138 (Sklansky 13591 / 120) | CSA_SCREEN | CSA_VERDICT |
+| Enable flops on the CPUs (`dfflegalize -cell $_DFFE_PP_`, one abc run) | picorv32 5479 / 86, pico_soc_rf 5496 / 83, tdma 16606 / 85 | not screened | open (section 10): 3-4% fewer cells at the same depth |
+| Carry-save SHA-256 round by hand (RTL experiment, vectors equal) | merged round sums 12454 / 179 (Sklansky 12854 / 159); with carry-save W 13254 / 138 (Sklansky 13591 / 120) | not screened | open (section 10): a change to the design's RTL, not a synthesis option |
 
 ## 6. Placement screens (gpl only, 16 seeds)
 
@@ -249,12 +253,13 @@ The same with the I/O arcs left out (`--io-untimed`: register-to-register paths 
 
 Every run is the full flow (`agni-pnr flow`, gpl placement, default configuration of the design's
 farm file plus the netlist, the seed and `place.layers`), signed off in MCHPRS. Period = 1.10 x raw
-STA; raw STA = reg2reg + clock high here on every design but picorv32+macro in 2D (8.2). Medians over
-the seeds; "bar n/n" = runs that meet the full bar (0 failed nets, 0 HARD, 0 router / hold
-violations, lockstep clean, 0 burnouts, LVS PASS, CHECK PASS). Blocks are the placed blocks of the
-schematic; "hard-pass failed" is the routability signal (nets the first routing pass left for the
-repair tiers); route times are on a loaded machine (5-9 jobs in parallel) and only orders of
-magnitude.
+STA; raw STA = reg2reg + clock high on every run but three of the recipe's on picorv32+macro (2D
+seeds 2 and 3, 4 layers seed 3), where a flop-to-port path is 2 to 9 rt above it (8.2). The tables
+give medians over the seeds both netlists have; "bar n/n" = runs that meet the full bar (0 failed
+nets, 0 HARD, 0 router / hold violations, lockstep clean, 0 burnouts, LVS PASS, CHECK PASS). Blocks
+are the placed blocks of the schematic; "hard-pass failed" is the routability signal (nets the
+first routing pass left for the repair tiers); route times are on a loaded machine (4-9 jobs in
+parallel, on different days) and only orders of magnitude.
 
 **2D**
 
@@ -264,12 +269,12 @@ magnitude.
 | picorv32+macro | depth | 402 / 380 / 455 | **402** (0.99x) | 365 | 286 | 79 | 5675 | 2.25M | 1648x1152 | 26 | 376 | 3/3 |
 | pico_soc_rf | today | 384 / 349 / 347 | **349** | 317 | 251 | 67 | 5673 | 1.94M | 1360x1360 | 18 | 280 | 3/3 |
 | pico_soc_rf | depth | 280 / 321 / 301 | **301** (0.86x) | 273 | 202 | 67 | 5717 | 2.05M | 1392x1376 | 18 | 340 | 3/3 |
-| pico_tdma8n_rf | today | 547 / 500 / 565 | **547** | 497 | 393 | 84 | 16531 | 7.64M | 2400x2400 | 140 | 1205 | 3/3 |
+| pico_tdma8n_rf | today | 547 | **547** | 497 | 393 | 104 | 16531 | 7.72M | 2400x2400 | 140 | 1236 | 1/1 |
 | pico_tdma8n_rf | depth | 487 | **487** (0.89x) | 442 | 376 | 66 | 16864 | 7.78M | 2432x2432 | 116 | 707 | 1/1 |
 | SERV | today | 315 / 403 / 336 | **336** | 305 | 245 | 63 | 5343 | 1.87M | 1408x1392 | 44 | 1253 | 3/3 |
 | SERV | depth | 326 / 322 / 295 | **322** (0.96x) | 292 | 237 | 47 | 3700 | 1.44M | 1248x1248 | 41 | 322 | 3/3 |
-| SHA-256 | today | 602 / 581 / 559 | **581** | 528 | 450 | 78 | 12868 | 5.72M | 2128x2112 | 31 | 1098 | 3/3 |
-| SHA-256 | depth | 647 | **647** (1.11x) | 588 | 511 | 77 | 11939 | 5.14M | 2064x2048 | 40 | 983 | 1/1 |
+| SHA-256 | today | 602 | **602** | 547 | 456 | 91 | 12868 | 5.58M | 2128x2112 | 30 | 1079 | 1/1 |
+| SHA-256 | depth | 647 | **647** (1.07x) | 588 | 511 | 77 | 11939 | 5.14M | 2064x2048 | 40 | 983 | 1/1 |
 
 **4 layers** (`place.layers: 4`)
 
@@ -281,7 +286,8 @@ magnitude.
 | pico_soc_rf | depth | 296 / 277 | **286** (0.84x) | 260 | 194 | 66 | 5717 | 1.72M | 720x720 | 20 | 214 | 2/2 |
 | SERV | today | 215 / 223 | **219** | 198 | 172 | 26 | 5343 | 1.33M | 704x704 | 22 | 221 | 2/2 |
 | SERV | depth | 207 / 184 | **196** (0.89x) | 178 | 146 | 32 | 3700 | 1.06M | 624x624 | 16 | 118 | 2/2 |
-| SHA-256 | today | 477 / 439 / 512 | **477** | 433 | 390 | 38 | 12868 | 3.92M | 1072x1056 | 46 | 883 | 3/3 |
+| SHA-256 | today | 477 / 439 | **458** | 416 | 376 | 40 | 12868 | 3.91M | 1072x1056 | 44 | 880 | 2/2 |
+| SHA-256 | depth | 384 / 403 | **394** (0.86x) | 358 | 322 | 35 | 11939 | 3.90M | 1040x1024 | 50 | 885 | 2/2 |
 
 Per run (in2reg + apply and clk2out are the other terms of the raw period):
 
@@ -333,8 +339,24 @@ Per run (in2reg + apply and clk2out are the other terms of the raw period):
 | SHA-256 | today | 1 | pass | 433 | 390 | 43 | 162 + 53 | 296 | **477** | 12868 | 3.92M | 1072x1056 | 41 | 883 | 1082 |
 | SHA-256 | today | 2 | pass | 399 | 363 | 36 | 161 + 50 | 306 | **439** | 12868 | 3.91M | 1072x1056 | 46 | 877 | 1089 |
 | SHA-256 | today | 3 | pass | 465 | 427 | 38 | 191 + 60 | 315 | **512** | 12868 | 3.92M | 1072x1056 | 67 | 980 | 1087 |
+| SHA-256 | depth | 1 | pass | 349 | 315 | 34 | 156 + 44 | 267 | **384** | 11939 | 3.79M | 1040x1024 | 56 | 762 | 1084 |
+| SHA-256 | depth | 2 | pass | 366 | 330 | 36 | 159 + 48 | 253 | **403** | 11939 | 4.01M | 1040x1024 | 45 | 1008 | 1085 |
 
-PEND_ROUTED_TEXT
+- **picorv32+macro**: 364 -> 261 rt at 4 layers (0.72x), every seed better (reg2reg 276 -> 179).
+  Unchanged in 2D, 405 -> 402 (8.2). Cost: 86 cells (+1.5%), 12% more blocks in 2D and 10% more at
+  4 layers, one more row of die: a prefix tree is more wire than a chain (gpl's wirelength +10-12%).
+- **pico_soc_rf**: 349 -> 301 in 2D (0.86x), 340 -> 286 at 4 layers (0.84x). 44 cells (+0.8%), 6% more
+  blocks.
+- **SERV**: 336 -> 322 in 2D (0.96x), 219 -> 196 at 4 layers (0.89x). 31% fewer cells, 23% and 20%
+  fewer blocks, 21% less die (1408x1392 -> 1248x1248, 704x704 -> 624x624).
+- **SHA-256**: 458 -> 394 at 4 layers on seeds 1 and 2 (0.86x), with 7% fewer cells and the same
+  blocks. PEND_SHA2D_ROUTED
+- **pico_tdma8n_rf**: 547 -> 487 in 2D on seed 1 (0.89x; today's seeds 2 and 3 are 500 and 565). 2%
+  more cells, 1% more blocks. Not routed at 4 layers: the 16-seed screen sees no change there
+  (299 -> 298, section 6).
+- **Routability**: hard-pass failures move both ways within the seeds' spread (2D: 46 -> 26,
+  18 -> 18, 44 -> 41, 140 -> 116; 4 layers: 20 -> 30, 20 -> 20, 22 -> 16, 44 -> 50); sink repair
+  clears all of them and every routed run of the recipe meets the full bar.
 
 ## 8. What binds now, and chain columns
 
@@ -357,6 +379,7 @@ print what the 12 worst endpoints are made of (medians over the runs):
 | SERV | today, 4 layers | 2 | 198 | 130 | 176 | 206 | 25 (13) | 74 (992) | 60 |
 | SERV | depth, 4 layers | 2 | 178 | 118 | 168 | 184 | 16 (9) | 67 (822) | 51 |
 | SHA-256 | depth, 2D | 1 | 588 | 362 | 580 | 592 | 6 (4) | 247 (2601) | 237 |
+| SHA-256 | depth, 4 layers | 2 | 358 | 191 | 312 | 352 | 73 (44) | 199 (2712) | 28 |
 
 - picorv32+macro at 4 layers, today: the worst endpoints carry 115 rt of gates on 60 levels and
   180 rt of wire. That is the ripple chain: 60 cells in a row cannot be next to each other and next
@@ -414,38 +437,48 @@ two that start at an input port. Inputs are taken to arrive `IN_RT` = 115 rt aft
 inputs change `apply` rt after the lever's rise and the flops launch `high` rt after it, so in gpl's
 frame the inputs arrive at `apply - high`. On the routed runs of section 7:
 
-| design | layers | `apply - high` (rt, by seed) | in2reg + apply against the raw period |
-|---|---|---|---|
-| picorv32+macro | 2D | 58 / 75 / 57 (today 66 / 63 / 70) | 286-310 of 345-413 |
-| picorv32+macro | 4 | 2 / -1 (today 5 / -1) | 130-137 of 227-237 |
-| pico_soc_rf | 2D | -13 / -38 / -19 | 105-182 of 254-291 |
-| pico_soc_rf | 4 | -13 | 146 of 269 |
-| pico_tdma8n_rf | 2D | today -22 / -21 / -23 | today 260-307 of 454-513 |
-| SERV | 2D, 4 | 25 / 12 / 27, 7 | 108-121 of 268-296, 59 of 188 |
-| SHA-256 | 2D, 4 | today -15 / 18 / 9, 10 / 14 / 22 | today 318-343 of 508-547, 211-251 of 399-465 |
+| design | layers | today: `apply - high` by seed | depth: `apply - high` by seed | in2reg + apply | raw period | least slack of the input class |
+|---|---|---|---|---|---|---|
+| picorv32+macro | 2D | 66 / 63 / 70 | 58 / 75 / 57 | 286 to 310 | 345 to 413 | 35 |
+| picorv32+macro | 4 | 5 / -1 / 8 | 2 / -1 / -3 | 125 to 234 | 227 to 347 | 97 |
+| pico_soc_rf | 2D | -31 / -21 / -17 | -13 / -38 / -19 | 105 to 182 | 254 to 349 | 109 |
+| pico_soc_rf | 4 | -18 / -33 | -13 / -21 | 123 to 184 | 251 to 322 | 123 |
+| pico_tdma8n_rf | 2D | -22 / -21 / -23 | -13 | 233 to 307 | 442 to 513 | 194 |
+| SERV | 2D | 36 / 21 / 12 | 25 / 12 / 27 | 108 to 185 | 268 to 366 | 147 |
+| SERV | 4 | 19 / 15 | 7 / 16 | 58 to 60 | 167 to 202 | 109 |
+| SHA-256 | 2D | -15 / 18 / 9 | 42 | 318 to 399 | 508 to 588 | 189 |
+| SHA-256 | 4 | 10 / 14 / 22 | 10 / 12 | 200 to 251 | 349 to 465 | 149 |
 
-The constant is 40 to 150 rt late everywhere, and no input path is within 50 rt of the raw period on
-any run. In the placer they are critical: on picorv32+macro at 4 layers (recipe, seed 1) gpl's
-classes are in2reg 178, reg2reg 165, clk2out 156, in2out 147. gpl's period is the first, so it has no
-reason to shorten a register path that is under it, and a register path under the floor is free to
-grow up to it.
+The constant is 40 to 150 rt late on every design, and at sign-off the input class has 97 rt of
+slack or more on every run but one (picorv32+macro in 2D, 35 to 127). In the placer it is critical:
+on picorv32+macro at 4 layers (recipe, seed 1) gpl's classes are in2reg 178, reg2reg 165, clk2out
+156, in2out 147. gpl's period is the first, so it has no reason to shorten a register path that is
+under it, and a register path under that floor is free to grow up to it.
 
 While the ripple chains were 60 levels deep this did not matter: reg2reg was the placer's worst
-class by a margin. With the recipe it decides two results:
+class by a margin. With the recipe it shows in two places:
 
+- **How much of the gain the CPUs keep.** Register paths alone improve 20% in 2D and 37% at 4
+  layers on picorv32+macro (section 6); with the input classes in, gpl reports 5% and 28%.
 - **SHA-256 in 2D.** The design reads its registers back through a bus multiplexer, an
   input-to-output path (`address` -> `read_data`). abc builds it as a tree of 2:1 MUX cells in
   today's netlist and with `&synch2` (`address[0]` feeds 132 cells directly), and as a decoder with
-  AND-OR planes with the recipe (no address bit feeds more than 12). In gpl's model the second form is
-  much slower to place: the recipe's seed 1 has in2out 461 (reg2reg 420, in2reg 377, clk2out 359)
-  where today's three seeds have reg2reg 395-413 on top and in2out 355-378. gpl optimises the
-  multiplexer, the register paths are left at 420 and route to 511: period 647 against 602 today on
-  that seed. At sign-off in2out is 363 + apply 119 of a raw period of 588: 105 rt of slack on the
-  path the placer worked on.
-- **How much of the gain the CPUs keep.** Register paths alone improve 20% in 2D and 37% at 4
-  layers on picorv32+macro (section 6); with the input classes in, gpl reports 5% and 28%.
+  AND-OR planes with the recipe (no address bit feeds more than 12). In gpl's model the recipe's
+  seed 1 has in2out 461 on top (reg2reg 420, in2reg 377, clk2out 359) where today's three seeds have
+  reg2reg 395-413 on top and in2out 355-378. gpl works on the multiplexer, the register paths are
+  left at 420 and route to 511: period 647 against 602 today on that seed, with 105 rt of slack at
+  sign-off on the path the placer worked on (in2out 363 + apply 119 of a raw period of 588).
 
-`place.gpl_args: ["--in-rt", "N"]` sets the constant today, with no code change. PEND_INRT_RESULTS
+`place.gpl_args: ["--in-rt", "N"]` sets the constant today, with no code change. SHA-256 in 2D,
+16 gpl seeds, placement STA mean +- s.e. (median):
+
+| SHA-256, 2D | today | depth | `&synch2` |
+|---|---|---|---|
+| default (`IN_RT` 115) | 403 +- 3 (401) | 499 +- 47 (451) | 348 +- 5 (341) |
+| `--in-rt 0` | 383 +- 3 (382) | 374 +- 2 (376) | 305 +- 6 (299) |
+
+With the inputs at their real arrival the recipe's netlist places like today's and its spread is
+gone. PEND_INRT_RESULTS
 
 ### 8.4 pico_tdma8n_rf: paths between memory macros
 
@@ -455,13 +488,16 @@ The MNIST chip has 20 macros (11 register-file macros, 9 ROMs). Its worst endpoi
     439 = high 66 + skew 125 + c2q 85 + gates 32 (8) + wire 129 (1723 blocks) + setup 2    result RAM of column 7 -> CPU register file
 
 The path starts with 85 rt of macro access, has 8 gates, and runs between two macros whose places
-set the wire and the skew (launch clock at 258 rt, capture at 133). PEND_TDMA
+set the wire and the skew (launch clock at 258 rt, capture at 133): synthesis has 32 rt of the
+439. Period 547 -> 487 on that seed. At 4 layers the screens see no change (299 -> 298, section 6)
+and no run was routed.
 
 ### 8.5 Chain columns
 
 docs/routing_3d.md (question 2 of its section 6) proposes chain columns as a 1-2 week placement
 feature: find the bit-slice chains, pin each as a column of aligned cells, place the rest around
-them. Its experiment on picorv32+macro at 4 layers, on dense rows:
+them. Its experiment on picorv32+macro at 4 layers, on dense rows (`synthesis.cells.mux: cmp`,
+`place.spacing_z_override: 6`), against this note's runs on default rows:
 
 | picorv32+macro, 4 layers | period by seed | worst-path wire |
 |---|---|---|
@@ -470,7 +506,6 @@ them. Its experiment on picorv32+macro at 4 layers, on dense rows:
 | today's netlist, dense rows | 368 / 328 / 346 | 152 rt |
 | today's netlist, dense rows + the two counter chains pinned as columns | 302 / 304 / 304 | 71-80 rt |
 | **depth recipe, default rows, nothing pinned** | **250 / 261 / 268** | 103 rt |
-| depth recipe, dense rows | PEND_DENSE | |
 
 **Depth-aware synthesis makes chain columns unnecessary.** The columns shortened the wire of a
 60-cell chain; the recipe removes the chain. Nothing in the netlist is deeper than 28 cells (the
@@ -483,7 +518,7 @@ columns broken up by the macro's rows, 322 on dense rows without them; the recip
 
 What is left of the counters is not a chain to pin: on the recipe's runs they are still among the
 worst endpoints of some seeds (count_instr at 4 layers seed 1: 11-19 levels, 77-90 rt of wire),
-as a prefix tree whose 64 flops the placer has no reason to pull together (8.3). PEND_DENSE_TEXT
+as a prefix tree whose 64 flops the placer has no reason to pull together (8.3).
 
 ## 9. Recommendation
 
@@ -526,12 +561,15 @@ affected: its netlists are small, have no carries worth the name, and can stay a
    the recipe.
 4. **The mapper relaxes every path to the design's worst delay.** The 64-bit counters are 11 levels
    as a block and 28 in picorv32, because 86 rt is allowed. Mapping without area recovery keeps the
-   short paths short at 17% more cells (section 5). PEND_OPEN4
+   short paths short at 17% more cells, and the placed period does not move (254 / 176 against
+   249 / 180, section 5): what holds the counters where they are is the placer's floor (8.3), not
+   their depth.
 5. **SHA-256's adders in series.** A hand-written carry-save round (experiment, not in the tree)
    reaches 138 rt of static depth against 203, and 120 with a Sklansky final adder. It is an
-   arithmetic rewrite in front of the mapper; `synth -arith_tree` does not find it. PEND_OPEN5
-6. **Enable flops on the CPUs** (`$_DFFE_PP_`, one abc run): 3-4% fewer cells at the same depth.
-   PEND_OPEN6
+   arithmetic rewrite in front of the mapper; `synth -arith_tree` does not find it. Not placed or
+   routed.
+6. **Enable flops on the CPUs** (`$_DFFE_PP_`, one abc run): 3-4% fewer cells at the same depth
+   (picorv32+macro 5479, pico_soc_rf 5496). Not placed or routed.
 7. **Yosys' result depends on how the session starts** (identifier order): the same commands give
    5675 or 5718 cells on picorv32+macro (86 or 83 rt). Differences of that size between two recipes
    are noise.
