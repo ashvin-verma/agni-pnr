@@ -63,3 +63,29 @@ python tools/mc/clockgen.py merge RUN/X_maze_clocked.vanilla.schem clock.schem -
   (`labels/pico_disp.labels.json` is copied next to the merged schematic).
 - Starting it in the world: `run` on, wait three clock periods, then `resetn` on. After `run` off,
   wait a minute before `run` on again.
+
+## Testing a build inside the game
+
+`selftest.py` writes the pack of `schem2pack.py` plus a test of every design that the game runs
+itself: `/function agni:test_<design>` flips the levers per vector of the design's `.tv` file on the
+sign-off's schedule, reads the output pads and prints `PASS n/n` or the failing vectors;
+`/function agni:test_all` runs every design, `/function agni:test_stop` stops and restores the
+levers. How it works, what was checked in MCHPRS and what only the game can confirm:
+`docs/mc_selftest.md`.
+
+```sh
+python tools/mc/selftest_timing.py --exe agni-pnr --in designs.json --out manifest.json --run-dir RUNS
+python tools/mc/selftest.py out/pack --jar "%APPDATA%/.minecraft/versions/26.4/26.4.jar" --manifest manifest.json
+python tools/mc/selftest_check.py --exe agni-pnr --pack out/pack --manifest manifest.json --version-json version.json --out out/check
+```
+
+- `selftest_timing.py` takes period, high time and input lead from `sim-mc-clocked --sta` and refuses
+  them unless that run's schematic is block for block the one the pack places.
+- `selftest_check.py` runs the pack's functions in `mcfn.py`, an interpreter of the commands the pack
+  uses, on an MCHPRS world (`agni-pnr world-serve`): good builds must pass in four timing models,
+  broken ones must fail.
+- `--tests-only` writes the tests without tiles, to lay beside the pack a build was placed from. A
+  manifest entry with `free_run` tests a design on its own clock (the CPU): clock period and high
+  time every cycle, the displayed values and how many cycles each stays.
+- In this pack `agni:<design>` and `agni:all` force-load the area before placing and record where
+  each build stands; the tests need that record.

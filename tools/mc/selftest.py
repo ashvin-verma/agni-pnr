@@ -130,10 +130,21 @@ class Design:
                 raise ValueError(f"{self.name}: max_vectors on a clocked design would skip state")
             n, m = len(self.vectors), entry["max_vectors"]
             self.vectors = [self.vectors[round(i * (n - 1) / (m - 1))] for i in range(m)]
+        # a design on its own clock generator (tools/mc/clockgen.py): two levers, outputs over time
+        self.free = entry.get("free_run")
+        if self.free:
+            self.tv_clock, self.clock = self.clock, None
+            ck = self.ports.get("clock", {})
+            entry.setdefault("period", ck.get("period"))
+            entry.setdefault("high", ck.get("high"))
+            if not entry["period"] or not entry["high"]:
+                raise ValueError(f"{self.name}: free_run needs the clock's period and high time (the sidecar's `clock`)")
         self.period = int(entry["period"])
         self.levers = {}  # input name -> (pos, off state, on state, wire beside it or None)
         self.audit = []
         names = self.ins + ([self.clock] if self.clock else [])
+        if self.free:
+            names = [self.free["run"], self.free["reset"]]
         for n in names:
             if n not in self.ports["inputs"]:
                 raise ValueError(f"{self.name}: input {n} of {entry['tv']} has no pad in the sidecar")
@@ -176,13 +187,63 @@ class Design:
                 c = self.ports.get("const_outputs", {}).get(n)
                 if c is not None and e is not None and bool(e) != bool(c):
                     raise ValueError(f"{self.name}: vector {vi + 1} expects {n}={e} but the output is tied to {int(c)}")
-        if self.clock:
+        self.nv = len(self.vectors)
+        if self.free:
+            self.init_free()
+        elif self.clock:
             self.high, self.lead = int(entry["high"]), int(entry["in_lead"])
             if not (0 < self.high < self.period and 0 < self.lead < self.period):
                 raise ValueError(f"{self.name}: high {self.high} and in_lead {self.lead} must lie inside the period {self.period}")
         else:
             self.step = self.period + GUARD_RT + (LAMP_RT if self.lamps else 0)
         self.slack = self.period - int(entry["raw"]) if entry.get("raw") else None
+
+    def init_free(self):
+        """The expected outputs as runs: from the cycle whose edge takes reset in, [(bits, cycles)].
+        State 0 is the reset state; states 1..values must each last exactly their cycles."""
+        f = self.free
+        self.high = int(self.entry["high"])
+        if not (2 <= self.high <= self.period - 2):
+            raise ValueError(f"{self.name}: high {self.high} must leave two ticks on each side of the period {self.period}")
+        col = self.ins.index(f["reset"])
+        on = [i for i, (iv, _) in enumerate(self.vectors) if iv[col] == 1]
+        if not on:
+            raise ValueError(f"{self.name}: {f['reset']} is never 1 in the vectors")
+        runs = []
+        for iv, ev in self.vectors[on[0]:]:
+            if iv[col] != 1:
+                break
+            if runs and runs[-1][0] == ev:
+                runs[-1][1] += 1
+            else:
+                runs.append([ev, 1])
+        self.nv = int(f.get("values", 3))
+        if len(runs) < self.nv + 3:
+            raise ValueError(f"{self.name}: the vectors hold {len(runs) - 2} complete values after reset, {self.nv} asked for")
+        self.states = [(ev, n) for ev, n in runs[: self.nv + 2]]
+        if any(v is None for ev, _ in self.states for v in ev):
+            raise ValueError(f"{self.name}: a don't-care output after reset: the runs of equal outputs are not defined")
+        c = self.ports["outputs"].get(self.tv_clock)
+        pad = self.ports.get("clock", {}).get("pad")
+        if (c is None or not self.block(tuple(c)).startswith("minecraft:redstone_wire")) and pad:
+            # the clock pad is a block the generator powers: the wire beside it shows the clock
+            c = next((q for q in ((pad[0] + 1, pad[1], pad[2]), (pad[0] - 1, pad[1], pad[2]), (pad[0], pad[1], pad[2] + 1), (pad[0], pad[1], pad[2] - 1))
+                      if self.block(q).startswith("minecraft:redstone_wire")), None)
+        if c is None or not self.block(tuple(c)).startswith("minecraft:redstone_wire"):
+            raise ValueError(f"{self.name}: no wire to read the clock from (outputs.{self.tv_clock} or beside clock.pad)")
+        self.clk_wire = tuple(c)
+        # cycles: the release at cycle 3, the reset state (an edge or two more than its run), the values
+        self.max_cycles = 3 + self.states[0][1] + 3 + sum(n for _, n in self.states[1:-1]) + 3
+
+    def state_text(self, i):
+        """What state i shows: four digits for a 7-segment display on seg[3 * (7 * d + s) + k], else its number."""
+        ev = dict(zip(self.outs, self.states[i][0]))
+        seg = {0b0111111: "0", 0b0000110: "1", 0b1011011: "2", 0b1001111: "3", 0b1100110: "4", 0b1101101: "5",
+               0b1111101: "6", 0b0000111: "7", 0b1111111: "8", 0b1101111: "9", 0b1000000: "-", 0: "_"}
+        try:
+            return "".join(seg[sum(ev[f"seg[{3 * (7 * d + sg)}]"] << sg for sg in range(7))] for d in (3, 2, 1, 0))
+        except KeyError:
+            return f"state {i}"
 
     # the schedule, in game ticks from the first step
     def timeline(self):
@@ -210,6 +271,8 @@ class Design:
         return steps
 
     def duration(self):
+        if self.free:
+            return 2 * (self.period + self.high + 8) + 2 * self.period * (self.max_cycles + 1)
         return self.timeline()[-1][0]
 
 
@@ -249,9 +312,9 @@ def gen_design(d, fns, place):
     base = f"zz/{n}"
     fq = f"{NS}:{base}"
     w, h, l = d.size
-    nv = len(d.vectors)
-    steps = d.timeline()
-    total = steps[-1][0]
+    nv = d.nv
+    steps = [] if d.free else d.timeline()
+    total = d.duration()
     secs = total / 20.0
 
     # --- where the build stands
@@ -315,7 +378,7 @@ def gen_design(d, fns, place):
 
     # --- start of a test
     fns[f"test_{n}"] = [
-        f"# agni: test {n} in the game: {nv} vectors of {os.path.basename(d.entry['tv'])}, {total} game ticks",
+        f"# agni: test {n} in the game: {nv} {'values' if d.free else 'vectors'} of {os.path.basename(d.entry['tv'])}, {total} game ticks",
         f"function {NS}:zz/init",
         f"execute if score #busy {OBJ} matches 1 run " + BUSY,
         f"execute unless score #busy {OBJ} matches 1 run function {fq}/start",
@@ -338,7 +401,8 @@ def gen_design(d, fns, place):
         f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t",
     ]
     how = (f"clock {d.period} rt, high {d.high} rt, inputs {d.lead} rt before the edge" if d.clock
-           else f"{d.step} rt per vector")
+           else f"on its own clock of {d.period} rt, at most {d.max_cycles} cycles" if d.free else f"{d.step} rt per vector")
+    what = "display values" if d.free else "vectors"
     fns[f"{base}/begin"] = setup + [
         f"scoreboard players set #pass {OBJ} 0",
         f"scoreboard players set #fail {OBJ} 0",
@@ -346,7 +410,7 @@ def gen_design(d, fns, place):
         f"scoreboard players set #k {OBJ} 0",
     ] + [f"execute store result score #{ax} {OBJ} run data get storage {NS}:site {n}.{ax}" for ax in "xyz"] + [
         f'data modify storage {NS}:t s set value "load"',
-        say((f"agni test {n}: {nv} vectors, build at ", "aqua"), ("score", "#x", "aqua"), (" ", "aqua"), ("score", "#y", "aqua"), (" ", "aqua"),
+        say((f"agni test {n}: {nv} {what}, build at ", "aqua"), ("score", "#x", "aqua"), (" ", "aqua"), ("score", "#y", "aqua"), (" ", "aqua"),
             ("score", "#z", "aqua"), (f", {how}; {total} game ticks ({secs:.0f} s at 20 ticks/s)", "aqua")),
         f"function {NS}:zz/go",
     ]
@@ -381,20 +445,33 @@ def gen_design(d, fns, place):
     for i, (_, v) in enumerate(lev):
         restore.append(f"execute if score #L{i} {OBJ} matches 0 run setblock {rel(v[0])} {v[1]}")
         restore.append(f"execute if score #L{i} {OBJ} matches 1 run setblock {rel(v[0])} {v[2]}")
+    if d.free:
+        # The clock ring remembers a pulse for a period: a lever put back on too soon doubles the
+        # clock. The test leaves the design stopped and in reset, whatever it was doing before.
+        restore = [f"setblock {rel(d.levers[d.free[k]][0])} {d.levers[d.free[k]][1]}" for k in ("reset", "run")]
     fns[f"{base}/restore"] = restore
+
+    def actual_line(lead):
+        parts = [lead]
+        for b, idx in groups(d.outs):
+            parts.append(f"{b}=")
+            for j in idx:
+                const = d.ports.get("const_outputs", {}).get(d.outs[j])
+                parts.append(str(int(const)) if d.pads[d.outs[j]] is None else ("score", f"#o{j}"))
+            parts.append(" ")
+        return say(*parts)
+    reads = [f"execute store success score #o{j} {OBJ} unless block {rel(d.pads[name])} minecraft:redstone_wire[power=0]"
+             for j, name in enumerate(d.outs) if d.pads[name] is not None]
 
     # --- the vectors: what applies and what checks each one; a failing one gets its own function
     apply, check = {}, {}
     every = max(1, math.ceil(nv / 8))
-    for k, (iv, ev) in enumerate(d.vectors):
+    for k, (iv, ev) in enumerate([] if d.free else d.vectors):
         a = []
         for name, v in zip(d.ins, iv):
             a += lever_cmds(d, name, v)
         apply[k] = a
-        c = []
-        for j, name in enumerate(d.outs):
-            if d.pads[name] is not None:
-                c.append(f"execute store success score #o{j} {OBJ} unless block {rel(d.pads[name])} minecraft:redstone_wire[power=0]")
+        c = list(reads)
         c.append(f"scoreboard players set #bad {OBJ} 0")
         c.append(f"scoreboard players set #badl {OBJ} 0")
         for j, name in enumerate(d.outs):
@@ -414,13 +491,6 @@ def gen_design(d, fns, place):
         if nv > 16 and (k + 1) % every == 0 and k + 1 < nv:
             c.append(say((f"agni test {n}: {k + 1} of {nv} vectors, ", "gray"), ("score", "#fail", "gray"), (" failed", "gray")))
         check[k] = c
-        actual = ["  actual:   "]
-        for b, idx in groups(d.outs):
-            actual.append(f"{b}=")
-            for j in idx:
-                const = d.ports.get("const_outputs", {}).get(d.outs[j])
-                actual.append(str(int(const)) if d.pads[d.outs[j]] is None else ("score", f"#o{j}"))
-            actual.append(" ")
         detail = f"execute if score #fail {OBJ} matches ..{DETAIL} run "
         fns[f"{base}/f{k}"] = [
             f"scoreboard players add #fail {OBJ} 1",
@@ -428,8 +498,10 @@ def gen_design(d, fns, place):
                          *([(", ", "red"), ("score", "#badl", "red"), (" pad lamps wrong", "red")] if d.lamps else [])),
             detail + say("  inputs:   " + bits_text(d, d.ins, iv)),
             detail + say("  expected: " + bits_text(d, d.outs, ev)),
-            detail + say(*actual),
+            detail + actual_line("  actual:   "),
         ]
+    if d.free:
+        gen_free(d, fns, fq, base, reads, actual_line)
 
     # --- the schedule: one function per game tick that has something to do
     for i, (t, acts) in enumerate(steps):
@@ -448,7 +520,14 @@ def gen_design(d, fns, place):
             s.append(f"function {fq}/done")
         fns[f"{base}/t{i}"] = s
     settle = 2 * (d.period + GUARD_RT + LAMP_RT)
-    fns[f"{base}/done"] = [
+    clock_verdict = [] if not d.free else [
+        f"execute unless score #cbad {OBJ} matches 0 run scoreboard players add #fail {OBJ} 1",
+        f"execute unless score #cbad {OBJ} matches 0 run " + say((f"agni test {n}: clock: ", "red"), ("score", "#cbad", "red"),
+            (f" reads off a clock of period {d.period} rt, high {d.high} rt, in ", "red"), ("score", "#cyc", "red"), (" cycles", "red")),
+        f"execute if score #cbad {OBJ} matches 0 if score #cyc {OBJ} matches 1.. run " + say((f"agni test {n}: clock: period {d.period} rt and high {d.high} rt exact in each of ", "gray"),
+            ("score", "#cyc", "gray"), (" cycles", "gray")),
+    ]
+    fns[f"{base}/done"] = clock_verdict + [
         f"function {fq}/restore",
         f'data modify storage {NS}:t s set value "fin"',
         f"schedule function {NS}:zz/go {settle}t",
@@ -458,7 +537,7 @@ def gen_design(d, fns, place):
         f"execute unless score #res {OBJ} matches 4 run scoreboard players set #res {OBJ} 2",
         f"execute unless score #res {OBJ} matches 4 if score #fail {OBJ} matches 0 if score #drv {OBJ} matches 0 if score #pass {OBJ} matches {nv} run scoreboard players set #res {OBJ} 1",
         f"execute if score #res {OBJ} matches 1 run " + say((f"agni test {n}: PASS ", "green"), ("score", "#pass", "green"), (f"/{nv}", "green")),
-        f"execute if score #res {OBJ} matches 2 run " + say((f"agni test {n}: FAIL ", "red"), ("score", "#pass", "red"), (f"/{nv} vectors passed", "red")),
+        f"execute if score #res {OBJ} matches 2 run " + say((f"agni test {n}: FAIL ", "red"), ("score", "#pass", "red"), (f"/{nv} {what} passed", "red")),
         f"execute if score #res {OBJ} matches 2 unless score #drv {OBJ} matches 0 run "
         + say(("  harness: ", "red"), ("score", "#drv", "red"),
               (" lever writes did not move the wire beside the lever: a setblock that updates nothing, or a broken lever pad", "red")),
@@ -474,11 +553,119 @@ def gen_design(d, fns, place):
         say((f"agni: stopped {n}; levers and force-loading are as they were", "yellow")),
     ]
     read_slack = d.period - d.lead - int(d.entry["clk2out"]) if d.clock and d.entry.get("clk2out") is not None else None
-    return {"name": n, "vectors": nv, "game_ticks": total, "clocked": bool(d.clock), "period": d.period,
+    return {"name": n, "vectors": nv, "game_ticks": total, "clocked": bool(d.clock), "free_run": bool(d.free), "period": d.period,
             "high": getattr(d, "high", None), "in_lead": getattr(d, "lead", None), "step": getattr(d, "step", None),
             "slack": d.slack, "read_slack": read_slack, "size": list(d.size), "forceload": len(rects), "wait_columns": len(xs) * len(zs),
             "levers": {k: list(v[0]) for k, v in d.levers.items()}, "pads": {k: (list(v) if v else None) for k, v in d.pads.items()},
             "lamps": {k: list(v) for k, v in d.lamps.items()}, "audit": d.audit}
+
+
+def gen_free(d, fns, fq, base, reads, actual_line):
+    """A design on its own clock: start the clock, find its edge, check its period and high time in
+    every cycle, release reset, then follow the outputs once a cycle through the expected runs."""
+    n, p, h, nv = d.name, d.period, d.high, d.nv
+    run, rst = d.free["run"], d.free["reset"]
+    clk = rel(d.clk_wire)
+    low = f"block {clk} minecraft:redstone_wire[power=0]"
+    off_wait = 2 * (p + h + 8)
+    seek_max = 2 * (2 * p + 64)
+
+    def step(name, dt):
+        return [f'data modify storage {NS}:t s set value "{name}"', f"schedule function {NS}:zz/go {dt}t"]
+
+    fns[f"{base}/t0"] = lever_cmds(d, rst, 0) + lever_cmds(d, run, 0) + [
+        f"scoreboard players set #{v} {OBJ} 0" for v in ("cyc", "st", "n", "to", "cbad", "rel", "end")
+    ] + [say((f"agni test {n}: clock stopped, reset held; the clock starts in {off_wait} game ticks", "gray"))] + step("fr_on", off_wait)
+    fns[f"{base}/fr_on"] = lever_cmds(d, run, 1) + step("fr_seek", 1)
+    # every game tick until the clock wire goes high: the rise was in the tick before
+    fns[f"{base}/fr_seek"] = [
+        f"scoreboard players add #to {OBJ} 1",
+        f"execute store success score #c {OBJ} unless {low}",
+        f"execute if score #c {OBJ} matches 1 run function {fq}/fr_lock",
+        f"execute if score #c {OBJ} matches 0 if score #to {OBJ} matches ..{seek_max} run schedule function {NS}:zz/go 1t",
+        f"execute if score #c {OBJ} matches 0 if score #to {OBJ} matches {seek_max + 1}.. run function {fq}/fr_noclk",
+    ]
+    fns[f"{base}/fr_lock"] = [
+        say((f"agni test {n}: the clock runs (first rise ", "gray"), ("score", "#to", "gray"), (" game ticks after the lever)", "gray")),
+    ] + step("fr_e", 2 * p - 1)
+    fns[f"{base}/fr_noclk"] = [
+        say((f"agni test {n}: no rise at the clock pad within {seek_max} game ticks of the {run} lever", "red")),
+        f"scoreboard players add #fail {OBJ} 1",
+        f"function {fq}/done",
+    ]
+    # four reads a cycle: low in the tick of the rise, high one tick later, high in the tick of the
+    # fall, low one tick later. The outputs are read in the tick of the rise: the state the last edge left.
+    fns[f"{base}/fr_e"] = [
+        f"scoreboard players add #cyc {OBJ} 1",
+        f"execute unless {low} run scoreboard players add #cbad {OBJ} 1",
+        f"execute if score #rel {OBJ} matches 1 run function {fq}/fr_chk",
+        "title @a actionbar " + comp(f"agni test {n}: cycle ", ("score", "#cyc"), f" of at most {d.max_cycles}, ", ("score", "#pass"), f" of {nv} values seen"),
+    ] + step("fr_h", 2)
+    fns[f"{base}/fr_h"] = [f"execute if {low} run scoreboard players add #cbad {OBJ} 1"] + step("fr_g", 2 * h - 2)
+    fns[f"{base}/fr_g"] = [f"execute if {low} run scoreboard players add #cbad {OBJ} 1"] + step("fr_l", 2)
+    fns[f"{base}/fr_l"] = [
+        f"execute unless {low} run scoreboard players add #cbad {OBJ} 1",
+        f"execute if score #cyc {OBJ} matches 3 if score #rel {OBJ} matches 0 run function {fq}/fr_rel",
+        f"execute if score #end {OBJ} matches 0 if score #cyc {OBJ} matches {d.max_cycles}.. run function {fq}/fr_stuck",
+        f"execute if score #end {OBJ} matches 1 run function {fq}/done",
+        f"execute if score #end {OBJ} matches 0 run function {fq}/fr_cont",
+    ]
+    fns[f"{base}/fr_cont"] = step("fr_e", 2 * p - 2 * h - 2)
+    fns[f"{base}/fr_rel"] = lever_cmds(d, rst, 1) + [
+        f"scoreboard players set #rel {OBJ} 1",
+        say((f"agni test {n}: reset released in cycle 3; the display should show {', '.join(d.state_text(i) for i in range(1, nv + 1))}", "gray")),
+    ]
+    fns[f"{base}/fr_stuck"] = [
+        say((f"agni test {n}: after ", "red"), ("score", "#cyc", "red"), (" cycles the outputs are still in state ", "red"), ("score", "#st", "red"),
+            (f" of {nv + 1} (0 = reset)", "red")),
+        actual_line("  pads: "),
+        f"scoreboard players add #fail {OBJ} 1",
+        f"scoreboard players set #end {OBJ} 1",
+    ]
+    fns[f"{base}/fr_chk"] = reads + [
+        f"scoreboard players add #n {OBJ} 1",
+        f"execute store result storage {NS}:t i int 1 run scoreboard players get #st {OBJ}",
+        f"function {fq}/fr_cmp with storage {NS}:t",
+        f"execute unless score #m {OBJ} matches 0 run function {fq}/fr_next",
+    ]
+    fns[f"{base}/fr_cmp"] = [f"$function {fq}/st$(i)"]
+    fns[f"{base}/fr_len"] = [f"$function {fq}/ln$(i)"]
+    fns[f"{base}/fr_badm"] = [f"$function {fq}/bd$(i)"]
+    # the outputs left state i: it lasted #n - 1 cycles; the next state must be state i + 1
+    fns[f"{base}/fr_next"] = [
+        f"scoreboard players remove #n {OBJ} 1",
+        f"function {fq}/fr_len with storage {NS}:t",
+        f"scoreboard players add #st {OBJ} 1",
+        f"scoreboard players set #n {OBJ} 1",
+        f"execute store result storage {NS}:t i int 1 run scoreboard players get #st {OBJ}",
+        f"function {fq}/fr_cmp with storage {NS}:t",
+        f"execute unless score #m {OBJ} matches 0 run function {fq}/fr_badm with storage {NS}:t",
+        f"execute if score #m {OBJ} matches 0 if score #st {OBJ} matches {nv + 1} run scoreboard players set #end {OBJ} 1",
+    ]
+    for i, (ev, cycles) in enumerate(d.states):
+        fns[f"{base}/st{i}"] = [f"scoreboard players set #m {OBJ} 0"] + [
+            f"execute unless score #o{j} {OBJ} matches {ev[j]} run scoreboard players add #m {OBJ} 1"
+            for j, name in enumerate(d.outs) if d.pads[name] is not None]
+        text = d.state_text(i)
+        if i == 0 or i == nv + 1:
+            # the reset state lasts an edge or two more than in the vectors: the lever is not on a clock edge
+            fns[f"{base}/ln{i}"] = [f"# {text}: its length is not checked"]
+        else:
+            fns[f"{base}/ln{i}"] = [
+                f"execute if score #n {OBJ} matches {cycles} run scoreboard players add #pass {OBJ} 1",
+                f"execute unless score #n {OBJ} matches {cycles} run scoreboard players add #fail {OBJ} 1",
+                f"execute unless score #n {OBJ} matches {cycles} run " + say((f"agni test {n}: {text} stayed for ", "red"), ("score", "#n", "red"),
+                                                                             (f" cycles, {cycles} expected", "red")),
+            ]
+        prev = d.state_text(i - 1) if i else "power-up"
+        fns[f"{base}/bd{i}"] = [
+            say((f"agni test {n}: cycle ", "red"), ("score", "#cyc", "red"), (f": after {prev} the outputs should be {text}: ", "red"),
+                ("score", "#m", "red"), (" pads differ", "red")),
+            say("  expected: " + bits_text(d, d.outs, list(ev))),
+            actual_line("  actual:   "),
+            f"scoreboard players add #fail {OBJ} 1",
+            f"scoreboard players set #end {OBJ} 1",
+        ]
 
 
 def gen_common(designs, fns, offsets):
@@ -533,7 +720,7 @@ def gen_common(designs, fns, offsets):
     fns["zz/all_next"] = nxt
     done = [f"scoreboard players set #np {OBJ} 0", f"scoreboard players set #nf {OBJ} 0", f"scoreboard players set #ns {OBJ} 0"]
     for d in designs:
-        n, nv = d.name, len(d.vectors)
+        n, nv = d.name, d.nv
         done += [
             f"execute if score #r_{n} {OBJ} matches 1 run scoreboard players add #np {OBJ} 1",
             f"execute if score #r_{n} {OBJ} matches 2 run scoreboard players add #nf {OBJ} 1",
@@ -644,7 +831,7 @@ def main():
             # the pads are read when the next inputs go on, and a command's change lands one tick late
             sys.exit(f"{d.name}: period {d.period} - in_lead {d.lead} leaves {info['read_slack']} rt after clk2out {d.entry['clk2out']}: "
                      "the pads would be read before they settle; a longer period is needed")
-        print(f"{d.name}: {info['vectors']} vectors, {'clock %d/%d/%d rt' % (d.period, d.high, d.lead) if d.clock else '%d rt per vector' % d.step}, "
+        print(f"{d.name}: {info['vectors']} {'values' if d.free else 'vectors'}, {'clock %d/%d/%d rt' % (d.period, d.high, d.lead) if d.clock else 'own clock %d/%d rt' % (d.period, d.high) if d.free else '%d rt per vector' % d.step}, "
               f"{info['game_ticks']} game ticks, {len(d.levers)} levers, {len([p for p in d.pads.values() if p])} pads, {len(d.lamps)} lamps"
               + (f", read slack {info['read_slack']} rt" if info["read_slack"] is not None else ""))
     gen_common(designs, fns, offsets)

@@ -744,9 +744,7 @@ class Game:
             raise CommandError(f"place: no template {tid}")
         p = self.block_pos(t[2:5], ctx)
         if tid not in self.size_cache:
-            from schem2pack import read_nbt
-            import gzip
-            self.size_cache[tid] = list(read_nbt(gzip.open(self.pack.structures[tid]).read())["size"][1])
+            self.size_cache[tid] = template_size(self.pack.structures[tid])
         size = self.size_cache[tid]
         hi = tuple(p[i] + size[i] - 1 for i in range(3))
         chunks = {(cx, cz) for cx in range(p[0] >> 4, (hi[0] >> 4) + 1) for cz in range(p[2] >> 4, (hi[2] >> 4) + 1)}
@@ -956,6 +954,31 @@ class Game:
             n += 1
         self.run(settle)
         return n
+
+
+def template_size(path):
+    """The `size` of a structure file. schem2pack writes DataVersion, then size: read only that far."""
+    import gzip
+    import struct
+    with gzip.open(path) as f:
+        head = f.read(64)
+    try:
+        assert head[0] == 10
+        at = 3 + struct.unpack(">H", head[1:3])[0]
+        while True:
+            tag = head[at]
+            n = struct.unpack(">H", head[at + 1:at + 3])[0]
+            name = head[at + 3:at + 3 + n].decode()
+            at += 3 + n
+            if tag == 3 and name != "size":  # an int
+                at += 4
+            elif tag == 9 and name == "size" and head[at] == 3 and struct.unpack(">i", head[at + 1:at + 5])[0] == 3:
+                return list(struct.unpack(">3i", head[at + 5:at + 17]))
+            else:
+                raise AssertionError
+    except (AssertionError, IndexError, struct.error):
+        from schem2pack import read_nbt
+        return list(read_nbt(gzip.open(path).read())["size"][1])
 
 
 def in_range(v, r):
