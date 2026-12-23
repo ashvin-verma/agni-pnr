@@ -311,7 +311,7 @@ impl CellLibrary {
 
     /// Generate a shift loop macro (`shift::shift`), on the macro tier like
     /// the RAM. Timing: static analysis of its blocks plus a redpiler spot
-    /// check, cached by shape (`shift::timing`).
+    /// check, cached by shape (`shift::timed`).
     fn add_shift(&mut self, t: &str) {
         let (len, bits) = shift::parse_name(t).unwrap_or_else(|| panic!("bad shift loop macro name {}", t));
         if mem::macro_tier() == 0 {
