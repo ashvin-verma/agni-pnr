@@ -1147,6 +1147,10 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   Measured peaks: p11 170, SHA-256 1,550, pico_lm 2,799, tpu16 1,294, vx_soc2 1,002 (all cycles): at most
   4.3 % of the limit. It measures one workload; the static ceiling is the count of
   repeaters, torches and comparators.
+- **`sim-world` is also the capacity bench** (docs/capacity.md): `--tile NXxNZ` copies of a schematic in one
+  world, `--optimize` (redpiler as an MCHPRS server compiles it: 0.06 to 0.07 GB per million placed blocks instead
+  of 0.21 to 0.24, about 9 times the speed on the LM chip; ports are read at their lamps, burnout is NOT measured), `--tight`,
+  `--lap`, `--mem-limit-gb`. It is not a sign-off mode.
 - **`sim-world` measures by default now** (no `--interp`: every tick through the log; it measured nothing
   before) and prints how many torches reached 5, 6, 7, ... turn-offs and `VAN.BURN.2 digest`: the same lever script with and without `--interp all` gives
   the same digest when the engines agree. That checks any signed-off self-contained world (levers `clk`,
