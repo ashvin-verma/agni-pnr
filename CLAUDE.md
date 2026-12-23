@@ -827,6 +827,11 @@ local search on the real objective; fix the macros and re-place the cells around
   Rust then never moves a macro on large designs. 0-1 macro and edge macros: old code path.
 - `--macro-hold-w` (off): clock-skew proxy in the SA cost. `place.macro_pack: f` (was `AGNI_MACRO_PACK=f`; Rust, default 0.5):
   multi-macro die floor = padded macro footprints / f.
+- `place.macro_legal` (2026-12-23, branch macro-pack, `docs/routing_3d.md` section 5.9): slots (default: one macro
+  at a time to the nearest free slot, the die grows where there is none) / pack (`src/placer/macro_pack.rs`: all
+  macros of a plane give way a little under the placer's arrangement) / auto (pack above 1 layer, on 1 layer only
+  where the slots fail; proposed as the default). gpl `--macro-place pack` (`place.macro_place: pack`, opt-in) does
+  the same inside gpl and then moves the cells.
 - Benchmark designs: `examples/rom/gen_rombank.py` -> `rombank16`, `rombank32` (16/32 ROMs, 3 shapes,
   lanes in a ring), `rombank32b` (macro-bound die). `GPL_ARGS` passes gpl flags through `flow.sh`;
   `tools/gpl/macro_metrics.py` tabulates runs.
@@ -1140,3 +1145,27 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   before) and prints how many torches reached 5, 6, 7, ... turn-offs and `VAN.BURN.2 digest`: the same lever script with and without `--interp all` gives
   the same digest when the engines agree. That checks any signed-off self-contained world (levers `clk`,
   `resetn`) on both engines without the flow, in a minute or two.
+
+## Shift loop macro (branch shift-loop, 2026-12-23)
+
+`docs/ram_macro.md` section 8. A store written and scanned in a fixed order (a key/value cache): one
+chain of repeater latches per bit, one stage per word, moved one place per advance. 29.9 blocks^3 and
+13.1 placed blocks per bit at 512 x 64, against 448 and 91 for the RAM macro.
+- **Use**: RTL instances of `agni_shift #(.W, .L)` (or `agni_shift_bank`, which keeps all but one loop
+  still); synthesis reads `examples/shift/agni_shift_bb.v` (a black box, L must be set); then
+  `synthesis.memories.shift: macro`. Off by default. `examples/shift/demo.sh`, `farm/designs/shifttest.yaml`.
+- **One rule keeps a stage safe**: along a chain the next latch's lock switches at most 1 rt after this
+  latch's (`tl(next) <= tl(this) + d - 1`). Then no two ticks meet and nothing relies on a lock dropping
+  a scheduled tick; it still works at +3, is decided by tick order at +4 and fails at +5 (the window map
+  in 8.2). `shift::sta` checks every pair on the blocks. DRC reports VAN.PRI.2 (PRACTICE) on the
+  chains: the tie it warns about never happens under this rule.
+- **Ticks per game tick are the budget** (Java Edition runs 65,536 in the whole world): an advance of
+  512 x 64 runs 270,978 ticks, at most 4,050 in one game tick (static = measured). `macros.shift_ticks`
+  bounds the pick; a rail repeater at every stage is what spreads the wave. Never let two loops
+  advance in one clock without adding their peaks.
+- **In a chip** (8.8, 8.9): two loops of 512 x 64 at `place.layers: 4` pass the full bar at 200 rt
+  (`farm/designs/shiftbig.yaml`, 7 min); a body of more than 4 layers, which is what the pick gives from
+  128 x 32 up, always lies under the stack and its footprint sets the die (about 3,100 blocks^2 per kbit);
+  `macros.shift_layers: 4` lets it go inside for 1.6 to 2.0 times the footprint. The clock high time
+  comes from hold at the D pins; `signoff.hold_pad` covers macro pins (not run on a loop design).
+- **Geometry change = bump `shift::GEOMETRY_VERSION`** (the timing cache is keyed by it).
