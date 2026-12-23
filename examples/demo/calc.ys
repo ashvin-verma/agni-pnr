@@ -1,0 +1,6 @@
+# yosys -s calc.ys   (from examples/demo)
+read_verilog calc.v
+synth -top calc
+abc -g AND,NAND,OR,NOR,XOR,MUX
+clean
+write_json calc_synth.json

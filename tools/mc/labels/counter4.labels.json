@@ -1,0 +1,15 @@
+{
+ "title": "4-bit counter",
+ "desc": "counts up on each clock tick (lever on, then off); rst on = back to 0",
+ "groups": {
+  "q": "COUNT"
+ },
+ "ports": {
+  "clk": "CLOCK",
+  "rst": "reset",
+  "q[0]": "1s",
+  "q[1]": "2s",
+  "q[2]": "4s",
+  "q[3]": "8s"
+ }
+}

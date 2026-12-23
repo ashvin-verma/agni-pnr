@@ -276,6 +276,9 @@ pub struct McSim {
     /// output bits tied to a constant (no pad in the world; sidecar
     /// `const_outputs`): read as 0 / 15
     pub(crate) consts: HashMap<String, bool>,
+    /// pads standing on a redstone lamp (sidecar `lamps`): port bit -> the lamp
+    /// block. `run_test_vector` checks each against its pad after settling.
+    pub(crate) lamps: HashMap<String, BlockPos>,
     /// redstone ticks run so far (`tick`)
     pub now: u64,
     /// vanilla torch-burnout rule applied to every torch turn-off
@@ -358,7 +361,13 @@ impl McSim {
             now: 0,
             burn: Default::default(),
             consts: sidecar.const_outputs.iter().map(|(n, v)| (n.clone(), *v)).collect(),
+            lamps: sidecar.lamps.iter().map(|(n, p)| (n.clone(), to_world(p))).collect(),
         };
+        for (name, &pos) in &sim.lamps {
+            if !matches!(sim.world.get_block(pos), Block::RedstoneLamp { .. }) {
+                bail!("lamp of '{}' at {:?} is {:?}, expected a redstone lamp", name, pos, sim.world.get_block(pos));
+            }
+        }
 
         // sanity: every port position must hold a wire after paste — if
         // not, the sidecar and the block data disagree about origins
@@ -494,7 +503,7 @@ impl McSim {
             let p = at(b.pos);
             mchprs_redstone::update(world.get_block(p), &mut world, p);
         }
-        let mut sim = Self { world, inputs, outputs, clock_pins: Vec::new(), now: 0, burn: Default::default(), consts: Default::default() };
+        let mut sim = Self { world, inputs, outputs, clock_pins: Vec::new(), now: 0, burn: Default::default(), consts: Default::default(), lamps: Default::default() };
         sim.settle(4000);
         Ok(sim)
     }
@@ -730,7 +739,38 @@ impl McSim {
             }
             results.push((name.to_string(), *exp, actual));
         }
+        // pad lamps: lit exactly when the pad is powered (reported only when wrong)
+        for (name, want, lit) in self.lamp_mismatches() {
+            all_pass = false;
+            results.push((format!("lamp({})", name), want, lit));
+        }
         Ok((all_pass, results))
+    }
+
+    /// State of every pad lamp: (port bit, pad powered, lamp lit), sorted by name.
+    /// Meaningful once the world has settled (a lamp turns off 2 rt late).
+    pub fn lamp_states(&self) -> Vec<(String, bool, bool)> {
+        let mut out: Vec<(String, bool, bool)> = self
+            .lamps
+            .iter()
+            .map(|(name, &pos)| {
+                let pad = BlockPos::new(pos.x, pos.y + 1, pos.z);
+                let on = match self.world.get_block(pad) {
+                    Block::RedstoneWire(w) => w.power > 0,
+                    Block::Lever { powered, .. } => powered,
+                    _ => false,
+                };
+                let lit = matches!(self.world.get_block(pos), Block::RedstoneLamp { lit: true });
+                (name.clone(), on, lit)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Pad lamps whose state differs from their pad: (port bit, pad powered, lamp lit).
+    pub fn lamp_mismatches(&self) -> Vec<(String, bool, bool)> {
+        self.lamp_states().into_iter().filter(|(_, on, lit)| on != lit).collect()
     }
 }
 
@@ -806,7 +846,7 @@ mod tests {
                 clock_pins: Vec::new(),
                 now: 0,
                 burn: Default::default(),
-                consts: Default::default(),
+                consts: Default::default(), lamps: Default::default(),
             };
             sim.settle(64);
 
@@ -855,7 +895,7 @@ mod tests {
             clock_pins: Vec::new(),
             now: 0,
             burn: Default::default(),
-            consts: Default::default(),
+            consts: Default::default(), lamps: Default::default(),
         };
         sim.settle(32);
         sim.set_input("a", true).unwrap();
@@ -1053,7 +1093,7 @@ mod tests {
             clock_pins: Vec::new(),
             now: 0,
             burn: Default::default(),
-            consts: Default::default(),
+            consts: Default::default(), lamps: Default::default(),
         };
         sim.settle(16);
         assert_eq!(sim.read_output("y").unwrap(), 0);
@@ -1099,7 +1139,7 @@ fn probe_double_inverter() {
         clock_pins: Vec::new(),
         now: 0,
         burn: Default::default(),
-        consts: Default::default(),
+        consts: Default::default(), lamps: Default::default(),
     };
     sim.settle(64);
     for z in 0..8 { println!("OFF z={}: {:?}", z, sim.world.get_block(BlockPos::new(0,1,z))); }
@@ -1139,7 +1179,7 @@ fn gate_dff() {
         let p = BlockPos::new(origin.x + bp.pos.x, origin.y + bp.pos.y, origin.z + bp.pos.z);
         mchprs_redstone::update(world.get_block(p), &mut world, p);
     }
-    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new(), now: 0, burn: Default::default(), consts: Default::default() };
+    let mut sim = McSim { world, inputs: in_map, outputs: out_map, clock_pins: Vec::new(), now: 0, burn: Default::default(), consts: Default::default(), lamps: Default::default() };
     sim.settle(64);
 
     let q = |s: &McSim| s.read_output("Q").unwrap() > 0;

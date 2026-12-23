@@ -316,6 +316,7 @@ impl FlowResult {
             cell_positions: HashMap::new(),
             port_positions: HashMap::new(),
             probe_positions: vec![],
+            pinned: Default::default(),
         };
         for (i, c) in self.fabric.cells.iter().enumerate() {
             let sh = self.fabric.wraps[&c.cell_type].shift;
@@ -357,7 +358,7 @@ impl FlowResult {
             failed_nets: if self.pf.converged { 0 } else { self.pf.failed.len().max(1) },
             critical_path_ticks: 0,
         };
-        (pl, crate::router::RoutingResult { wires, repeaters, stats, violations: vec![], analog: vec![], cell_pad: Default::default(), filters: Default::default() })
+        (pl, crate::router::RoutingResult { wires, repeaters, stats, violations: vec![], analog: vec![], cell_pad: Default::default(), filters: Default::default(), pads: Default::default() })
     }
 
     /// Write `.schem` + `.ports.json` for McSim; returns the schem origin.

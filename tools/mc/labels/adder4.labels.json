@@ -1,0 +1,25 @@
+{
+ "title": "4-bit adder",
+ "desc": "sum = A + B + carry-in (0..31); cout is the 16s bit",
+ "groups": {
+  "a": "A (4 bits)",
+  "b": "B (4 bits)",
+  "sum": "SUM"
+ },
+ "ports": {
+  "a[0]": "A 1s",
+  "a[1]": "A 2s",
+  "a[2]": "A 4s",
+  "a[3]": "A 8s",
+  "b[0]": "B 1s",
+  "b[1]": "B 2s",
+  "b[2]": "B 4s",
+  "b[3]": "B 8s",
+  "sum[0]": "1s",
+  "sum[1]": "2s",
+  "sum[2]": "4s",
+  "sum[3]": "8s",
+  "cin": "carry in",
+  "cout": "carry out (16s)"
+ }
+}
