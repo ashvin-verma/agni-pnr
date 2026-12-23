@@ -8,9 +8,10 @@ tiles of a unified buffer by them, accumulates, applies bias + ReLU + shift + cl
 activations back to the unified buffer and puts the argmax of the last layer on a host port.
 
 `tpu16` (16x16 array, 19,357 cells, 18 macros) classifies a batch of 32 MNIST test images from
-reset in 247 clocks with only clk and resetn driven. Routed on four layers and signed off in MCHPRS at **263 rt**
-(§5): 7.7 clocks and **2,030 rt per image**, against 316,160 for the fast MNIST demo (156x) and
-540,960 for its baseline (266x), at 9137 / 10000 test accuracy against their 8501.
+reset in 247 clocks with only clk and resetn driven. Routed on four layers and signed off in
+MCHPRS at **263 rt** (§5; gpl seed 1, seed 2 is 259 rt): 7.7 clocks and **2,030 rt per image**,
+against 316,160 for the fast MNIST demo (156x) and 540,960 for its baseline (266x), at
+9137 / 10000 test accuracy against their 8501.
 
 Files: `examples/tpu/` (`tpu.v` the RTL, `tpu16.v` / `tpu8.v` the two builds, `tpu_prog.py` the
 integer reference + assembler + scheduler, `tpu_tb.v`, `train.py`, `run.sh`),
@@ -287,10 +288,14 @@ a machine shared with other jobs. Run directories and logs: `D:/agni-ops/tpu/` (
 |---|---|---|---|---|---|---|---|---|---|---|
 | tpu8 s1 (4 layers) | 5,636 (1,690) | 3 RF + 5 ROM | 768 x 768 | 774 x 57 x 772 | 2,031,053 | 27 -> 0 | 142 / 57 | **219 rt** (raw STA 199) | 0 failed nets, 0 HARD, 0 router / hold violations, 228 / 228 vectors, at-speed state 0 wrong, every-pin lockstep 0 of 229 cycles (17,808 pins, 268 rt), 0 burnouts (max 3 turn-offs per torch in 30 rt), LVS PASS, CHECK PASS | 536 s / 0.65 GB |
 | **tpu16 s1** (4 layers) | 19,357 (5,269) | 6 RF + 12 ROM | 1360 x 1360 | 1366 x 57 x 1363 | 6,211,166 (2.17M wire, 135k repeaters) | 117 -> 0 | 167 / 72 | **263 rt** (raw STA 239) | 0 failed nets, 0 HARD, 0 router / hold violations, 255 / 255 vectors, at-speed state 0 wrong of 4.7M reads, every-pin lockstep 0 of 256 cycles (60,286 pins, 385 rt), 0 burnouts (max 4), LVS PASS (39,950 connections), CHECK PASS | 2,097 s / 1.54 GB |
+| tpu16 s2 (4 layers) | 19,357 (5,269) | 6 RF + 12 ROM | 1360 x 1360 | 1368 x 57 x 1371 | 6,226,562 (2.18M wire, 136k repeaters) | 112 -> 0 | 168 / 67 | **259 rt** (raw STA 235) | 0 failed nets, 0 HARD, 0 router / hold violations, 255 / 255 vectors, at-speed state 0 wrong of 4.7M reads, every-pin lockstep 0 of 256 cycles (60,286 pins, 376 rt), 0 burnouts (max 4), LVS PASS (39,950 connections), CHECK PASS | 2,520 s / 1.63 GB |
 
-Everything in this table is measured. tpu16 s1 is 86 x 86 = 7,396 chunks; its wall time is 28 s
-of gpl, 773 s of place and route and 1,003 s of burnout measurement on the interpreted engine.
-The period is register paths (167 rt: the clock arrives over 2..229 rt across the die) plus the
+Everything in this table is measured. Both gpl seeds tried for tpu16 pass the full bar (2 of 2),
+4 rt apart. Each tpu16 box is 86 x 86 = 7,396 chunks; the wall time of s1 is 28 s of gpl, 773 s
+of place and route and 1,003 s of burnout measurement on the interpreted engine (s2 ran beside
+s1 and other jobs).
+
+The period of s1 is register paths (167 rt: the clock arrives over 2..229 rt across the die) plus the
 clock high time that hold needs (72 rt); no input path and no controller path is near it.
 
 ### 5.1 Throughput
@@ -300,6 +305,7 @@ clock high time that hold needs (72 rt); no input path and no controller path is
 | MNIST demo, baseline (picorv32 schedules the 8x8 array) | 64-8-10, 8501 | 1127 | 480 rt | 540,960 | 0.58x | 0.0011 |
 | MNIST demo, fast (on-chip layer sequencer) | 64-8-10, 8501 | 380 | 832 rt | 316,160 | 1x | 0.0019 |
 | **tpu16** s1 | 64-16-16-10, **9137** | **7.72** (247 for 32 images) | **263 rt** | **2,030** | **156x** | **0.71** (peak 0.97) |
+| tpu16 s2 | the same | the same | 259 rt | 1,999 | 158x | 0.72 |
 
 - Measured: 247 clocks from reset release to `done` for the batch of 32 (RTL, gate level and the
   MCHPRS vectors agree with the cycle the reference predicts), the period, and so the rt per
@@ -307,8 +313,8 @@ clock high time that hold needs (72 rt); no input path and no controller path is
   of the routed run (30 of them classified as labelled) match it bit for bit, scores included.
   The RTL also matches the reference on seven more batches (256 images in all).
 - The target was 10x the fast demo per image at equal or better accuracy; this is 156x with 6.4
-  points more accuracy, on 0.33x the footprint of the baseline (1366 x 1363 against 2390 x 2375)
-  and 0.78x its blocks.
+  points more accuracy, on 0.33x the die of the baseline (1360 x 1360 on four layers against
+  2384 x 2368 on one) and 0.78x its blocks (6.21M against 7.99M).
 - Where it comes from: 49x fewer clocks per image than the fast demo (the batch shares every
   weight load and every wait; the array takes a new row in 78 % of the clocks) and a 3.2x shorter
   period (no CPU on the die, no controller path).
@@ -405,8 +411,8 @@ unembedding):
 | 2,048 bits per clock | four of these arrays (one 32x32 array waits twice as long) | about 800 + 600 of waits: about 1,500 | 0.39M (11 hours at 20 TPS) |
 
 At today's ROM density (14 blocks² per bit for the 2-D 4096-word shape, docs/mem_rom.md) 1.64
-Mbit is 23M blocks² of footprint, 12 times this whole die: the weights, not the array, are
-the chip. That is the case for denser storage, and a sequential, pipelined, hold-and-rewind tape
+Mbit is 23M blocks² of macro footprint, 12 times this die's 1.86M (3 times even when stacked
+four high): the weights, not the array, are the chip. That is the case for denser storage, and a sequential, pipelined, hold-and-rewind tape
 is the least demanding thing a store can be asked for.
 
 **Not weights, and not solved here:** attention needs activation x activation products (q . k and
