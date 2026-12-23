@@ -495,6 +495,9 @@ section!(Period {
     margin: f64 = 1.10,
     period_rt: Option<u32> = None,
     high_rt: Option<u32> = None,
+    /// hold slack the clock high time and the input delay are planned for. A pin behind a
+    /// slowed repeater (a glitch filter, hold padding) gets that repeater's delay at least,
+    /// and `signoff.hold_pad` does nothing below 4 rt (docs/hold_pad.md section 2.2)
     hold_margin_rt: i32 = 16,
     in_lead_rt: Option<u32> = None,
     apply_delay_rt: Option<u32> = None,
