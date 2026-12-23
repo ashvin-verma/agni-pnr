@@ -386,6 +386,12 @@ it is refused at the first line.
 `lag` delays what it schedules by one redstone tick, an identical state changes nothing, `strict`
 updates nothing.
 
+The long checks above ran with the binary built before the branch took in `cpu-display` and
+`master` (neither changes the world server). With the binary of the merged tree (`cargo test
+serve_cmd:: world_cmd::` passes) the two testbeds (22 of 22, 20 of 20), the placing, seam and test
+rows of `pack_final_v2` (5 of 5, `D:/agni-ops/selftest/check_v2_merged_binary`) and the placing of
+`pack_final_fix1` were repeated with the same results.
+
 The sign-off numbers of pack1 (`selftest_timing.py`, binary of this branch; every schematic identical
 to the file in `D:/agni-ops/mc`): xor_gate 7 rt, counter4 27/13/11, adder4 49, sevenseg 33, alu4 65,
 shift8 35/17/13, mult4 87, calc 65. `agni:test_all` is 39,642 game ticks: 33 minutes at 20 ticks per
