@@ -86,7 +86,7 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         ensure!(ports.contains(w), "--watch {}: not an output of the sidecar ({})", w, ports.join(" "));
     }
     // pad lamps (export.output_lamps): what a player sees
-    let mut lamps: Vec<(String, mchprs_blocks::BlockPos)> = mc.lamps.iter().map(|(n, &p)| (n.clone(), p)).collect();
+    let mut lamps: Vec<(String, mchprs_blocks::BlockPos)> = mc.lamps.at.iter().map(|(n, &p)| (n.clone(), p)).collect();
     lamps.sort_by(|a, b| a.0.cmp(&b.0));
 
     // lever events, by time

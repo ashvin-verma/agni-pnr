@@ -84,7 +84,7 @@ fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McP
         Some(s) => vec![mem_bit_pos(s, &nl, &celllib, &placement)?],
         None => Vec::new(),
     };
-    let mut worlds = Worlds::new(mc, &schem, breaks, origin);
+    let mut worlds = Worlds::new(mc, &schem, breaks, origin).break_lamp(&a.clk.break_lamp);
     // vanilla torch burnout (VAN.BURN) at the published clock: the first sign-off run
     crate::clocked_cmds::burn_check(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply)?;
     // VAN.BURN.1 workload over the gate model's cycles; it also places the hot burnout window
@@ -96,7 +96,7 @@ fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McP
         let mut eng = bp.engine(run, mc, &cx)?;
         let ok = run_once(a, &cx, tb, clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), cp.port_lead)?;
         bp.verdict(run, &eng, &cx)?;
-        Ok(ok)
+        Ok(crate::clocked_cmds::lamp_verdict(&eng) && ok)
     })?;
     if !ok {
         println!("CHECK FAIL");
@@ -208,7 +208,7 @@ fn run_once(
         gate.propagate();
         // output sample: 1 rt before the I/O frame's next edge, which lags
         // the lever by `port_lead` (signoff.port_clock: tree)
-        eng.advance_to((k as u64 + 1) * p + port_lead as u64 - 1)?;
+        eng.advance_to_sample((k as u64 + 1) * p + port_lead as u64 - 1)?;
 
         let gv: HashMap<u32, bool> = gate.net_values().into_iter().collect();
         let g = |n: u32| gv.get(&n).copied().unwrap_or(false);

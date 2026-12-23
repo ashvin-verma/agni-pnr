@@ -6571,21 +6571,33 @@ fn plan_repeaters_with_start(
 /// True if two non-consecutive cells of `path` are conduction-adjacent
 /// (cardinal, |dy| <= 1) with one of `reps` between them by path index:
 /// the [repeater-bypass] checker class, in O(path) via a position map.
+///
+/// Also true if the path visits one cell twice with a repeater on it or
+/// between the visits. The full-state search keys its states by (cell,
+/// strength, direction), so a path can come back to an own cell: tpu16b64 s1
+/// reached the cell before a pin on a staircase, stepped north and came back
+/// straight, and the repeater planned for the second visit cut the first (its
+/// own feed). A loop without a repeater is only extra dust and stays legal.
 fn path_bypasses_repeater(path: &[Pos3], reps: &[RepeaterPlacement]) -> bool {
     if reps.is_empty() {
         return false;
     }
-    let index: HashMap<Pos3, usize> = path.iter().enumerate().map(|(i, p)| (*p, i)).collect();
-    let mut is_rep = vec![false; path.len()];
-    for r in reps {
-        if let Some(&i) = index.get(&r.pos) {
-            is_rep[i] = true;
-        }
-    }
+    // the block at a cell is a repeater for every visit of that cell
+    let rep_cells: HashSet<Pos3> = reps.iter().map(|r| r.pos).collect();
+    let is_rep: Vec<bool> = path.iter().map(|c| rep_cells.contains(c)).collect();
     // reps_upto[k] = number of repeaters at path indices < k
     let mut reps_upto = vec![0u32; path.len() + 1];
     for i in 0..path.len() {
         reps_upto[i + 1] = reps_upto[i] + is_rep[i] as u32;
+    }
+    let mut index: HashMap<Pos3, usize> = HashMap::with_capacity(path.len());
+    for (j, c) in path.iter().enumerate() {
+        if let Some(i) = index.insert(*c, j) {
+            // visits i < j of one cell: a repeater at i, j or in between
+            if reps_upto[j + 1] > reps_upto[i] {
+                return true;
+            }
+        }
     }
     for (j, c) in path.iter().enumerate() {
         // dust never connects to a repeater's side (only its back/front,
@@ -6737,6 +6749,50 @@ mod lever_strong_power_tests {
         };
         let v = check_path_invariants(&grid, 2, &path);
         assert!(v.iter().any(|m| m.contains("[lever-strong-power]")), "{v:?}");
+    }
+}
+
+#[cfg(test)]
+mod self_crossing_tests {
+    use super::*;
+
+    fn p(x: i32, y: i32, z: i32) -> Pos3 {
+        Pos3::new(x, y, z)
+    }
+
+    /// tpu16b64 s1, net 2: down a staircase into the cell before the pin, one
+    /// step north, back through the same cell, into the pin. The planner sees
+    /// a straight run at the second visit and puts the boost repeater there.
+    #[test]
+    fn repeater_on_a_cell_visited_twice_is_refused() {
+        let path = [p(6, 1, 5), p(7, 1, 5), p(8, 1, 5), p(9, 1, 5), p(10, 0, 5), p(10, 0, 4), p(10, 0, 5), p(10, 0, 6)];
+        // the straight cells up front belong to the tree: no repeater there
+        let tree: HashSet<Pos3> = path[..4].iter().copied().collect();
+        let (reps, starved) = plan_repeaters_checked(&path, 6, 5, &tree);
+        assert!(!starved);
+        assert!(reps.iter().any(|r| r.pos == p(10, 0, 5)), "{reps:?}");
+        assert!(path_bypasses_repeater(&path, &reps));
+    }
+
+    #[test]
+    fn repeater_between_two_visits_is_refused() {
+        let ring = [p(0, 0, 0), p(1, 0, 0), p(2, 0, 0), p(3, 0, 0), p(3, 0, 1), p(2, 0, 1), p(1, 0, 1), p(1, 0, 0), p(1, 0, -1)];
+        let rep = |pos| RepeaterPlacement { pos, facing: crate::celllib::Direction::West, delay: 1 };
+        assert!(path_bypasses_repeater(&ring, &[rep(p(2, 0, 0))]));
+        // the same ring with its repeater before the loop, or none, is only extra dust
+        assert!(!path_bypasses_repeater(&ring, &[rep(p(0, 0, 0))]));
+        assert!(!path_bypasses_repeater(&ring, &[]));
+    }
+
+    /// Paths without a repeated cell are judged as before.
+    #[test]
+    fn simple_paths_are_unchanged() {
+        let rep = |pos| RepeaterPlacement { pos, facing: crate::celllib::Direction::West, delay: 1 };
+        let line: Vec<Pos3> = (0..8).map(|x| p(x, 0, 0)).collect();
+        assert!(!path_bypasses_repeater(&line, &[rep(p(4, 0, 0))]));
+        // a hairpin that touches its own start across the repeater
+        let hairpin = [p(0, 0, 0), p(1, 0, 0), p(2, 0, 0), p(3, 0, 0), p(3, 0, 1), p(2, 0, 1), p(1, 0, 1), p(0, 0, 1)];
+        assert!(path_bypasses_repeater(&hairpin, &[rep(p(2, 0, 0))]));
     }
 }
 

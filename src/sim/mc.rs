@@ -268,6 +268,88 @@ pub fn verify_physical(
     total
 }
 
+/// Pad lamps of a loaded world and the running result of their checks
+/// (`McSim::judge_lamps`).
+#[derive(Default)]
+pub struct PadLamps {
+    /// port bit -> the lamp block (the pad is the block above it)
+    pub at: std::collections::BTreeMap<String, BlockPos>,
+    /// instants at which the lamps were judged (vectors, or clocked output samples)
+    pub samples: u64,
+    /// vectors read while the world was still switching (sim-mc: the settle
+    /// budget ran out); a clocked run never settles and does not count here
+    pub unsettled: u64,
+    /// lamp states judged
+    pub checks: u64,
+    /// lamp states not judged: the pad was dark, but not for the 2 rt a lamp
+    /// takes to go dark
+    pub unjudged: u64,
+    /// judged lamp states that differ from the pad
+    pub wrong_n: u64,
+    /// the first of them: (rt, port bit, pad powered, lamp lit)
+    pub wrong: Vec<(u64, String, bool, bool)>,
+    /// port bit -> (seen lit, seen dark)
+    pub seen: std::collections::BTreeMap<String, (bool, bool)>,
+}
+
+impl PadLamps {
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+    /// Lamps seen both lit and dark.
+    pub fn toggled(&self) -> usize {
+        self.seen.values().filter(|v| v.0 && v.1).count()
+    }
+    /// The result as one line (None without lamps), with the first wrong
+    /// states under it. `unit`: what a sample is ("vectors", "output samples").
+    pub fn line(&self, unit: &str) -> Option<String> {
+        if self.at.is_empty() {
+            return None;
+        }
+        let mut s = format!(
+            "pad lamps: {} lamps, {} wrong states over {} {} ({} lamp states judged",
+            self.at.len(),
+            self.wrong_n,
+            self.samples,
+            unit,
+            self.checks
+        );
+        if self.unsettled > 0 {
+            s.push_str(&format!("; {} {} were read while the world was still switching", self.unsettled, unit));
+        }
+        if self.unjudged > 0 {
+            s.push_str(&format!(
+                "; {} dark pads were inside the 2 rt a lamp takes to go dark and were not judged",
+                self.unjudged
+            ));
+        }
+        s.push_str(&format!("); {} seen both lit and dark", self.toggled()));
+        for (t, name, on, lit) in &self.wrong {
+            s.push_str(&format!(
+                "\n  lamp({}) at {} rt: the pad is {}, the lamp is {}",
+                name,
+                t,
+                if *on { "on" } else { "off" },
+                if *lit { "lit" } else { "dark" }
+            ));
+        }
+        Some(s)
+    }
+    /// Metrics `lamps`, `lamps_toggled` (the most of any run), `lamp_errors`,
+    /// `lamp_samples` (both add up over the runs of a command).
+    pub fn metrics(&self) {
+        if self.at.is_empty() {
+            return;
+        }
+        let toggled = self.toggled() as i64;
+        let before = crate::run::get_metric("lamps_toggled").and_then(|v| v.as_i64()).unwrap_or(0);
+        crate::run::metric("lamps", self.at.len());
+        crate::run::metric("lamps_toggled", toggled.max(before));
+        crate::run::metric_add("lamp_errors", self.wrong_n as i64);
+        crate::run::metric_add("lamp_samples", self.samples as i64);
+    }
+}
+
 pub struct McSim {
     pub world: TestWorld,
     pub(crate) inputs: HashMap<String, BlockPos>,
@@ -276,9 +358,11 @@ pub struct McSim {
     /// output bits tied to a constant (no pad in the world; sidecar
     /// `const_outputs`): read as 0 / 15
     pub(crate) consts: HashMap<String, bool>,
-    /// pads standing on a redstone lamp (sidecar `lamps`): port bit -> the lamp
-    /// block. `run_test_vector` checks each against its pad after settling.
-    pub(crate) lamps: HashMap<String, BlockPos>,
+    /// pads standing on a redstone lamp (sidecar `lamps`) and what the checks
+    /// saw of them: `run_test_vector` judges each against its pad after every
+    /// vector, the clocked engine at every output sample
+    /// (`clocked::Engine::advance_to_sample`)
+    pub lamps: PadLamps,
     /// redstone ticks run so far (`tick`)
     pub now: u64,
     /// vanilla torch-burnout rule applied to every torch turn-off
@@ -361,9 +445,12 @@ impl McSim {
             now: 0,
             burn: Default::default(),
             consts: sidecar.const_outputs.iter().map(|(n, v)| (n.clone(), *v)).collect(),
-            lamps: sidecar.lamps.iter().map(|(n, p)| (n.clone(), to_world(p))).collect(),
+            lamps: PadLamps {
+                at: sidecar.lamps.iter().map(|(n, p)| (n.clone(), to_world(p))).collect(),
+                ..Default::default()
+            },
         };
-        for (name, &pos) in &sim.lamps {
+        for (name, &pos) in &sim.lamps.at {
             if !matches!(sim.world.get_block(pos), Block::RedstoneLamp { .. }) {
                 bail!("lamp of '{}' at {:?} is {:?}, expected a redstone lamp", name, pos, sim.world.get_block(pos));
             }
@@ -740,18 +827,37 @@ impl McSim {
             results.push((name.to_string(), *exp, actual));
         }
         // pad lamps: lit exactly when the pad is powered (reported only when wrong)
-        for (name, want, lit) in self.lamp_mismatches() {
+        for (name, want, lit) in self.judge_vector_lamps() {
             all_pass = false;
             results.push((format!("lamp({})", name), want, lit));
         }
         Ok((all_pass, results))
     }
 
+    /// Judge the pad lamps after a vector (`judge_lamps`). When the settle
+    /// budget ran out with ticks still pending, a lamp may be inside the 2 rt
+    /// it takes to go dark after its pad: the pads are followed for 2 more rt
+    /// and a dark pad is judged only if it was dark all that time.
+    fn judge_vector_lamps(&mut self) -> Vec<(String, bool, bool)> {
+        if self.lamps.at.is_empty() {
+            return Vec::new();
+        }
+        if !has_pending(&self.world) {
+            return self.judge_lamps(true, &[]);
+        }
+        self.lamps.unsettled += 1;
+        let h2 = self.pad_levels();
+        self.tick();
+        let h1 = self.pad_levels();
+        self.tick();
+        self.judge_lamps(false, &[h2, h1])
+    }
+
     /// State of every pad lamp: (port bit, pad powered, lamp lit), sorted by name.
-    /// Meaningful once the world has settled (a lamp turns off 2 rt late).
+    /// The two are equal once the world has settled (a lamp turns off 2 rt late).
     pub fn lamp_states(&self) -> Vec<(String, bool, bool)> {
-        let mut out: Vec<(String, bool, bool)> = self
-            .lamps
+        self.lamps
+            .at
             .iter()
             .map(|(name, &pos)| {
                 let pad = BlockPos::new(pos.x, pos.y + 1, pos.z);
@@ -763,14 +869,61 @@ impl McSim {
                 let lit = matches!(self.world.get_block(pos), Block::RedstoneLamp { lit: true });
                 (name.clone(), on, lit)
             })
-            .collect();
-        out.sort();
-        out
+            .collect()
     }
 
-    /// Pad lamps whose state differs from their pad: (port bit, pad powered, lamp lit).
+    /// Whether each lamp's pad is powered, in `lamp_states` order.
+    pub fn pad_levels(&self) -> Vec<bool> {
+        self.lamp_states().into_iter().map(|s| s.1).collect()
+    }
+
+    /// Pad lamps whose state differs from their pad right now: (port bit, pad
+    /// powered, lamp lit). Only meaningful in a settled world.
+    #[cfg(test)]
     pub fn lamp_mismatches(&self) -> Vec<(String, bool, bool)> {
         self.lamp_states().into_iter().filter(|(_, on, lit)| on != lit).collect()
+    }
+
+    /// Judge every pad lamp at this instant and record it in `lamps`; returns
+    /// the wrong ones (port bit, pad powered, lamp lit).
+    ///
+    /// A lamp lights in the tick its pad is powered and goes dark 2 rt after
+    /// the power is gone. So a powered pad must have a lit lamp, always. A
+    /// dark pad must have a dark lamp when the world has `settled` (nothing
+    /// pending), or when the pad was dark 2 rt and 1 rt ago as well (`before`:
+    /// `pad_levels` at those two instants, oldest first). A dark pad that was
+    /// powered inside that window is not judged.
+    pub fn judge_lamps(&mut self, settled: bool, before: &[Vec<bool>]) -> Vec<(String, bool, bool)> {
+        self.judge_lamps_at(self.now, settled, before)
+    }
+
+    /// `judge_lamps` with the time to record a wrong state at (`now`: the
+    /// clocked engine's rt, which runs on while redpiler ticks).
+    pub fn judge_lamps_at(&mut self, now: u64, settled: bool, before: &[Vec<bool>]) -> Vec<(String, bool, bool)> {
+        let mut wrong = Vec::new();
+        if self.lamps.at.is_empty() {
+            return wrong;
+        }
+        self.lamps.samples += 1;
+        for (i, (name, on, lit)) in self.lamp_states().into_iter().enumerate() {
+            let dark_since = settled || (before.len() == 2 && before.iter().all(|h| h.get(i) == Some(&false)));
+            if !on && !dark_since {
+                self.lamps.unjudged += 1;
+                continue;
+            }
+            self.lamps.checks += 1;
+            let e = self.lamps.seen.entry(name.clone()).or_insert((false, false));
+            e.0 |= lit;
+            e.1 |= !lit;
+            if on != lit {
+                self.lamps.wrong_n += 1;
+                if self.lamps.wrong.len() < 8 {
+                    self.lamps.wrong.push((now, name.clone(), on, lit));
+                }
+                wrong.push((name, on, lit));
+            }
+        }
+        wrong
     }
 }
 

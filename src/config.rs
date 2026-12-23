@@ -516,6 +516,9 @@ section!(Period {
     margin: f64 = 1.10,
     period_rt: Option<u32> = None,
     high_rt: Option<u32> = None,
+    /// hold slack the clock high time and the input delay are planned for. A pin behind a
+    /// slowed repeater (a glitch filter, hold padding) gets that repeater's delay at least,
+    /// and `signoff.hold_pad` does nothing below 4 rt (docs/hold_pad.md section 2.2)
     hold_margin_rt: i32 = 16,
     in_lead_rt: Option<u32> = None,
     apply_delay_rt: Option<u32> = None,
@@ -973,6 +976,11 @@ fn merge(dst: &mut Value, src: Value, at: &str) -> Result<()> {
             for (k, v) in m {
                 let path = if at.is_empty() { k.clone() } else { format!("{}.{}", at, k) };
                 if OPAQUE.contains(&path.as_str()) {
+                    if k.contains('.') {
+                        // flattened (`place.pads: {...}` at the top level): the value still goes in whole
+                        set_path(dst, &path, v)?;
+                        continue;
+                    }
                     let d = dst
                         .as_object_mut()
                         .with_context(|| format!("config key '{}': parent is not a section", path))?;
@@ -1329,10 +1337,16 @@ mod tests {
         let m = r.place.pads.as_ref().unwrap().load().unwrap();
         assert_eq!(m.len(), 2);
         assert_eq!(m["seg[0]"], (4, -12));
-        let r = resolve(&[a, b], &[], &env_of(&[])).unwrap().cfg;
+        let r = resolve(&[a, b.clone()], &[], &env_of(&[])).unwrap().cfg;
         let m = r.place.pads.as_ref().unwrap().load().unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m["seg[1]"], (0, -20));
+        // a flattened key at the top level takes the map whole as well
+        let c = dir.join("agni_cfg_pads_c.yaml");
+        std::fs::write(&c, "place.pads: {\"seg[2]\": [6, -30]}\nplace.pad_clearance: 2\n").unwrap();
+        let r = resolve(&[b.clone(), c], &[], &env_of(&[])).unwrap().cfg;
+        let m = r.place.pads.as_ref().unwrap().load().unwrap();
+        assert_eq!((m.len(), m["seg[2]"], r.place.pad_clearance), (1, (6, -30), 2));
         // a JSON file by path; a missing or malformed file is an error at resolve time
         let j = dir.join("agni_cfg_pads.json");
         std::fs::write(&j, "{\"a[3]\": [0, -9], \"b\": [2, -9]}").unwrap();
