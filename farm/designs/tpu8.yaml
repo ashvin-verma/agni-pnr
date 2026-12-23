@@ -1,0 +1,13 @@
+# 8x8 build of the TPU (examples/tpu, docs/tpu.md) with a random three-layer model: the flow
+# smoke test of the 16x16 design (same RTL, fewer cells). Netlist from `sh examples/tpu/run.sh tpu8`.
+design:
+  top: tpu8
+  netlist: examples/tpu/tpu8_synth.json
+synthesis:
+  memories:
+    regfile: macro
+place:
+  layers: 4
+test:
+  kind: vectors
+  vectors: examples/tpu/tpu8.tv

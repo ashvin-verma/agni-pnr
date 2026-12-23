@@ -65,6 +65,10 @@ pub struct RoutingResult {
     /// `sim::burn_repair`): set to delay 4 after routing. The STA counts
     /// them at their latest answer (`sim::clocked::net_cell_arrivals_late`).
     pub filters: HashSet<Pos3>,
+    /// Data-wire repeaters slowed for hold (`sim::pad::pad_wires`,
+    /// `signoff.hold_pad`): delay 2..4 after routing. Early they count their
+    /// delay; late the wire also pays the stretch of its slowest one.
+    pub pads: HashSet<Pos3>,
 }
 
 #[derive(Debug, Clone)]
@@ -2581,6 +2585,21 @@ fn route_guarded(
             }
         }
     }
+    // diag.clock_only: the clock nets alone (a C pin of a sequential cell among the
+    // sinks), on a grid that holds the cells and every net's pin claims and nothing else
+    let only_nets: Option<HashSet<NetId>> = crate::config::get().diag.clock_only.then(|| {
+        let ctype: HashMap<u32, &str> = netlist.cells.iter().map(|c| (c.id, c.cell_type.as_str())).collect();
+        let s: HashSet<NetId> = netlist
+            .nets
+            .iter()
+            .filter(|n| {
+                n.sinks.iter().any(|(cid, port)| port == "C" && ctype.get(cid).map(|t| celllib.is_seq(t)).unwrap_or(false))
+            })
+            .map(|n| n.id)
+            .collect();
+        println!("diag.clock_only: routing {} clock net(s) of {} nets", s.len(), netlist.nets.len());
+        s
+    });
     let mut astar = AstarScratch::new(grid.len());
     let (mut wires, repeaters, stats, violations) = route_with_negotiation(
         &mut grid,
@@ -2589,13 +2608,14 @@ fn route_guarded(
         &top_level_ports,
         &spine_nets,
         &tree_nets,
+        only_nets.as_ref(),
         stack_top,
         config,
         &|rt| crate::sim::timing::Graph::build(netlist, celllib, placement, rt),
     );
     wires.extend(pad_only.iter().map(|ne| Wire { net_id: ne.net_id, path: vec![ne.source] }));
 
-    let mut rt = RoutingResult { wires, repeaters, stats, violations, analog: Vec::new(), cell_pad: Default::default(), filters: Default::default() };
+    let mut rt = RoutingResult { wires, repeaters, stats, violations, analog: Vec::new(), cell_pad: Default::default(), filters: Default::default(), pads: Default::default() };
     if !netlist.analog_nets.is_empty() {
         let (arr, bad) = analog_arrivals(netlist, celllib, placement, &rt);
         rt.analog = arr;
@@ -3312,6 +3332,7 @@ fn route_with_negotiation(
     top_level_ports: &HashSet<Pos3>,
     spine_nets: &HashSet<NetId>,
     tree_nets: &[ctree::TreeNet],
+    only_nets: Option<&HashSet<NetId>>,
     stack_top: i32,
     config: &RouterConfig,
     timing: &dyn Fn(&RoutingResult) -> crate::sim::timing::Graph,
@@ -3345,7 +3366,11 @@ fn route_with_negotiation(
     //   mode, is unchanged) but lay no wires and are excluded from the
     //   reported counts. Unlike FIRST_N this covers the WHOLE size
     //   distribution, which is what first-N-smallest fatally missed.
-    let attempt = build_attempt_mask(net_endpoints.len(), route_first_n);
+    let attempt = match only_nets {
+        // diag.clock_only: these nets and no other, wherever they are in the order
+        Some(only) => net_endpoints.iter().map(|ne| only.contains(&ne.net_id)).collect(),
+        None => build_attempt_mask(net_endpoints.len(), route_first_n),
+    };
     let attempted_total = attempt.iter().filter(|&&a| a).count();
     if fail_diag_path.is_some() {
         DIAG_FAILS.with(|c| *c.borrow_mut() = Some(Vec::new()));
@@ -3575,7 +3600,7 @@ fn route_with_negotiation(
         queue.retain(|&i| !fully_routed[i]);
         if timing_route() && fully_routed.iter().all(|&f| f) {
             let (wires, repeaters, stats) = finalize(net_endpoints, &routes, &fully_routed);
-            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new(), analog: Vec::new(), cell_pad: Default::default(), filters: Default::default() };
+            let rt = RoutingResult { wires, repeaters, stats, violations: Vec::new(), analog: Vec::new(), cell_pad: Default::default(), filters: Default::default(), pads: Default::default() };
             let g = timing(&rt);
             repair::timing_pass(
                 grid,
