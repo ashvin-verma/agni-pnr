@@ -197,7 +197,10 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             format!("{} rt interpreted", eng.interp_rt)
         };
         println!("{}", b.line(&how));
+        // one script on either engine prints the same digest: the same torches at the same ticks
+        println!("VAN.BURN.2 digest {:016x} (position and tick of each of the {} turn-offs)", b.sig, b.offs);
         crate::run::metric("burnouts", b.burnouts);
+        crate::run::metric("offs_sig", format!("{:016x}", b.sig));
         b.sched.verdict("sim-world, every tick")?;
         ensure!(b.burnouts == 0, "SIGN-OFF FAIL: VAN.BURN.2: {} torch burnouts", b.burnouts);
     } else {
