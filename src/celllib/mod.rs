@@ -992,3 +992,46 @@ mod strength_tests {
         assert_eq!(port("$_MUX_", "B").min_strength, 4);
     }
 }
+
+#[cfg(test)]
+mod genlib_tests {
+    use super::*;
+
+    /// Wire charged per gate in `examples/synth/agni.genlib` (`tools/synth/genlib.py --hop`).
+    const GENLIB_HOP: f64 = 2.0;
+
+    /// `examples/synth/agni.genlib` is the gate library abc maps on in the depth-aware
+    /// synthesis recipe (docs/synth_depth.md). It must describe this library: per gate,
+    /// delay = `delay_ticks` + the hop and area = the padded mass the die is sized from,
+    /// (width + place.spacing_x) x row pitch. A change of a cell's delay or footprint, or of
+    /// the default XOR / MUX variant, must regenerate it (`python tools/synth/genlib.py`).
+    #[test]
+    fn genlib_matches_library() {
+        let text = std::fs::read_to_string("examples/synth/agni.genlib").unwrap();
+        let lib = CellLibrary::new();
+        let pc = crate::placer::PlacerConfig::default();
+        let gates = ["NOT", "AND", "NAND", "OR", "NOR", "XOR", "MUX"];
+        let pitch = gates.iter().map(|g| lib.cells[&format!("$_{}_", g)].depth).max().unwrap() + pc.cell_spacing_z;
+        let mut seen = 0;
+        for line in text.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.first() != Some(&"GATE") || !gates.contains(&f[1]) {
+                continue;
+            }
+            let def = &lib.cells[&format!("$_{}_", f[1])];
+            let area: i32 = f[2].parse().unwrap();
+            assert_eq!(area, (def.width + pc.cell_spacing_x) * pitch, "{} area", f[1]);
+            // PIN * <phase> <load> <max load> <rise delay> <rise fanout delay> <fall delay> <fall fanout delay>
+            let pin = f.iter().position(|x| *x == "PIN").unwrap();
+            for k in [pin + 5, pin + 7] {
+                let d: f64 = f[k].parse().unwrap();
+                assert_eq!(d, def.delay_ticks as f64 + GENLIB_HOP, "{} delay", f[1]);
+            }
+            for k in [pin + 6, pin + 8] {
+                assert_eq!(f[k], "0", "{}: no load-dependent delay", f[1]);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, gates.len(), "every mapped gate is in the genlib");
+    }
+}

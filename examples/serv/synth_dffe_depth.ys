@@ -1,0 +1,16 @@
+# serv_rf_top, enable flops kept ($_DFFE_PP_). Run from examples/serv/.
+# As synth_dffe.ys, mapped with the depth-aware recipe (../synth/depth.abc,
+# docs/synth_depth.md).
+read_verilog ../../third_party/serv/serv_aligner.v ../../third_party/serv/serv_alu.v ../../third_party/serv/serv_bufreg.v ../../third_party/serv/serv_bufreg2.v ../../third_party/serv/serv_compdec.v ../../third_party/serv/serv_csr.v ../../third_party/serv/serv_ctrl.v ../../third_party/serv/serv_decode.v ../../third_party/serv/serv_immdec.v ../../third_party/serv/serv_mem_if.v ../../third_party/serv/serv_rf_if.v ../../third_party/serv/serv_rf_ram.v ../../third_party/serv/serv_rf_ram_if.v ../../third_party/serv/serv_rf_top.v ../../third_party/serv/serv_state.v ../../third_party/serv/serv_top.v 
+synth -top serv_rf_top -flatten -run begin:fine
+memory_map
+techmap
+opt
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFFE_PP_ 01
+# flops left out of abc's selection: with them in, Yosys maps every clock-enable domain in
+# its own abc run (docs/synth_depth.md section 1.2)
+abc -g AND,NAND,OR,NOR,XOR,MUX -script ../synth/depth.abc t:$_DFF* %n
+opt_clean
+stat
+write_json serv_seq_depth_synth.json
+write_verilog -noattr serv_seq_depth_synth.v
