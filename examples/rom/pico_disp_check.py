@@ -19,8 +19,10 @@ T + kP + H. Checked:
   (0000, 0001, ...; from pico_prog.py, i.e. from the arithmetic);
 - cycles: from the edge that takes resetn in, every cycle's pads equal the RTL vectors
   (pico_disp.tv) for as long as the vectors and the release last. resetn is flipped at an
-  arbitrary tick, so the alignment is found, not assumed (the first or the second edge after
-  the lever);
+  arbitrary tick, so the alignment is found, not assumed: the first or the second edge after
+  the lever, or the last edge before it when the lever moves in the first ticks after that
+  edge (the clock reaches the synchronizer's flop some ticks after it rises at the pad; the
+  sign-off harness applies inputs later than that for the same reason);
 - reset: when the lever goes off again the display is back at "----" from the fourth edge on;
 - lamps: when the trace has them (export.output_lamps; sim-world samples them as lamp(<port>)),
   every lamp is lit exactly when its pad is powered, in every cycle.
@@ -175,7 +177,7 @@ def main():
     episodes = [(t, next((u for u, w in rst if w == 0 and u > t), None)) for t, v in rst if v == 1]
     if not episodes:
         errors.append("resetn was never released")
-    took, lead, n_values, n_cycles, hist = {}, {}, 0, 0, {}
+    took, lead, n_values, n_cycles, hist, before = {}, {}, 0, 0, {}, []
     for e, (release, stop) in enumerate(episodes):
         kr = edge_from(release)                           # first edge at or after the lever
         k1 = n - 1 if stop is None else min(n - 1, edge_to(stop))  # cycles whose pads are read before the lever goes off
@@ -198,7 +200,7 @@ def main():
             hist[b - c] = hist.get(b - c, 0) + 1
         # cycle by cycle against the RTL vectors, from the edge that takes resetn in
         match = None
-        for j in range(kr, kr + 4):
+        for j in range(max(kr - 1, 0), kr + 4):
             cmp = 0
             for k in range(j, k1):
                 c = k - j + first1
@@ -216,6 +218,8 @@ def main():
             errors.append(f"{tag}: no alignment of the run with the RTL vectors")
             continue
         took[match[0] - kr] = took.get(match[0] - kr, 0) + 1
+        if match[0] < kr:
+            before.append(release - R[match[0]])   # how long after that edge (at the pad) the lever moved
         lead[at[0] - match[0] + 1] = lead.get(at[0] - match[0] + 1, 0) + 1
         n_cycles += match[1]
         # back in reset: "----" from the fourth edge after the lever went off until the next release
@@ -232,7 +236,9 @@ def main():
     if episodes:
         print(f"reset: {len(episodes)} release(s) of the resetn lever at clock phases "
               f"{min(phase(t) for t, _ in episodes)}..{max(phase(t) for t, _ in episodes)} of {P}; taken in by the "
-              f"first / second edge after the lever {took.get(0, 0)} / {took.get(1, 0)} times; first value 0000 "
+              f"first / second edge after the lever {took.get(0, 0)} / {took.get(1, 0)} times"
+              + (f", by the edge before it {len(before)} times (the lever {min(before)} to {max(before)} rt after that edge at the pad)"
+                 if before else "") + "; first value 0000 "
               + ", ".join(f"{k} edges after that edge ({v}x)" for k, v in sorted(lead.items())))
         print(f"values: {n_values} displayed values, all the head of {a.exp}; cycles between updates {dict(sorted(hist.items()))}")
         print(f"cycles: {n_cycles} cycles equal {a.tv} pad for pad, from the edge that takes resetn in")

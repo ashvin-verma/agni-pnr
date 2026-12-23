@@ -126,7 +126,12 @@ section 6 has a run with it.
 
 The release is taken in by the first clock edge after the lever, or by the second when the lever
 moves in the last ticks before an edge; either way the count starts clean, which is what the
-synchronizer is for.
+synchronizer is for. A third case showed on the 8-layer lamp run of section 6: a lever moved 1 to
+5 rt after an edge at the pad is taken in by that edge, because the clock reaches the
+synchronizer's flop a few ticks after it rises at the pad (sign-off applies its inputs 22 rt
+after the edge on that run for the same reason). `pico_disp_check.py` looked only at the edges
+after the lever until then and called those five releases a failure; it now tries the edge
+before the lever as well and says how often and how late.
 
 **The deliverable** is `OUT/pico_disp.schem` + `pico_disp.ports.json` (+ `pico_disp.labels.json`
 for the pack: title, lever names, segment names; + `pico_disp.forceload.mcfunction`), ready for
@@ -213,15 +218,18 @@ lamp with its pad one tick before each edge: lit exactly when the pad is powered
 | run | generator | long run | lamps | reset sweep | clock lever |
 |---|---|---|---|---|---|
 | 6 layers, seed 1 | the first one (section 5), 307 / 56, west | clock exact in 1,100 cycles; 0000 .. 0119; 994 cycles = RTL | 85 lamps (84 segments + trap) = their pads in all 1,099 cycles; all 84 seen lit and dark | 307 releases (every phase): 14,741 clock cycles exact, 12,124 cycles = RTL; 0 burnouts, max 3 / 30 rt | not tried |
-| 8 layers, seed 2 | the latch generator (docs/vanilla_clock.md section 2), 302 / 54, west | not run yet | | | |
+| 8 layers, seed 2 | the latch generator (docs/vanilla_clock.md section 2), 302 / 54, west; lever torture at every phase: 18,120 cases, 0 faults | clock exact in 1,100 cycles; 0000 .. 0119; 994 cycles = RTL; 0 burnouts, max 2 / 30 rt | 85 lamps = their pads in all 1,099 cycles, in the 14,500 of the sweep and the 379 of the pause run; all 84 seen lit and dark | 302 releases (every phase): 14,501 clock cycles exact, 1,063 values, 11,935 cycles = RTL; 297 taken in by the first edge after the lever, 5 by the edge before it (section 5) | 24 pauses of 1 to 911 rt, no reset: 380 pulses all 54 rt wide, 362 rises 302 rt after the last, 17 later (346 to 889 rt), none sooner; 0000 .. 0040; 373 cycles = RTL; 0 burnouts, max 2 / 30 rt |
 
 The 8-layer run is the deliverable, with the generator of docs/vanilla_clock.md section 2: the
-clock lever is a pause switch. Step 5 of `free_run.sh` is the test of that on the design: while
+clock lever is a pause switch. Step 5 of `free_run.sh` is the proof of that on the design: while
 the program runs, the lever goes off for 1 tick up to three periods and on again, 24 times at
-varying phases, with no reset after any of them, and every pad has to equal the RTL vectors
-cycle for cycle. Not run yet.
+varying phases, with no reset after any of them. The clock's edges are not on a grid in that
+run, so clk is watched at every tick and every port is sampled around each edge where it is.
+17 of the 24 pauses kill a pulse (the next rise comes 346 to 889 rt after the last), 7 change
+nothing, and every pad equals the RTL vectors in all 373 cycles after the reset release: the
+count goes on where it stopped.
 
-**The pack.** `schem2pack.py` (branch `mc-pack`) turns `OUT/pico_disp.schem` + `.ports.json` +
+**The pack.** `tools/mc/schem2pack.py` turns `OUT/pico_disp.schem` + `.ports.json` +
 `.labels.json` into a data pack: 132 structure tiles and ten labels (the title, the two levers,
 `clock`, `trap` and one label per digit: the labels file groups the 84 pads into four `areas`).
 `tools/mc/loader.py PACK pico_disp --corner X Y Z --name cpu --forceload ... --ports ...

@@ -243,9 +243,16 @@ the values of `pico_disp.exp`; and from the edge that takes resetn in, every pad
 vectors cycle for cycle. The reset lever is released at every phase of the clock in turn. All
 pass, with 0 burnouts on the interpreted window (design and generator together).
 
-Not run: the design through a pause (the clock lever off and on again mid-program, no reset).
-The torture proves the waveform the design gets, whole pulses never closer than P, and the
-design's sign-off covers any such waveform; the two have not been put together in one run.
+**The design through a pause** (`free_run.sh` step 5, on the 8-layer lamp run of
+docs/cpu_display.md section 6): the program running, the clock lever off for 1 tick up to three
+periods and on again, 24 times at varying phases, no reset after any of them. The generator
+alone runs the lever script first; every port of the merged world is then sampled around each of
+its edges, and clk is watched at every tick of the merged world as well. 380 pulses, all 54 rt
+wide; 362 rises 302 rt after the last one, 17 later than that (a pulse killed: 346 to 889 rt),
+none sooner. Seven pauses changed nothing: the lever was back on before a pulse passed the tap,
+or it was off for less than the 4 ticks its repeater passes on. Every pad equals the RTL vectors
+in all 373 cycles after the reset release, every lamp its pad, 0 burnouts on an interpreted
+window over three of the pauses. The design does not notice a pause.
 
 Not covered by this proof: the items marked [U] in docs/vanilla_compat.md (vanilla behaviour
 without documentation), which the design itself shares, and the real game: nothing here was run
