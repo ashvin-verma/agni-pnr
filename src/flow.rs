@@ -176,7 +176,7 @@ pub fn run(args: &FlowArgs, cli: &Cli) -> Result<()> {
 fn gpl(c: &config::Config, netlist: &str, dir: &Path, cli: &Cli) -> Result<PathBuf> {
     let prob = dir.join("problem.json");
     let pos = dir.join("positions.json");
-    let nl = crate::netlist::parse_yosys_json(&std::fs::read_to_string(netlist)?)?;
+    let nl = crate::netlist::load(netlist)?;
     let lib = crate::celllib::CellLibrary::for_netlist(&nl);
     lib.check_netlist(&nl)?;
     let mut pc = crate::placer::PlacerConfig {

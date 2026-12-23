@@ -77,8 +77,10 @@ Contents: [0 Summary](#0-summary) · [1 Architecture as it is](#1-architecture-a
    2,000-2,800 rt at 150k cells flat [E]. The target designs are regular: harden a block once
    and replicate it. Verification then composes as well.
 6. **Weight storage, not place and route, sets the size of the stage-4 model.** With today's
-   ROM (18-36 blocks per bit, depending on its shape) one million int8 weights take 144-288M
-   blocks: a third to two thirds of CraftGPT's entire bounding box. Two levers multiply.
+   ROM (about 57 blocks³ of bounding volume per bit, measured on pico_lm's 1024 x 64 macro; the
+   18-36 quoted here before is placed blocks per bit, not volume: `docs/dense_rom.md`) one
+   million int8 weights take about 456M blocks³: more than CraftGPT's entire bounding box.
+   Two levers multiply.
    Precision: ternary weights need 2 bits, and a ternary lane is 5x cheaper per MAC than an
    int8 one [M, weights draft]. Cell density: the primitives study found stores 4-24x denser
    in footprint, but the densest are dynamic and cost a simulation event per stored symbol
@@ -722,7 +724,7 @@ proposals [E].
 |---|---|---|---|---|
 | G1 | **Capacity and runtime**: largest design passing full sign-off; wall time and peak RAM | 15.8k cells with 6 macros in 9-10 min, 1.9 GB; 12.9k cells without macros in 10.5-12.2 min, 1.6 GB [C]. Flat cap about 0.87M cells | 30k cells flat in 15 min, 4 GB; 100k cell-equivalents with blocks in 30 min | 10^6 cell-equivalents, at least 90% in replicated blocks, in 2 h and 16 GB |
 | G2 | **Clock**: per design, three numbers: raw STA, the minimum period that passes in MCHPRS, the published period; median of 3 seeds | published / raw = 1.25-1.66 (median 1.38, 22 runs). picorv32 + macro 632 (raw 469), VexRiscv + macro 541 (raw 382), SERV 577 (raw 364), SHA-256 844 (raw 657), pico_soc 815, systolic SoC 827-864 (raw 629-654, register paths 524-571) | published at most 1.10 x raw; picorv32 + macro at most 500; systolic SoC at most 650 | a hardened MAC tile at most 250; array period at most tile period plus one boundary stage |
-| G3 | **Density**: die blocks² per standard cell; bounding blocks³ per cell; blocks³ per stored bit | 386-432 blocks² per cell at padded utilisation 0.8 [M]; 7.0k blocks³ of bounding box per cell (pico_soc); ROM 18-36 blocks³ per bit, register file 186 [C] | at most 250 blocks² per cell; weights at most 5 blocks³ per bit | at most 150 blocks² per cell per layer on 4 or more layers; weights at most 2 blocks³ per bit, static |
+| G3 | **Density**: die blocks² per standard cell; bounding blocks³ per cell; blocks³ per stored bit | 386-432 blocks² per cell at padded utilisation 0.8 [M]; 7.0k blocks³ of bounding box per cell (pico_soc); ROM about 57 blocks³ per bit (48 in the array; 18-36 is its placed blocks per bit) [M, `docs/dense_rom.md`], register file 186 placed blocks per bit [C] | at most 250 blocks² per cell; weights at most 5 blocks³ per bit | at most 150 blocks² per cell per layer on 4 or more layers; weights at most 2 blocks³ per bit, static |
 | G4 | **First-pass success**: share of (design, seed) pairs that pass full sign-off from a design file containing only design facts | every recorded run on the merged flows passes (16 in the defaults table, 7 multi-macro [C]), but macro designs need `AGNI_MEM_MACRO=1`, and 80-2,400 nets is covered only by the weights draft | at least 95% over a 20-design corpus x 3 seeds, no env | the same over blocks and tops |
 | G5 | **Time to a trustworthy verdict**: (a) a sign-off-only change, (b) a router change on a proxy, (c) the whole corpus | (a) a full rerun, 3.5-12 min per design; (b) no tracked proxy between 118 cells and 2,408 nets; (c) by hand, hours, and 3 seeds are needed against +/-6% noise | (a) under 60 s from a saved database; (b) under 2 min; (c) unattended overnight with a report | ECO re-route of under 1% changed nets in under 30 s |
 | G6 | **Fidelity**: escapes (pass every static check, fail in MCHPRS) and false alarms (fail lockstep, work) | no open escape known. One on record (ERC.LOOP.3, found by lockstep, now a deck rule). Two false alarms (the s11 late pin, SHA-256 s2's late enable pins), both resolved by lengthening the period. One silent pass of a broken design at route level (L1). Truth is un-optimised redpiler in a TestWorld | 0 escapes over corpus x seeds at margin 1.10 or less; every escape becomes a deck rule with a micro-test; unknown cells are errors | the same per block, plus one whole-chip run on optimised redpiler |
@@ -928,7 +930,8 @@ draft], and what three model sizes cost:
 
 | store | blocks³ per bit | 1M int8 weights | 5.09M ternary weights | 5.09M int8 weights (CraftGPT's count) | static? | events per rt at 1M int8 weights |
 |---|---|---|---|---|---|---|
-| ROM R1 (today) | 18-36 | 144-288M | 183-366M | 0.73-1.47G | yes | 0 when idle |
+| ROM R1 (today) | about 57 [M: 858 x 1083 x 4 for 1024 x 64 on pico_lm; 18-36 is placed blocks per bit] | about 456M | about 580M | about 2.3G | yes | 0 when idle |
+| wave ROM (`docs/dense_rom.md`) | 9.85 [M: 197 x 12 x 273 for 1024 x 64 in 4 planes; 6.0 in the array]; as the tape bank, 32 bits x 3,584 words read in order, 10.13, or 11.1 as a chip pays it [M] | about 79M | about 100M | about 401M | yes | 0 when idle; about 620 per rt during a read of one 1024 x 64 macro [E] |
 | container analog ROM [E] | about 5 | about 40M | about 51M | about 204M | yes; free in redpiler | 0 |
 | repeater delay line | 4 | 32M | 41M | 163M | no | about 4M [E] |
 | comparator delay line | 1 | 8M | 10M | 41M | no | about 2M [E] |
@@ -938,8 +941,8 @@ For scale: CraftGPT's whole bounding box is 439M, and this machine's 32 GB is th
 what its author recommends for loading it.
 
 - With today's ROM and int8 weights, a model of CraftGPT's size does not fit in any sense.
-  Ternary weights bring the ROM alone to the size of CraftGPT's whole machine. A denser static
-  cell brings it to a tenth of that.
+  Even with ternary weights the ROM alone (580M) is larger than CraftGPT's whole machine. The
+  wave ROM (`docs/dense_rom.md`) brings it to about a quarter of that box.
 - The dense dynamic stores pay in simulation instead. Millions of events per tick, against
   today's 15k-57k rt/s on designs with 1-3M elements and low activity, means a megabit delay line
   is a stage-3 device, not a stage-4 one [E]. Static dense storage is the stage-4 question.

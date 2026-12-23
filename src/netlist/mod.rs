@@ -1,6 +1,15 @@
+pub mod tape;
 mod yosys_json;
 
-pub use yosys_json::parse_yosys_json;
+pub use yosys_json::{parse_yosys_json, parse_yosys_json_at};
+
+/// Read a Yosys JSON netlist from a file (the form that knows where the
+/// images of tape banks are: next to the netlist).
+pub fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<Netlist> {
+    let path = path.as_ref();
+    let s = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("{}: {}", path.display(), e))?;
+    parse_yosys_json_at(&s, path)
+}
 
 use std::collections::HashMap;
 

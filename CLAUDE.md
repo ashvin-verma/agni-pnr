@@ -1190,3 +1190,38 @@ default changed; the only Rust change is a unit test.
   period -3 to -12% on 4 of 7 designs, no loss on the others. Not in 2D on picorv32+macro (+5 to 10%; use 60).
 - Tools: `tools/synth/depth.py` (static depth), `equiv.sh` (formal equivalence), `verify.sh` (vectors against the
   RTL), `runs_table.py` (tables from run directories), `genlib.py` (regenerate the library).
+
+## Weight tape: the tape bank macro and the wave ROM (2026-12-23, branch dense-rom)
+
+`docs/dense_rom.md`: the study of dense static storage (sections 1-9), the tape bank as built with measured
+numbers (section 12). Opt-in; without the settings every route is unchanged.
+
+- **Cell** (`celllib/wave.rs`): a 4 rt pulse walks a chain of cells, each 1 sends it back on a bus; the address
+  is the moment at which a latch opens. 6 blocks³ per bit in the array, static, palette blocks only (dust on glass
+  in the ladders: `DRC.SUP.1` allows it). `macros.rom_wave: 1|2|4` = a random-access ROM of it: dense but about
+  900 rt and 0.6M repeater changes a read at 1024 x 64, for contents read rarely.
+- **Tape bank** (`celllib/bank.rs`, `synthesis.memories.tape: macro`): a wide-word synchronous ROM with a read
+  enable, 7 planes x stacks along z, first latch row + output row (LATENCY 2). Default 32 bits x 3,584 words:
+  body 104 x 16 x 698 = **10.13 blocks³ per bit**, 11.1 as a chip pays it (levels y -5..-21 under the logic:
+  use this one in budgets), inner path **139 rt raw** (period >= 153), D final 104 rt after the fall.
+  `macros.tape_out: early` = D 65 rt after the fall with an inner path of 178: better for an engine that reads D
+  in its own first stage. `macros.tape_slots: 16` = inner path 90.
+- **The inner path is a path of the design** (`BankTiming::period_floor` -> `StaReport::macro_floor`): in the raw
+  period, in the CLOCK line, `SIGN-OFF FAIL` when a period given by hand is below it x margin.
+- **RTL**: instantiate `agni_tape` (`examples/tape/agni_tape.v`; clk, rewind, advance, q; LANES, WIDTH, DEPTH,
+  LATENCY, IMAGE, BANK_DEPTH). Pointer and bank mux are ordinary cells; `agni_tape_bank` is a black box in
+  synthesis. The image path is relative to the netlist, its hash is in the run manifest. Do not black-box
+  `agni_tape` itself.
+- **Proof**: `bank::bank` reads every word back in redpiler at the raw floor when the library is built (34 s for the
+  default bank), remembered in `macros.cache` by contents. `flow` puts TEMP into the run directory, so set
+  `macros.cache` to keep proofs between runs.
+- **Two rows, two windows** in the lockstep: the first row is compared by itself, because a wrong word read at the
+  last edge never reaches a pin (`--break-mem CELL:WORD:BIT` shows it).
+- Examples: `tapesum` (4 small banks, bank mux), `tape32` (one full default bank, 32-bit signature over a pass with
+  a hold and a rewind); `examples/tape/run.sh`, `farm/designs/tapesum.yaml`, `tape32.yaml`. Full bar on seeds 1 and
+  2: `tapesum` 142 rt (the tape sets it), `tape32` 178 rt (its own paths do), 196 with `early`. Both engines
+  count the same torch turn-offs and scheduled ticks (`diag.burn_compare`).
+- **Costs**: a read of the default bank is 18k scheduled ticks and about 8 ms of redpiler time; at most 1,759 in
+  one game tick by the static bound (`CellLibrary::macro_tick_peak`), about 370 measured.
+- A design of 200 to 500 nets around a full bank wants `flow.large_nets: 200` (the small-design router has no sink
+  repair). Two or more banks: raise `place.macro_pack`, or the die gets twice their footprint.

@@ -15,6 +15,8 @@ mod sim;
 mod vec_lockstep;
 #[cfg(test)]
 mod pads_tests;
+#[cfg(test)]
+mod tape_tests;
 mod serve_cmd;
 mod world_cmd;
 
@@ -477,7 +479,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             run_route_bench(&netlist, &cli)
         }
         Some(Commands::PlaceExport { netlist, out }) => {
-            let nl = netlist::parse_yosys_json(&std::fs::read_to_string(&netlist)?)?;
+            let nl = netlist::load(&netlist)?;
             let lib = celllib::CellLibrary::for_netlist(&nl);
             lib.check_netlist(&nl)?;
             let mut config = placer::PlacerConfig {
@@ -718,7 +720,7 @@ pub(crate) fn lattice_pnr(
 fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
     let t0 = std::time::Instant::now();
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     println!(
         "netlist '{}': {} cells, {} nets (parse+load {:.1}s)",
         nl.top_module,
@@ -800,7 +802,7 @@ fn run_lvs(
     extract_out: Option<&std::path::Path>,
     edit: &[String],
 ) -> Result<()> {
-    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let nl = netlist::load(netlist_path)?;
     let lib = celllib::CellLibrary::for_netlist(&nl);
     let mut edits = Vec::new();
     for e in edit {
@@ -837,7 +839,7 @@ fn run_lvs(
 
 fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     log::info!(
         "parsed netlist '{}': {} cells, {} nets, {} ports",
         nl.top_module,
@@ -883,7 +885,7 @@ fn run_post_pnr_sim(
     cli: &Cli,
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
 
     // negotiation stays enabled unless the caller crippled the iteration
@@ -970,7 +972,7 @@ fn run_cpu_programs(
     faults: Option<(usize, bool, Option<&std::path::Path>)>,
     cli: &Cli,
 ) -> Result<()> {
-    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let nl = netlist::load(netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     let progs = prog.load()?;
     let mut g = if ideal || faults.is_some() {
@@ -1016,7 +1018,7 @@ fn run_sim_cpu(
     cli: &Cli,
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     println!(
         "netlist '{}': {} cells, {} nets",
@@ -1095,7 +1097,7 @@ pub(crate) fn write_settled(
 
 /// `export-vanilla`: see the subcommand doc. All inputs are levers at 0.
 fn run_export_vanilla(netlist_path: &std::path::Path, out: &std::path::Path, settle_ticks: u32, cli: &Cli) -> Result<()> {
-    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let nl = netlist::load(netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     let (placement, routing) = do_pnr(&nl, cli)?;
     let rep = drc::run_flow(&nl, &celllib, &placement, &routing);
@@ -1144,7 +1146,7 @@ fn run_sim_mc(
     cli: &Cli,
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     let schem_path = std::env::temp_dir().join(format!(
         "{}_{}_simmc.schem",
@@ -1392,7 +1394,7 @@ fn run_full_test(
     // 4. PNR
     println!("\n=== Stage 4: Place and Route ===");
     let json_str = std::fs::read_to_string(&synth_json)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, &synth_json)?;
     println!("netlist: {} cells, {} nets", nl.cells.len(), nl.nets.len());
 
     let celllib = celllib::CellLibrary::for_netlist(&nl);

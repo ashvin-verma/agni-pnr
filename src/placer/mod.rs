@@ -774,7 +774,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     // Several macros: their whole footprints must fit side by side (the
     // macro slots in `import::abacus_legalize`), whatever covers the logic
     // tier. Floor: the padded footprints at place.macro_pack, each side at least
-    // the largest macro plus margins. One macro keeps the old rule.
+    // the largest macro plus margins. One macro: see below.
     let macro_defs: Vec<&CellDef> = netlist
         .cells
         .iter()
@@ -808,6 +808,20 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let side = (target as f64).sqrt().ceil() as i32;
     let need_x = round_chunk(side.max(port_span).max(cfg_x).max(min_x));
     let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z).max(min_z));
+
+    // One macro keeps the rule without a floor, except when it could not fit
+    // even after `DIE_GROW_MAX_STEPS` (a full tape bank next to little logic)
+    let (need_x, need_z) = match macro_defs.as_slice() {
+        [d] => {
+            let floor = |need: i32, own: i32| {
+                let grown = f64::from(need) * DIE_GROW_FACTOR.powi(DIE_GROW_MAX_STEPS as i32);
+                if grown < f64::from(own) { round_chunk(own) } else { need }
+            };
+            let pitch = std_row_pitch(netlist, celllib, spacing_z);
+            (floor(need_x, d.width + 2 * spacing_x), floor(need_z, d.depth + pitch + spacing_z))
+        }
+        _ => (need_x, need_z),
+    };
 
     // AGNI_DIE_SCALE=<f> scales both sides of the 10/3 die, never below the
     // port row. Same knob as branch die-shrink (039fb87).
