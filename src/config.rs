@@ -507,6 +507,10 @@ section!(
         /// `window` (default), `full` or `off`; `signoff.burnout: full` is
         /// short for `signoff.burnout.mode: full`
         burnout: Burnout = Burnout::default(),
+        /// torches to give glitch filters before the first sign-off round, as if the burnout
+        /// measurement had found them: lists of `sim-world --hot-out` made on this route with other
+        /// programs, `FILE[,FILE...]`, `FILE@N` = the torches with N turn-offs or more
+        burn_torches: Option<String> = None,
         /// print the N worst timing endpoints. AGNI_TIMING
         timing_report: Option<usize> = None,
         /// after routing, slow the repeaters of hold-critical data wires (1 ->

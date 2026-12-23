@@ -214,6 +214,43 @@ fn torch_cell<'a>(nl: &'a Netlist, lib: &'a CellLibrary, pl: &Placement, p: Pos3
     })
 }
 
+/// The torches of a measurement that reached `burnout::HOT_OFFS` turn-offs (`sim-world --hot-out`),
+/// by position in the schematic, most turn-offs first.
+pub fn write_torches(f: &std::path::Path, schem: &std::path::Path, mon: &super::burnout::TorchMonitor) -> Result<()> {
+    let o = super::mc::PASTE_ORIGIN;
+    let mut v: Vec<[i64; 4]> =
+        mon.hot.iter().map(|(p, h)| [(p.0 - o.0) as i64, (p.1 - o.1) as i64, (p.2 - o.2) as i64, h.0 as i64]).collect();
+    v.sort_by_key(|t| (-t[3], t[0], t[1], t[2]));
+    let j = serde_json::json!({"schem": schem.display().to_string(), "torches": v});
+    std::fs::write(f, serde_json::to_string(&j)? + "\n")?;
+    println!("hot torches: {} written to {}", v.len(), f.display());
+    Ok(())
+}
+
+/// `signoff.burn_torches`: the union of the lists in `spec` (files of `write_torches`, comma
+/// separated; `FILE@N` takes the torches with N turn-offs or more, default all), as route
+/// positions with their turn-offs. `origin`: route position of the schematic's corner.
+pub fn read_torches(spec: &str, origin: Pos3) -> Result<Vec<(Pos3, usize)>> {
+    use anyhow::Context;
+    let mut all: std::collections::BTreeMap<(i32, i32, i32), usize> = Default::default();
+    for part in spec.split(',').map(str::trim) {
+        let (f, min) = match part.rsplit_once('@') {
+            Some((f, n)) => (f, n.parse().with_context(|| format!("signoff.burn_torches '{}': want FILE or FILE@N", part))?),
+            None => (part, 0u64),
+        };
+        let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f).with_context(|| format!("signoff.burn_torches: {}", f))?)?;
+        for t in j["torches"].as_array().with_context(|| format!("{}: no `torches` list", f))? {
+            let v: Vec<i64> = t.as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+            anyhow::ensure!(v.len() == 4, "{}: '{}' is not [x, y, z, turn-offs]", f, t);
+            if v[3] as u64 >= min {
+                let e = all.entry((v[0] as i32 + origin.x, v[1] as i32 + origin.y, v[2] as i32 + origin.z)).or_insert(0);
+                *e = (*e).max(v[3] as usize);
+            }
+        }
+    }
+    Ok(all.into_iter().map(|(p, n)| (Pos3::new(p.0, p.1, p.2), n)).collect())
+}
+
 /// Filter the data pins that feed each of `torches` (route positions of
 /// torches that burn, with their turn-off count). Returns the filters added;
 /// an error when a torch cannot be treated or nothing new could be done

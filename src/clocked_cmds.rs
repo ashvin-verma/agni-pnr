@@ -287,6 +287,14 @@ pub(crate) fn signoff_rounds(
     let mut rounds = BurnRounds::default();
     let (mut filters, mut added, mut first) = (0usize, 0usize, 0u64);
     let mut prep = Some(prep);
+    if let Some(spec) = crate::config::get().signoff.burn_torches.as_deref() {
+        // torches measured on other runs of this route (other programs): filtered before the first
+        // round; the rounds then measure, and repair, the edited design
+        let origin = prep.take().expect("the prepared design").origin;
+        let list = burn_repair::read_torches(spec, origin)?;
+        let rtm = Rc::get_mut(&mut rt).context("signoff.burn_torches: the routing is still in use")?;
+        prep = Some(pre_filter(&nl, &lib, &pl, rtm, &list, &schem, cli)?.done(&nl, &lib, &pl, &rt, &schem));
+    }
     loop {
         let err = match signoff(prep.take().expect("a prepared design per round"), &rounds) {
             Ok(()) => return Ok(()),
@@ -361,6 +369,56 @@ pub(crate) fn signoff_rounds(
             schem: schem.clone(),
         });
     }
+}
+
+/// A design whose routing was edited, exported, checked and loaded again (`mc_stage`).
+struct Reloaded(celllib::Pos3, sim::mc::McSim);
+
+impl Reloaded {
+    fn done(
+        self,
+        nl: &Rc<netlist::Netlist>,
+        lib: &Rc<celllib::CellLibrary>,
+        pl: &Rc<placer::Placement>,
+        rt: &Rc<router::RoutingResult>,
+        schem: &Path,
+    ) -> McPrep {
+        McPrep {
+            nl: nl.clone(),
+            celllib: lib.clone(),
+            placement: pl.clone(),
+            routing: rt.clone(),
+            origin: self.0,
+            mc: self.1,
+            schem: schem.to_path_buf(),
+        }
+    }
+}
+
+/// `signoff.burn_torches`: glitch filters on the pins into the listed torches, then the checks and
+/// the world of the edited design.
+fn pre_filter(
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    rt: &mut router::RoutingResult,
+    torches: &[(celllib::Pos3, usize)],
+    schem: &Path,
+    cli: &Cli,
+) -> Result<Reloaded> {
+    anyhow::ensure!(!torches.is_empty(), "signoff.burn_torches: the lists name no torch");
+    let fixes = sim::burn_repair::apply(nl, lib, pl, rt, torches)?;
+    let new = fixes.iter().filter(|f| f.was == 0).count();
+    println!(
+        "VAN.BURN.2 repair before the first round (signoff.burn_torches): {} torches; {} glitch filters (repeater delay {} rt) on the pins into their cells, {} of them new repeaters",
+        torches.len(),
+        fixes.len(),
+        sim::burn_repair::FILTER_RT,
+        new
+    );
+    crate::run::metric("burn_torches", serde_json::json!({"torches": torches.len(), "filters": fixes.len(), "new_repeaters": new}));
+    let (origin, mc) = mc_stage(nl, lib, pl, rt, schem, cli)?;
+    Ok(Reloaded(origin, mc))
 }
 
 /// Clock high time and input delay from the min-delay (hold) analysis, plus
@@ -2178,6 +2236,53 @@ mod tests {
         let (r, _) = go(4, 3, 5);
         let e = r.unwrap_err().to_string();
         assert!(e.contains("engine check") && e.contains("disagree"), "{e}");
+    }
+
+    /// `signoff.burn_torches`: a run of the world writes its hot torches (`write_torches`), the lists
+    /// are read back as route positions (union, `@N`), and `pre_filter` filters the pins into those
+    /// cells and loads a design that passes the checks again and toggles those torches less.
+    #[test]
+    fn torches_of_another_run_are_filtered_before_the_first_round() {
+        let d = Routed::new("adder4", "extra"); // no flops: every torch has a data pin to filter
+        let schem = d.dir.join("c.schem");
+        let measure = |mc: sim::mc::McSim, seed: u64| {
+            let all = vec![(0, u64::MAX)];
+            let mut e = Engine::with_torch_log(mc, all.clone(), all).unwrap();
+            drive(&mut e, 10, 0, seed);
+            e.mc.burn.clone()
+        };
+        let (a, b) = (measure(d.world(), 3), measure(d.world(), 5));
+        let (fa, fb) = (d.dir.join("a.json"), d.dir.join("b.json"));
+        sim::burn_repair::write_torches(&fa, &schem, &a).unwrap();
+        sim::burn_repair::write_torches(&fb, &schem, &b).unwrap();
+        let read = |s: String| sim::burn_repair::read_torches(&s, d.origin);
+        let union = read(format!("{},{}", fa.display(), fb.display())).unwrap();
+        let mut want: std::collections::BTreeMap<(i32, i32, i32), usize> = Default::default();
+        for (p, h) in a.hot.iter().chain(b.hot.iter()) {
+            let r = world_to_route(*p, d.origin);
+            let e = want.entry((r.x, r.y, r.z)).or_insert(0);
+            *e = (*e).max(h.0);
+        }
+        assert_eq!(union.iter().map(|(p, n)| ((p.x, p.y, p.z), *n)).collect::<std::collections::BTreeMap<_, _>>(), want);
+        let top = a.hot.values().map(|h| h.0).max().unwrap();
+        let hottest = read(format!("{}@{}", fa.display(), top)).unwrap();
+        assert!(!hottest.is_empty() && hottest.iter().all(|t| t.1 == top) && read(format!("{}@99", fa.display())).unwrap().is_empty());
+        assert!(read("nothing_here.json".into()).is_err() && read(format!("{}@x", fa.display())).is_err());
+        // filter them: the checks of `mc_stage` run on the edited design, and the torches quieten
+        let mut rt = d.rt.clone();
+        let cli = {
+            use clap::Parser;
+            Cli::try_parse_from(["agni-pnr", "sim-cpu-mc", "--netlist", "n.json", "--sta"]).unwrap()
+        };
+        assert!(pre_filter(&d.nl, &d.lib, &d.pl, &mut rt, &[], &schem, &cli).is_err());
+        let re = pre_filter(&d.nl, &d.lib, &d.pl, &mut rt, &union, &schem, &cli).unwrap();
+        assert_eq!((re.0.x, re.0.y, re.0.z), (d.origin.x, d.origin.y, d.origin.z));
+        let slow = |r: &router::RoutingResult| r.repeaters.iter().filter(|x| x.delay == sim::burn_repair::FILTER_RT).count();
+        assert!(slow(&rt) > slow(&d.rt), "filters are repeaters at delay 4");
+        let after = measure(re.1, 3);
+        let offs = |m: &sim::burnout::TorchMonitor| union.iter().map(|(p, _)| m.hot.get(&route_to_world(*p, d.origin)).map_or(0, |h| h.0)).sum::<usize>();
+        println!("BURNTORCHES| {} torches, turn-offs summed over them: {} before, {} after", union.len(), offs(&a), offs(&after));
+        assert!(offs(&after) < offs(&a));
     }
 
     /// Fault injection (`Worlds::next`) leaves a world both engines run alike. A lit torch feeds,

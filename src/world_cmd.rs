@@ -53,6 +53,11 @@ pub struct WorldArgs {
     /// instead of every tick (to compare with a measurement of these ticks)
     #[arg(long, conflicts_with = "interp")]
     measure: Option<String>,
+    /// Write every torch that reached 5 or more turn-offs in 30 rt here (JSON: `torches`, a list
+    /// of [x, y, z, most turn-offs], positions counted from the schematic's minimum corner):
+    /// what `signoff.burn_torches` reads
+    #[arg(long)]
+    hot_out: Option<PathBuf>,
     /// Trace file: `ports <names>`, then `e T name level` per watched change,
     /// `l T name level` per lever event and `s T <levels>` per sample (one
     /// 0/1 per port, in `ports` order). A line at T shows the state after T
@@ -256,6 +261,9 @@ pub fn run(a: &WorldArgs) -> Result<()> {
                 println!("  {} turn-offs at rt {:?}: torch at ({}, {}, {})", n, t, p.0 - o.0, p.1 - o.1, p.2 - o.2);
             }
         }
+        if let Some(f) = &a.hot_out {
+            crate::sim::burn_repair::write_torches(f, &schem, b)?;
+        }
         // one script on either engine prints the same digest: the same torches at the same ticks
         println!("VAN.BURN.2 digest {:016x} (position and tick of each of the {} turn-offs)", b.sig, b.offs);
         crate::run::metric("burnouts", b.burnouts);
@@ -313,6 +321,7 @@ mod tests {
                 ticks: 40,
                 interp: interp.map(String::from),
                 measure: None,
+                hot_out: None,
                 out: Some(out.clone()),
             };
             run(&a).unwrap();
