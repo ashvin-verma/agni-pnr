@@ -749,7 +749,7 @@ again; then the last plane border and the last word.
 | the same 9 shapes | interpreted | the same 7 each | 97-448 each | 0 |
 | 3 small shapes on the tier (late, early, LATENCY 1) | both | random | 256 each | 0 |
 | **3,584 x 32** | redpiler | random; ternary | 4,288 each | 0 |
-| **3,584 x 32** | interpreted | random | the run in progress when this was written |   |
+| **3,584 x 32** | interpreted | random | 4,288 | 0 |
 | 3,584 x 32 early | redpiler | random | 4,288 | 0 |
 | 1,792 x 32 early | redpiler | random | 2,240 | 0 |
 | 1,792 x 32, LATENCY 1 | redpiler and interpreted | random | 2,176 each | 0 |
@@ -800,7 +800,7 @@ All of them: 0 failed nets, 0 HARD, 0 router and 0 hold violations, 0 wrong stat
 all cycles different in the every-pin run (first rows included), 0 burnouts over every cycle, LVS PASS,
 CHECK PASS. `tapesum` runs over its 96 words with a hold, a rewind and a second pass with gaps; `tape32`
 over all 3,584 words with a hold of 12 clocks, a rewind and the first 100 words again. Logs:
-`D:/agni-ops/dense-rom/runs/f_*.log`.
+`D:/agni-ops/dense-rom/runs/f_*.log`, and again bit for bit on the final merge, `g_*.log`.
 
 **Engine check** (`diag.burn_compare`, the first macro of wave cells to go through it): redpiler and the
 interpreted engine agree on every torch turn-off of the 200 cycles compared (18,635 on `tapesum`,
@@ -836,9 +836,9 @@ Default banks, volume as a chip pays it (11.1 per bit of a full bank).
   random bits), a clock without a read 897 (the address moving), counted on the interpreted engine
   (`bank_default_events`). A pass reads every word once. Section 7's estimate for this organisation
   was 1.0-1.3 G at 2 Mbit; the T1 tape would have cost 17-20 G and the shift loop 39 G.
-- The most in one game tick is 400 per bank measured, 1,759 by the static bound. The game allows
+- The most in one game tick is 406 per bank measured, 1,759 by the static bound. The game allows
   65,536 in the whole world: by the bound that is 37 banks read in the same clock, by the
-  measurement 160. A chip with 16 lanes is at 6,400 (28,000 by the bound).
+  measurement 160. A chip with 16 lanes is at 6,500 (28,000 by the bound).
 - Simulation: 8 ms per bank read on redpiler (the proof of a whole bank, 4,288 clocks, takes 23-34 s). The
   store of a 2 Mbit pass is some minutes of simulation on one core, which is more than section 7
   expected of T2 ("seconds").
