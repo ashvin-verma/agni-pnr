@@ -13,8 +13,9 @@ and hold violations, LVS PASS, at speed and every-pin lockstep clean over the wh
 cycles), 0 burnouts, CHECK PASS. 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
 blocks, 10,573 chunks). The clock is 544 rt and a symbol takes 42 clocks = 22,848 rt: **38
 minutes per symbol in a vanilla world (1.6 per hour), 3.1 s in MCHPRS (1,170 per hour)**. With
-the clock generator of branch `cpu-display` attached, the chip runs the whole demo in MCHPRS
-on two levers and nothing else (section 6.1). The demo is the prompt `alice ` and 66 written
+its clock generator attached (`tools/mc/clockgen.py`), the chip runs the whole demo in MCHPRS
+on two levers and nothing else, and starts cleanly with the reset lever moved at any tick of
+the clock period (section 6.1). The demo is the prompt `alice ` and 66 written
 symbols:
 
     alice of the didn't fell it seemed to her the said have it is a too much
@@ -287,6 +288,10 @@ the sampler is not decoration. T = 0.8 was picked by eye from 0.4 .. 1.0 on that
 - `lmdisp.v` / `lmdisp_tb.v` / `farm/designs/lmdisp.yaml`: the lamp line alone, vectors from the
   Python font table. Routed as a two-character cut (CHECK PASS) and used for the hard-pass
   probes of section 4.1; not signed off at 8 characters.
+- None of these passes on nothing. Both testbenches fail on a missing, empty or cut file of
+  vectors or expected values; `run.sh` shows every line a testbench prints and goes on only
+  after its `TB PASS`; `lm_export.py` refuses a GEN count that does not fit its 8 bits (bit 8
+  is the sampler switch).
 
 ## 4. Place, route, sign-off
 
@@ -393,7 +398,7 @@ One symbol is NF + 35 = 42 clocks; the clock is 544 rt, so **one symbol = 22,848
 | where | rt per second | per symbol | symbols per hour | the demo (prompt + 66 symbols, 2,982 clocks = 1.62M rt) |
 |---|---|---|---|---|
 | vanilla, 20 TPS | 10 | 38.1 min | **1.58** | 45 hours |
-| MCHPRS, the chip on its own clock generator (section 6.1; idle machine; 20,000 rt of it interpreted) | 7,425 | 3.1 s | **1,170** | 3.7 min |
+| MCHPRS, the chip on its own clock generator (section 6.1; the run of 12-17: idle machine, 20,000 rt of it interpreted) | 7,425 | 3.1 s | **1,170** | 3.7 min |
 | MCHPRS, sign-off's lockstep run (every pin read every cycle; machine shared with 8 other jobs) | 6,345 | 3.6 s | 1,000 | 4.3 min |
 
 In the demo the prompt's six letters appear 11 clocks apart (CPU stores). The first two
@@ -441,41 +446,73 @@ Coordinates below are those of `vanilla/pico_lm.schem`.
 
 ### 6.1 On its own clock
 
-`examples/llm/free_run.sh RUN OUT` builds the clock generator of branch `cpu-display`
-(`tools/mc/clockgen.py`, docs/vanilla_clock.md there) for the run's period and high time,
-checks it alone (60 periods, a stop and a restart, then every lever move at every 8th phase),
-attaches it to the run's vanilla schematic and runs the result in MCHPRS with nothing but the
-two levers: the clock lever at tick 20, the reset lever 14 clocks later, 123 rt after a clock
-edge, then the whole demo. `lm_free_check.py` checks the clock at the pad in every cycle, every
-port of every cycle against the RTL vectors, every lamp against its pad, the text against the
-integer reference and the final lamps against the font.
+`examples/llm/free_run.sh RUN OUT` builds the clock generator (`tools/mc/clockgen.py`,
+docs/vanilla_clock.md) for the run's period and high time, checks it alone (60 periods, a stop
+and a restart, then the lever torture), attaches it to the run's vanilla schematic and runs
+the result in MCHPRS twice, with nothing but the two levers driving the world:
 
-Result (`D:/agni-ops/llm/runs/free_l4a.log`, `free_l4a_long.log`), run `l4a`, 544 rt / 146 rt:
+- **The whole text.** The clock lever at tick 20, the reset lever 14 clocks later, 123 rt after
+  a clock edge, then the whole demo. `lm_free_check.py` checks the clock at the pad in every
+  cycle, every port of every cycle against the RTL vectors, every lamp of the ports sidecar
+  against its pad (a trace with a lamp column missing fails), the text against the integer
+  reference and the final lamps against the font. Two stretches run on the interpreted engine,
+  which applies vanilla's burnout rule: the first 20,000 rt (the clock starting, the reset, its
+  release) and 100 cycles of the burst, the 100 that sign-off measured as the hottest. The run
+  fails unless a whole symbol is computed and a lamp changes inside an interpreted stretch.
+- **The reset lever at every phase.** `resetn` goes from its pad straight to the flops of the
+  CPU, the engine and the lamp line: there is no synchroniser. So the lever is released 544
+  times, once at every tick of the clock period, and switched off again 37 clocks later (at a
+  phase that varies too). After each release the chip has to start as the vectors do, every
+  port of every cycle from the edge that takes the release in until the lever goes off: that
+  holds the first prompt symbol (cycle 32) and its glyph on the lamps (cycle 33).
+
+A stage that fails fails the script. sim-world prints its burnout line and only then exits
+non-zero, so the script checks sim-world's own exit status, not that of a filter on its output.
+
+Result, run `l4a`, 544 rt / 146 rt (`D:/agni-ops/llm/runs/gen_fresh.log`, `free2_long.log`,
+`free2_sweep.log`, 12-23). The generator rows are from the binary of master 75af6a1. The two
+long runs used the cpu-display build of 12-17 (acb45c1 with uncommitted changes), the one
+behind the first free run and behind `pico_disp`'s, on a schematic that is, unpacked, byte for
+byte the one this tree's generator and master's binary produce. On `pico_disp`'s free run the
+two binaries write the same trace (1,100 cycles, 86 ports and 85 lamps), byte for byte:
 
 | | |
 |---|---|
 | generator | 71 x 2 x 239 blocks, 532 repeaters, 10 torches, attached to the `clk` pad from the north; first rise 294 rt after the lever |
 | generator alone | 57 pulses, every one 146 rt wide, rises 544 rt apart, a stop and a restart clean: CLOCK WAVE PASS |
-| lever torture | 4,488 lever cases at every 8th phase, 23,936 lever moves, 27,068 pulses, 22.2M rt: 0 faults, 0 burnouts: CLOCK TORTURE PASS |
+| lever torture | 4,488 lever cases at every 8th phase, 23,936 lever moves, 27,068 pulses, 22.2M rt: 0 faults, 0 burnouts (at most 4 turn-offs of one torch in 30 rt): CLOCK TORTURE PASS |
 | merge | 457 generator blocks inside the design's box (the stone on the `clk` pad, the out column and its supports), every other design block unchanged; 10 rows added in the north |
-| the chip on it | 1,626,874 rt in 219 s. 2,990 rising edges at the pad, each exactly 544 rt after the last |
+| the chip on it | 1,626,874 rt, 74,400 of them interpreted. 2,990 rising edges at the pad, each exactly 544 rt after the last |
 | ports | **2,970 of 2,970 cycles equal the RTL vectors port for port** (334 ports), from the 15th edge, 421 rt after the reset lever |
-| lamps | 334 lamps lit exactly when their pad is powered, in all 2,970 cycles |
+| lamps | all 334 lamps of the sidecar lit exactly when their pad is powered, in all 2,970 cycles |
 | text | `alice of the didn't fell it seemed to her the said have it is a too much` = the integer reference; the lamps end on `too much` |
-| burnouts | 0 in the 20,000 interpreted rt (design and generator together; at most 6 turn-offs of one torch in 30 rt) |
-| verdict | **FREE RUN PASS** |
+| burnouts | **0** in the 74,400 interpreted rt, design and generator together: 896,798 torch turn-offs, at most 7 of one torch in 30 rt (vanilla burns at 8, and 7 is what sign-off measured). The first stretch is 37 cycles with no symbol in them; the second, ticks 1,075,802 to 1,130,202, is 100 cycles in which 3 symbols enter the lamp line, 2 of them computed from start to end inside it, and the lamps change 5 times |
+| reset at every phase | 544 releases at 544 phases, 14.2M rt: **all 544 start as the vectors do** (19,808 cycles compared port for port; 334 lamps, 6.6M samples). The release is taken in at the first clock edge after the lever when the lever moves 1 to 494 rt after an edge, and one edge later when it moves in the last 49 rt before an edge or on the edge's own tick |
+| verdict | **FREE RUN PASS**, **RESET SWEEP PASS** |
 
-The reset lever was moved at one phase, 123 rt after a clock edge. Not run: other phases, a
-pause in the middle of the text, and the real game (docs/vanilla_clock.md lists what MCHPRS
-cannot show).
+What the sweep shows and what it does not. The lever was released at every tick of the period
+and the CPU started cleanly each time: the same cycles up to the first symbol and its lamps,
+one clock later at 50 of the 544 phases. Each release was followed for 35 cycles or more and
+no further. That covers the CPU and the bus handshake (`ready` follows the CPU's first fetch),
+and it ends before the engine is first asked for a symbol (cycle 98; the first written symbol
+comes at cycle 140): the engine at work after a release was seen at one phase only, the whole
+text above. For the other phases the RTL carries the argument. Every register of the engine
+and the lamp line that reset sets keeps exactly that value until the CPU first writes to the
+engine (`lm.v`: with `run` at 0 and no write from the CPU, `cnt`, `dv2` and `sv` are loaded
+with the value they hold and `ctx`, `lfsr`, `rem` and `ntok` are not loaded; the lamp line
+shifts only on a symbol), so it cannot matter at which edge each of those flops leaves reset; the registers reset does not set (`acc`, `best`, the score pipeline) are loaded
+afresh in every symbol. The review's gate-level enumeration says the same: only a few CPU
+flops can see the release differently, and every case starts cleanly or one clock later.
+`pico_disp`'s every-phase run is no evidence here: it has a two-flop synchroniser in front of
+picorv32, this chip has none.
+
+Not run: a pause in the middle of the text (the clock lever off and on while the chip writes),
+a release followed through a written symbol at every phase (142 clocks per release instead of
+37, three times the sweep's ticks), the two long runs on master's own binary, and the real
+game (docs/vanilla_clock.md lists what MCHPRS cannot show).
 
 Starting it in a world is section 5 of docs/vanilla_clock.md: force-load, paste, `run` on,
-wait 12 clocks (11 minutes at 20 TPS; `/tick sprint` shortens it), `resetn` on. `resetn` goes
-straight to the flops, as in every design here. Sign-off applies it 55 rt after a clock edge
-(hold bound 39 rt, longest input path 203 rt); a lever flipped within 40 rt after an edge, or
-in the last 200 rt before one, can reach some flops a clock earlier than others. picorv32 was run through every phase on `pico_disp`
-(docs/vanilla_clock.md); this chip's engine was not, and a one-flop synchroniser on `resetn`
-would settle it.
+wait 12 clocks (11 minutes at 20 TPS; `/tick sprint` shortens it), `resetn` on, at any moment.
 
 ## 7. Reproduce
 
@@ -489,8 +526,9 @@ sh run.sh                             # RTL testbench, synthesis, gate netlist u
 sh run.sh lmdisp                      # the lamp line alone
 cd ../..
 tmp/heavy.sh agni-pnr flow --config farm/designs/pico_lm_rf.yaml --set place.layers=4 --run-dir RUN
-BIN=<agni-pnr of branch cpu-display> CLOCKGEN=<its tools/mc/clockgen.py> \
-  tmp/heavy.sh sh examples/llm/free_run.sh RUN OUT     # the chip on its own clock, in MCHPRS
+tmp/heavy.sh bash examples/llm/free_run.sh RUN OUT    # the chip on its own clock, in MCHPRS: the
+                                                      # generator alone, the whole text, the reset
+                                                      # lever at every phase (section 6.1)
 ```
 
 `python ngram.py` prints the n-gram baselines, `python attn_baseline.py --d 32 --ctx 16

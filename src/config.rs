@@ -485,6 +485,10 @@ section!(
         burnout: Burnout = Burnout::default(),
         /// print the N worst timing endpoints. AGNI_TIMING
         timing_report: Option<usize> = None,
+        /// after routing, slow the repeaters of hold-critical data wires (1 ->
+        /// up to 4 rt, no block moves) so that the clock high time, which is
+        /// part of the period, can come down to its floor (docs/hold_pad.md)
+        hold_pad: bool = false,
     }
 );
 
@@ -649,6 +653,17 @@ section!(
         /// stop the process right after the clock/reset trees are built (route.clock_tree
         /// experiments: drop statistics without the rest of the flow)
         tree_only: bool = false,
+        /// route only the clock nets; every other net keeps its pin claims and lays no
+        /// wire. The clock as the router lays it on this placement with nothing in its
+        /// way, for the placement pick (docs/hold_pad.md)
+        clock_only: bool = false,
+        /// write the hold problem of the routed design to this path (JSON): clock arrival
+        /// per sequential cell, capture pins, the min-delay graph with the routed wire
+        /// delay and the pin-to-pin distance of every connection (route-bench)
+        hold_dump: Option<String> = None,
+        /// signoff.hold_pad slows only wires that end in capture pins alone, none into a gate
+        /// (to tell the two apart when a padded design fails sign-off)
+        hold_pad_caps_only: bool = false,
         /// AGNI_LATTICE_DIAG / AGNI_LATTICE_VERBOSE / AGNI_LATTICE_FUZZ_TRIALS
         lattice_diag: bool = false,
         lattice_verbose: bool = false,
@@ -1058,6 +1073,9 @@ impl Config {
         let d = &self.diag;
         if d.route_first_n.is_some() || d.route_sample.is_some() || d.route_strata.is_some() {
             w.push("diag.route_first_n/route_sample/route_strata: only a sample of nets is routed".into());
+        }
+        if d.clock_only {
+            w.push("diag.clock_only: only the clock nets are routed".into());
         }
         if self.route.negotiation.max_secs.is_some() {
             w.push("route.negotiation.max_secs: a wall-clock bound makes the route machine-dependent".into());

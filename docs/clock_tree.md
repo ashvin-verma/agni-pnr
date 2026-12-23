@@ -240,7 +240,8 @@ seed at a time; rip-up of up to 6 nearby drops) recovered none of those on that 
 Open: (a) `signoff.port_clock: tree` changes the I/O contract (docs/signoff.md section 1) and needs the
 user's approval before any default changes; (b) tree capacity: more delay range on unshared branches
 (extra drop repeaters) is worth up to the "unlimited" bound (picorv32 373 -> 336); (c) hold into macro
-capture pins under pulsed latches needs a data-path pad; (d) gpl's timing weight under htree on pico_soc
+capture pins under pulsed latches needs a data-path pad (`signoff.hold_pad`, docs/hold_pad.md, is one
+for falling-launch flops; not run under pulsed latches yet); (d) gpl's timing weight under htree on pico_soc
 (solved 2026-12-06: placement rule V above).
 Defaults unchanged: `route.clock_tree: off`, `signoff.port_clock: pad`.
 

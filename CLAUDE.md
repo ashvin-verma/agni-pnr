@@ -966,7 +966,7 @@ generator, where it lives, its proof). One Rust change: the `sim-world` subcomma
 - **The clock generator is not in the netlist.** P and H come out of the sign-off of the design, sign-off
   needs to drive the pad itself, and a pulse ring is not synchronous logic. `tools/mc/clockgen.py`:
   `gen --period P --high H --design X.vanilla.schem` (a repeater ring of delay P holding one pulse H
-  wide, 4 torches, 1 lever; any P, odd too), settle with `sim-world --settle-out`, `merge` (the clk
+  wide, plus a run latch: ten wall torches, 1 lever; any P, odd too), settle with `sim-world --settle-out`, `merge` (the clk
   pad's lever becomes a stone powered by the last repeater; the generator comes to the pad from the
   north or, when a net is in that column, from the west), `wave` (trace check).
 - **`clockgen.attach` is the safety net**: every clock cell must be air in the design, no design block may
@@ -984,8 +984,98 @@ generator, where it lives, its proof). One Rust change: the `sim-world` subcomma
   edge that takes reset in, the reset lever released at every phase of the clock, 0 burnouts. PASS on the
   flat, 4-, 6- and 8-layer runs.
 - **Use**: force-load the build (`merge` writes `<out>.forceload.mcfunction`; the generator and the
-  design must tick together), `run` on, wait three periods, `resetn` on. After `run` off wait P + H (a minute) before `run`
-  on again: the ring is a memory and a second pulse doubles the clock (measured: 100 rt off -> period
-  161 instead of 322). Stopping can cut one pulse short, so hold reset when restarting.
-- **Left**: the digit layout (`place.pads` + lamps, branch `display-pads`); `examples/rom/pico_disp_pads.py`
-  writes the pad map. Nothing here was run in the real game: the proof is MCHPRS, as for every design.
+  design must tick together), `run` on, wait three periods, `resetn` on. Since the latch generator
+  (2026-12-23, docs/vanilla_clock.md section 2) `run` is a pause switch: off pauses the design (at most
+  one more clock edge), on continues it, at any moment (`clockgen.py torture`: the lever moved at every
+  phase, 18,120 cases, 0 faults). The first generator needed a wait of P + H before `run` on again.
+- **Lamp digits** (2026-12-23, `farm/designs/pico_disp_lamps.yaml`, docs/cpu_display.md section 6): the
+  84 segment pads sit in a digit field (`place.pads`, map from `examples/rom/pico_disp_pads.py`) with a
+  redstone lamp under every output pad (`export.output_lamps`). 8 layers, seed 2: 302 rt, 523 x 101 x 514
+  (533 wide with the generator from the west), full bar; on its own clock every lamp equals its pad in
+  every cycle. `sim-world` samples lamps (`lamp(<port>)` columns). `tools/mc/loader.py PACK DESIGN
+  --corner X Y Z --view-lamps` writes `agni:cpu`: force-load, wait until every chunk is loaded, place
+  the tiles in batches, say "placed" only when every tile and every seam block is there, move the
+  player in front of the lamps (tools/mc/README.md).
+- Nothing here was run in the real game: the proof is MCHPRS, as for every design.
+
+## Self-test inside the game (2026-12-23, branch selftest)
+
+`docs/mc_selftest.md`. A data pack that tests a build in real Minecraft and prints PASS or FAIL in chat.
+One Rust change: the `world-serve` subcommand; routes are untouched. **Not run in the game yet**: checked by
+an interpreter of the pack's commands on MCHPRS.
+
+- **`tools/mc/selftest.py OUT --jar ... --manifest M.json`**: the pack of `schem2pack.py` plus
+  `agni:test_<design>`, `agni:test_all`, `agni:test_stop`. A test force-loads the build (rectangles of
+  240 blocks: at most 256 chunks a command), waits for the chunks (`execute unless loaded`), checks the
+  pads, saves the levers, runs the vectors of the `.tv` on the sign-off's schedule, restores, prints
+  `PASS n/n` or the failing vectors with inputs, expected and actual bits. `--tests-only`: no tiles,
+  and only `test_<design>`, `site_<design>`, `test_stop` (no `test_all`): `test_stop` and `zz/init`,
+  `go`, `go1`, `stop1`, `stop_run` are the same text in every pack, so a designs pack and a tests pack
+  can share a world. Regenerate every pack of a world when the generator changes.
+- **Build id**: `schem2pack.schem_id(schem)` (31 bits of a SHA-256 of the content). The pack that
+  places a build writes it into the world (score `#id_<design>`, objective `agni`) with the corner
+  (storage `agni:site`); the test refuses another id and prints one gray line when there is none.
+  `agni:site_<design>` records only a position it could read back (a marker in an unloaded chunk
+  cannot be selected). Force-loading is asked and restored chunk by chunk.
+- **One scheduled function** (`agni:zz/go`) dispatches by macro from storage `agni:t {x,y,z,d,s}`: a
+  scheduled function runs as the server at world spawn, so every step is `execute positioned`. The
+  place of a build is in storage `agni:site`, recorded by `agni:<design>` / `agni:all` (which here
+  force-load before placing) or baked in from the manifest's `sites` (the CPU: 16 -59 16).
+- **Lever write = `setblock <pos> minecraft:lever[face=floor,facing=north,powered=...]`** (default mode,
+  never `strict`). The Minecraft Wiki guarantees block updates to the six neighbours of a block placed by
+  a command; a click also updates the neighbours of the block under the lever, a command is not
+  documented to. Guards: the generator's `AUDIT` (nothing may take power through the block under a
+  lever) and a look at the wire beside the lever after every write (`#drv`, the `harness:` line).
+- **A command is one redstone tick behind a click** (scheduled functions run before the block ticks
+  of their game tick): combinational vectors get P + 2 rt (+ 2 with pad lamps); clocked designs keep
+  P, H, in_lead and need `P - in_lead - clk2out >= 1` (generator stops otherwise).
+- **`tools/mc/selftest_timing.py`** takes P, H, in_lead from `sim-mc-clocked --sta` and requires that
+  run's settled schematic to equal the pack's, block for block. pack1: xor 7, counter4 27/13/11,
+  adder4 49, sevenseg 33, alu4 65, shift8 35/17/13, mult4 87, calc 65 (needs `--anneal`).
+- **`free_run` entry** (a design on its own clock, `clockgen.py`): pause the clock and hold reset, wait
+  for the generator to rest (latch generator, sidecar `clock.lockout`: P + lockout + 16; the first
+  generator without a latch: P + H + 8), start it, find the rise (latch: it must come 2 x `first_rise`
+  - 4 .. + 8 game ticks after the lever), four clock reads a cycle against the sidecar's P and H, release
+  reset, follow the pads once a cycle through the runs of equal outputs of the RTL vectors; each value
+  must stay exactly its cycles. `"release": 0` for an active-high reset. The test leaves the clock
+  paused and reset held.
+- **Pads decide, lamps are checked** (`export.output_lamps`, sidecar `lamps`): the verdict is read at
+  the pad wires; at the same read every lamp must show its pad (`lamps:` line), and a missing lamp
+  fails the preflight. A lamp turns off 2 rt after its pad: never time a test by lamps.
+- **Never remove force-loading from a latch generator that is not at rest** (a ring that loses its
+  pulse with the latch set does not restart): the end of a test and `agni:test_stop` wait
+  `rest_wait` first when the test added the force-loading (`#fnew`, functions `rest` / `unrest`, the
+  pack stays busy). The lamp CPU installed in `redstone2`: `D:/agni-ops/selftest/pack_cpu_lamps_test`
+  (tests only, 60 functions, no name of `D:/agni-ops/cpudisp/pack_final`, `pack_final_fix1` or
+  `pack_final_v2`), 28,632 game ticks.
+- **Tile seams: `place template` without `strict` runs shape updates** (and `strict` blocks are not
+  shown by 26.4's client). A block whose support is in a tile placed later is removed by the game: 23
+  wall torches of the lamp CPU. `schem2pack.seam_blocks` finds them (any direction);
+  `loader.py` sets the support blocks before the first tile, sets and counts the seam blocks at the
+  end (`NAME_seam`), counts one block per tile (`NAME_finish`) and only then says "placed"
+  (`NAME_done`). It waits for the chunks by polling (`NAME_wait`, `execute unless loaded`), since
+  `place template` fails silently on an unloaded chunk, and leaves no function that places every
+  tile at the player. `mcfn.py` removes a block whose support is air when its tile lands;
+  `tools/mc/loader_check.py --no-drops` is the check (light: 0.53 GB, 7 min for the CPU). Not
+  modelled: wires and torches at a seam between two batches (a flip-flop may come up differently:
+  reset after placing).
+- **`/forceload` takes 256 chunks a command and a relative rectangle of 256 blocks is 17 x 17 chunks**
+  unless its corner is on a chunk border: 240 blocks a rectangle (`selftest.py`, `clockgen.py merge`,
+  `export-vanilla`), or chunk coordinates (`loader.py`).
+- **`selftest_check_free.py`** compares the placed world with the schematic level by level and has
+  `--mem-limit`: the lamp CPU check is 0.43 GB (0.12 python + 0.31 world-serve), 10 min, a light job.
+  A small latch testbed needs no queue slot at all: `D:/agni-ops/selftest/free_latch` (counter4 with
+  lamps, generator of 90 rt; 3 s). In a lamp build the pads of one segment touch: a cut-wire check
+  must not take a neighbouring pad for the feeder.
+- **`agni-pnr world-serve`** (`src/serve_cmd.rs`): an MCHPRS world on a stdin/stdout line protocol
+  (`new`, `template`, `schem`, `put`, `setblock [strict] [lag]`, `use`, `get`, `dump`, `tick`, `burn`).
+  `setblock` updates the block and its six neighbours only: the documented minimum.
+- **`tools/mc/mcfn.py`**: interpreter of the commands the pack uses; unknown command = error. Models the
+  order in a game tick, view and simulation distance, asynchronous force-loading, 256 chunks per
+  forceload, 65,536 commands per chain; records every command the game would fail silently.
+- **`tools/mc/selftest_check.py`** (pack1, 40 checks, 2 min): PASS 8/8 in four timing models (MCHPRS
+  tick on even/odd game ticks x command lag on/off), player near and far, slow chunks; every design
+  FAILs with an output feeder cut; wrong expected bit, a third of the period, a cut lever wire, stop
+  in mid-test, mid-`test_all`, mid-placement. `selftest_check_free.py`: the same for a `free_run`.
+- **Durations**: `test_all` of pack1 is 39,642 game ticks (33 min at 20/s; the calculator's 256
+  vectors are 29). Use `/tick sprint`; everything is counted in game ticks.
