@@ -213,7 +213,7 @@ The reset and I/O contract cannot move: abc is handed combinational logic only. 
 initial values, the ports and the memories are the cells the front end made.
 
 The default path is untouched (the only Rust change is the unit test of 1.3). On this branch with
-master 75af6a1 merged: `cargo test --release` 208 passed, 0 failed; the 7-design suite routes
+master 7bf140a merged: `cargo test --release` 253 passed, 0 failed; the 7-design suite routes
 identically; picorv32+macro p11 `route_state_hash` 6c0f20dd73808367, full bar.
 
 ## 5. What else was tried
