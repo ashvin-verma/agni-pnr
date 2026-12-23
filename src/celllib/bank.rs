@@ -1147,7 +1147,7 @@ pub(crate) fn run(
     let mut eng = Engine::new(mc, backend)?;
     let read = |eng: &mut Engine, pos: &[BlockPos]| -> u64 { pos.iter().enumerate().fold(0, |v, (i, p)| v | (eng.level_at(*p) as u64) << i) };
 
-    // a row's bit g changes to `val`'s at `at` + g (a rise or a fall) or 1 rt later
+    // a row's bit g takes `val`'s at `at` + g or 1 rt later
     #[derive(Clone, Copy)]
     struct Step {
         at: i64,
@@ -1156,26 +1156,29 @@ pub(crate) fn run(
         val: u64,
     }
     let mask = if spec.bits == 64 { u64::MAX } else { (1u64 << spec.bits) - 1 };
-    // the value a row must show at rt `t`: (bits that must match, value, step it comes from)
-    let expect = |q: &VecDeque<Step>, t: i64| -> (u64, u64, Step) {
-        let (mut sure, mut val, mut from) = (0u64, 0u64, q[0]);
+    let step_of = |q: &VecDeque<Step>, g: i32, t: i64| (0..q.len()).rev().find(|&i| t >= q[i].at + g as i64).unwrap_or(0);
+    // the value a row must show at rt `t`: (bits that must match, value). In the first rt of
+    // its window a bit of the output row is the old or the new one; a bit of the first row
+    // may show a 1 in between (`glitch`): the slot before can still be on the latch's input
+    // in the rt in which it unlocks
+    let expect = |q: &VecDeque<Step>, t: i64, glitch: bool| -> (u64, u64) {
+        let (mut sure, mut val) = (0u64, 0u64);
         for g in 0..spec.bits {
-            let i = (0..q.len()).rev().find(|&i| t >= q[i].at + g as i64).unwrap_or(0);
+            let i = step_of(q, g, t);
             let bit = q[i].val >> g & 1;
             val |= bit << g;
-            // in the first rt of its window a bit may still be the old one
-            let old = if i > 0 { q[i - 1].val >> g & 1 } else { bit };
-            if t > q[i].at + g as i64 || old == bit {
+            let first_rt = i > 0 && t == q[i].at + g as i64;
+            if !first_rt || (!glitch && q[i - 1].val >> g & 1 == bit) {
                 sure |= 1 << g;
             }
-            from = q[i];
         }
-        (sure & mask, val & mask, from)
+        (sure, val)
     };
     let (rin, rout) = (info.riser_in as i64, info.riser_out as i64);
     let base1 = rin + if two { 0 } else { rout } + info.t_lock as i64 + 2;
     let base2 = rin + rout + info.t_lock2 as i64 + 2;
-    let zero = Step { at: i64::MIN / 2, fall: 0, clock: 0, val: 0 };
+    // the state before any clock
+    let zero = Step { at: i64::MIN / 2, fall: 0, clock: usize::MAX - 1, val: 0 };
     let mut q1: VecDeque<Step> = VecDeque::from([zero]);
     let mut q2: VecDeque<Step> = VecDeque::from([zero]);
     let (mut word, mut out) = (0u64, 0u64);
@@ -1211,7 +1214,6 @@ pub(crate) fn run(
     let mut bad_clock = usize::MAX;
     let (mut p1, mut p2) = (read(&mut eng, &r_pos), read(&mut eng, &d_pos));
     ensure!(p1 == 0 && p2 == 0, "tape bank: the rows do not power up at 0 ({:x}, {:x})", p1, p2);
-    let mut fall_now = i64::MIN / 2;
     while (eng.now as i64) < end {
         let now = eng.now as i64;
         let mut sample = look == Look::EveryRt;
@@ -1222,7 +1224,6 @@ pub(crate) fn run(
                 Ev::Rise => eng.set_input("C", true)?,
                 Ev::Fall(k) => {
                     eng.set_input("C", false)?;
-                    fall_now = now;
                     if two {
                         out = word;
                         q2.push_back(Step { at: now + base2, fall: now, clock: k, val: out });
@@ -1251,28 +1252,32 @@ pub(crate) fn run(
         // the state `now` rt is read before the next tick
         if sample {
             let (v1, v2) = (read(&mut eng, &r_pos), if two { read(&mut eng, &d_pos) } else { 0 });
-            if look == Look::EveryRt {
-                let dt = (now - fall_now) as i32;
-                for (v, p, seen) in [(v1, &mut p1, &mut r.row1), (v2, &mut p2, &mut r.d)] {
-                    if v != *p {
-                        let e = seen.get_or_insert((dt, dt));
-                        *e = (e.0.min(dt), e.1.max(dt));
-                        *p = v;
-                    }
-                }
-            }
-            for (row, v, q) in [("first row", v1, &q1), ("output row", v2, &q2)] {
+            for (row, v, q, p, seen, glitch) in [("first row", v1, &q1, &mut p1, &mut r.row1, true), ("output row", v2, &q2, &mut p2, &mut r.d, false)] {
                 if row == "output row" && !two {
                     continue;
                 }
-                let (sure, val, from) = expect(q, now);
-                if (v ^ val) & sure != 0 && from.clock != bad_clock {
-                    bad_clock = from.clock;
-                    r.wrong += 1;
+                if look == Look::EveryRt {
+                    for g in (0..spec.bits).filter(|g| (v ^ *p) >> g & 1 == 1) {
+                        // counted from the fall that launched it
+                        let dt = (now - q[step_of(q, g, now)].fall) as i32;
+                        let e = seen.get_or_insert((dt, dt));
+                        *e = (e.0.min(dt), e.1.max(dt));
+                    }
+                    *p = v;
+                }
+                let (sure, val) = expect(q, now, glitch);
+                let bad = (v ^ val) & sure;
+                if bad != 0 {
+                    let from = q[step_of(q, bad.trailing_zeros() as i32, now)];
+                    if from.clock != bad_clock {
+                        bad_clock = from.clock;
+                        r.wrong += 1;
+                    }
                     if r.first.is_none() {
+                        let (en, a) = ops.get(from.clock).copied().unwrap_or((false, 0));
                         r.first = Some(format!(
-                            "{} at {} rt after the fall of clock {} (EN {}, address {} = {:?}): {:x}, want {:x} (bits {:x})",
-                            row, now - from.fall, from.clock, ops[from.clock].0, ops[from.clock].1, spec.locate(ops[from.clock].1), v, val, sure
+                            "{} at {} rt after the fall of clock {} (EN {}, address {} = {:?}): {:x}, want {:x} (wrong bits {:x})",
+                            row, now - from.fall, from.clock as i64, en, a, spec.locate(a), v, val, bad
                         ));
                     }
                 }
