@@ -13,7 +13,9 @@ and hold violations, LVS PASS, at speed and every-pin lockstep clean over the wh
 cycles), 0 torch burnouts measured over every cycle (at most 7 turn-offs in 30 rt, vanilla burns at 8),
 CHECK PASS: run `l4a_e8`, 2026-12-23. The first sign-off (`l4a`, 2026-12-17, the same route) measured
 burnout over 200 of the 2,983 cycles, found none and missed one torch that reaches 8; one repeater
-slowed from 1 to 4 rt repairs it, and the clock did not change (section 4.3). 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
+slowed from 1 to 4 rt repairs it, and the clock did not change (section 4.3). **This build is good for
+its own text only**: with another prompt or seed in the program ROM another torch reaches 8 (section
+4.4). 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
 blocks, 10,573 chunks). The clock is 544 rt and a symbol takes 42 clocks = 22,848 rt: **38
 minutes per symbol in a vanilla world (1.6 per hour), 3.1 s in MCHPRS (1,170 per hour)**. With
 its clock generator attached (`tools/mc/clockgen.py`), the chip runs the whole demo in MCHPRS
@@ -427,7 +429,7 @@ PASS. Raw STA 494 rt, period 544 rt and settled period 678 rt are what they were
 
 The repaired torch is in the output layer's adder tree (`lm_tree`: everything behind it ends in the
 score register `lm.sr`), and so are all the hot torches the report lists. 192 torches stand one
-turn-off below the limit. The figure holds for this prompt and this seed.
+turn-off below the limit. The figure holds for this prompt and this seed; section 4.4 changes them.
 
 ## 5. Speed
 

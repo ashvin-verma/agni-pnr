@@ -511,6 +511,10 @@ section!(
         /// measurement had found them: lists of `sim-world --hot-out` made on this route with other
         /// programs, `FILE[,FILE...]`, `FILE@N` = the torches with N turn-offs or more
         burn_torches: Option<String> = None,
+        /// the longest clock period (rt) `burn_torches` may lead to: the torches at vanilla's limit
+        /// come first, then those with the most slack, and one whose filter would pass this period
+        /// keeps none and is listed. Unset: every listed torch is filtered
+        burn_period: Option<u32> = None,
         /// print the N worst timing endpoints. AGNI_TIMING
         timing_report: Option<usize> = None,
         /// after routing, slow the repeaters of hold-critical data wires (1 ->

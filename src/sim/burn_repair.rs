@@ -262,65 +262,24 @@ pub fn apply(
     rt: &mut RoutingResult,
     torches: &[(Pos3, usize)],
 ) -> Result<Vec<Filter>> {
-    // a clock is glitch-free and its repeaters are the clock schedule; an analog net has no repeaters by contract
-    let clocks: HashSet<NetId> = nl
-        .cells
-        .iter()
-        .filter(|c| lib.is_seq(&c.cell_type))
-        .filter_map(|c| c.connections.get("C").and_then(|v| v.first()).copied())
-        .collect();
-    let analog: HashSet<NetId> = rt.analog.iter().map(|a| a.net).chain(nl.analog_nets.keys().copied()).collect();
-    let mut sets: HashMap<&str, CellSets> = HashMap::new();
-    let mut pins: Vec<(u32, String, NetId, Pos3)> = Vec::new();
+    let mut pins: Vec<Pin> = Vec::new();
+    let mut d = DataPins::new(nl, lib, pl, rt);
     for &(p, _) in torches {
-        let Some((c, def, o)) = torch_cell(nl, lib, pl, p) else { bail!("the torch at {:?} is in no cell", p) };
-        if lib.macros.contains_key(&c.cell_type) {
-            bail!("the torch at {:?} is inside macro {} (cell {})", p, c.cell_type, c.id);
-        }
-        let cs = sets.entry(c.cell_type.as_str()).or_insert_with(|| cell_sets(def));
-        let rel = Pos3::new(p.x - o.x, p.y - o.y, p.z - o.z);
-        let Some(ti) = cs.torches.iter().position(|t| *t == rel) else { bail!("cell {}: no torch at {:?}", c.id, rel) };
-        let mut any = false;
-        for port in def.ports.iter().filter(|q| q.direction == PortDirection::Input) {
-            if !cs.to_torch.get(&port.name).map_or(false, |v| !v[ti].is_empty()) {
-                continue;
+        for pin in d.of(p)? {
+            if !pins.contains(&pin) {
+                pins.push(pin);
             }
-            let Some(&net) = c.connections.get(&port.name).and_then(|v| v.first()) else { continue };
-            if clocks.contains(&net) || analog.contains(&net) {
-                continue;
-            }
-            any = true;
-            let key = (c.id, port.name.clone(), net, o + port.position);
-            if !pins.contains(&key) {
-                pins.push(key);
-            }
-        }
-        if !any {
-            bail!("cell {} {}: no data pin has a path to the torch at {:?}", c.id, c.cell_type, rel);
         }
     }
-    let mut reps: HashMap<Pos3, usize> = rt.repeaters.iter().enumerate().map(|(i, r)| (r.pos, i)).collect();
+    let mut reps = positions(rt);
     let mut out = Vec::new();
     let mut nowhere = 0;
-    for (cell, pin, net, sink) in pins {
-        match pick(rt, &reps, net, sink)? {
-            Fix::Raise(i) => {
-                let at = rt.repeaters[i].pos;
-                if rt.filters.insert(at) {
-                    out.push(Filter { cell, pin, net, at, was: rt.repeaters[i].delay });
-                    rt.repeaters[i].delay = rt.repeaters[i].delay.max(FILTER_RT);
-                }
-            }
-            Fix::New(r) => {
-                out.push(Filter { cell, pin, net, at: r.pos, was: 0 });
-                reps.insert(r.pos, rt.repeaters.len());
-                rt.filters.insert(r.pos);
-                rt.repeaters.push(r);
-                rt.stats.total_repeaters += 1;
-            }
+    for pin in pins {
+        match filter_pin(rt, &mut reps, pin)? {
+            Added::Filter(f) => out.push(f),
             // no fix: a round whose world is the one that just burned would only repeat the sign-off
-            Fix::Already => {}
-            Fix::Nowhere => nowhere += 1,
+            Added::Already => {}
+            Added::Nowhere => nowhere += 1,
         }
     }
     if out.is_empty() {
@@ -330,6 +289,190 @@ pub fn apply(
         );
     }
     Ok(out)
+}
+
+/// A data pin: cell, port, net, routed pin position.
+type Pin = (u32, String, NetId, Pos3);
+
+fn positions(rt: &RoutingResult) -> HashMap<Pos3, usize> {
+    rt.repeaters.iter().enumerate().map(|(i, r)| (r.pos, i)).collect()
+}
+
+/// The data pins behind a torch, for one design.
+struct DataPins<'a> {
+    nl: &'a Netlist,
+    lib: &'a CellLibrary,
+    pl: &'a Placement,
+    clocks: HashSet<NetId>,
+    analog: HashSet<NetId>,
+    sets: HashMap<&'a str, CellSets>,
+}
+
+impl<'a> DataPins<'a> {
+    fn new(nl: &'a Netlist, lib: &'a CellLibrary, pl: &'a Placement, rt: &RoutingResult) -> Self {
+        // a clock is glitch-free and its repeaters are the clock schedule; an analog net has no repeaters by contract
+        let clocks = nl
+            .cells
+            .iter()
+            .filter(|c| lib.is_seq(&c.cell_type))
+            .filter_map(|c| c.connections.get("C").and_then(|v| v.first()).copied())
+            .collect();
+        let analog = rt.analog.iter().map(|a| a.net).chain(nl.analog_nets.keys().copied()).collect();
+        Self { nl, lib, pl, clocks, analog, sets: HashMap::new() }
+    }
+
+    /// Every data pin of the torch's cell with a path to the torch at route position `p`.
+    fn of(&mut self, p: Pos3) -> Result<Vec<Pin>> {
+        let Some((c, def, o)) = torch_cell(self.nl, self.lib, self.pl, p) else { bail!("the torch at {:?} is in no cell", p) };
+        if self.lib.macros.contains_key(&c.cell_type) {
+            bail!("the torch at {:?} is inside macro {} (cell {})", p, c.cell_type, c.id);
+        }
+        let cs = self.sets.entry(c.cell_type.as_str()).or_insert_with(|| cell_sets(def));
+        let rel = Pos3::new(p.x - o.x, p.y - o.y, p.z - o.z);
+        let Some(ti) = cs.torches.iter().position(|t| *t == rel) else { bail!("cell {}: no torch at {:?}", c.id, rel) };
+        let mut pins = Vec::new();
+        for port in def.ports.iter().filter(|q| q.direction == PortDirection::Input) {
+            if !cs.to_torch.get(&port.name).map_or(false, |v| !v[ti].is_empty()) {
+                continue;
+            }
+            let Some(&net) = c.connections.get(&port.name).and_then(|v| v.first()) else { continue };
+            if self.clocks.contains(&net) || self.analog.contains(&net) {
+                continue;
+            }
+            pins.push((c.id, port.name.clone(), net, o + port.position));
+        }
+        if pins.is_empty() {
+            bail!("cell {} {}: no data pin has a path to the torch at {:?}", c.id, c.cell_type, rel);
+        }
+        Ok(pins)
+    }
+}
+
+enum Added {
+    Filter(Filter),
+    Already,
+    Nowhere,
+}
+
+fn filter_pin(rt: &mut RoutingResult, reps: &mut HashMap<Pos3, usize>, (cell, pin, net, sink): Pin) -> Result<Added> {
+    Ok(match pick(rt, reps, net, sink)? {
+        Fix::Raise(i) => {
+            let at = rt.repeaters[i].pos;
+            if !rt.filters.insert(at) {
+                return Ok(Added::Already);
+            }
+            let was = rt.repeaters[i].delay;
+            rt.repeaters[i].delay = was.max(FILTER_RT);
+            Added::Filter(Filter { cell, pin, net, at, was })
+        }
+        Fix::New(r) => {
+            let at = r.pos;
+            reps.insert(at, rt.repeaters.len());
+            rt.filters.insert(at);
+            rt.repeaters.push(r);
+            rt.stats.total_repeaters += 1;
+            Added::Filter(Filter { cell, pin, net, at, was: 0 })
+        }
+        Fix::Already => Added::Already,
+        Fix::Nowhere => Added::Nowhere,
+    })
+}
+
+/// Take back the filter added last.
+fn undo(rt: &mut RoutingResult, reps: &mut HashMap<Pos3, usize>, f: &Filter) {
+    rt.filters.remove(&f.at);
+    if f.was == 0 {
+        let r = rt.repeaters.pop().expect("the repeater added last");
+        assert_eq!(r.pos, f.at);
+        reps.remove(&f.at);
+        rt.stats.total_repeaters -= 1;
+    } else {
+        rt.repeaters[reps[&f.at]].delay = f.was;
+    }
+}
+
+/// What `apply_within` did for one torch.
+#[derive(Debug, Clone)]
+pub struct Judged {
+    pub torch: Pos3,
+    /// most turn-offs in 30 rt of the measurement it comes from
+    pub offs: usize,
+    /// its data pins, `cell.pin(net)`
+    pub pins: String,
+    /// slack of the slowest register path through those pins against the design's slowest one,
+    /// before any filter (None: no register path runs through them)
+    pub slack: Option<i32>,
+    /// the longest chain of listed pins on one path through this one, itself included: the filters
+    /// that would sit in series if every listed torch got one
+    pub series: usize,
+    pub fate: Fate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    Filtered,
+    /// the repeater before every one of its pins is a filter already
+    Already,
+    /// a filter would break the budget: none was added
+    NoRoom,
+    /// no data pin, or no place for a repeater
+    NoFilter,
+}
+
+/// `apply` under a budget: the torches at the vanilla limit first, then the others from the most
+/// slack to the least, each gets its filters if `fits` still holds with them and none otherwise.
+pub fn apply_within(
+    nl: &Netlist,
+    lib: &CellLibrary,
+    pl: &Placement,
+    rt: &mut RoutingResult,
+    torches: &[(Pos3, usize)],
+    mut fits: impl FnMut(&RoutingResult) -> bool,
+) -> Result<(Vec<Filter>, Vec<Judged>)> {
+    let g = super::timing::Graph::build(nl, lib, pl, rt);
+    let slack = g.eval(0).2;
+    let mut d = DataPins::new(nl, lib, pl, rt);
+    let mut todo: Vec<(Judged, Vec<Pin>)> = Vec::new();
+    for &(torch, offs) in torches {
+        let pins = d.of(torch).unwrap_or_default();
+        let desc = pins.iter().map(|p| format!("{}.{}({})", p.0, p.1, p.2)).collect::<Vec<_>>().join(" ");
+        let s = pins.iter().filter_map(|p| slack.get(&(p.2, p.3)).map(|v| v.0)).min();
+        todo.push((Judged { torch, offs, pins: desc, slack: s, series: 0, fate: Fate::NoFilter }, pins));
+    }
+    let marked: HashSet<(NetId, Pos3)> = todo.iter().flat_map(|t| t.1.iter().map(|p| (p.2, p.3))).collect();
+    let chain = g.chains(&marked);
+    for (j, pins) in &mut todo {
+        j.series = pins.iter().filter_map(|p| chain.get(&(p.2, p.3)).copied()).max().unwrap_or(0);
+    }
+    todo.sort_by_key(|(j, _)| {
+        let burns = j.offs >= super::burnout::BURN_OFFS;
+        (std::cmp::Reverse(if burns { j.offs } else { 0 }), std::cmp::Reverse(j.slack.unwrap_or(i32::MAX)), j.torch.x, j.torch.y, j.torch.z)
+    });
+    let mut reps = positions(rt);
+    let mut out = Vec::new();
+    for (j, pins) in &mut todo {
+        let (mut mine, mut already) = (Vec::new(), 0);
+        let n = pins.len();
+        for pin in pins.drain(..) {
+            match filter_pin(rt, &mut reps, pin)? {
+                Added::Filter(f) => mine.push(f),
+                Added::Already => already += 1,
+                Added::Nowhere => {}
+            }
+        }
+        j.fate = if mine.is_empty() {
+            if n > 0 && already == n { Fate::Already } else { Fate::NoFilter }
+        } else if fits(rt) {
+            out.extend(mine);
+            Fate::Filtered
+        } else {
+            for f in mine.iter().rev() {
+                undo(rt, &mut reps, f);
+            }
+            Fate::NoRoom
+        };
+    }
+    Ok((out, todo.into_iter().map(|t| t.0).collect()))
 }
 
 #[cfg(test)]

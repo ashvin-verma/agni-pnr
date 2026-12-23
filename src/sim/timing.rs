@@ -325,6 +325,37 @@ impl Graph {
         (worst, cost, out)
     }
 
+    /// For every marked (net, sink pin): the most marked pins on one combinational path through it,
+    /// itself included.
+    pub fn chains(&self, marked: &std::collections::HashSet<(NetId, Pos3)>) -> HashMap<(NetId, Pos3), usize> {
+        let on = |a: &Arc| a.sink.map_or(false, |p| marked.contains(&(a.net, p))) as usize;
+        // most marked pins on a path from a register to the net, and from the net to a register
+        let (mut up, mut down): (HashMap<NetId, usize>, HashMap<NetId, usize>) = Default::default();
+        for n in &self.nodes {
+            let m = n.ins.iter().map(|a| up.get(&a.net).copied().unwrap_or(0) + on(a)).max().unwrap_or(0);
+            up.insert(n.out, m);
+        }
+        let mut out = HashMap::new();
+        for e in &self.ends {
+            let d = down.entry(e.arc.net).or_insert(0);
+            *d = (*d).max(on(&e.arc));
+        }
+        for n in self.nodes.iter().rev() {
+            let below = down.get(&n.out).copied().unwrap_or(0);
+            for a in &n.ins {
+                let d = down.entry(a.net).or_insert(0);
+                *d = (*d).max(below + on(a));
+                if on(a) == 1 {
+                    out.insert((a.net, a.sink.unwrap()), up.get(&a.net).copied().unwrap_or(0) + 1 + below);
+                }
+            }
+        }
+        for e in self.ends.iter().filter(|e| on(&e.arc) == 1) {
+            out.insert((e.arc.net, e.arc.sink.unwrap()), up.get(&e.arc.net).copied().unwrap_or(0) + 1);
+        }
+        out
+    }
+
     pub fn report(&self, high: i32, n: usize) {
         let worst = self.run(WireModel::Routed, true, true);
         println!(
