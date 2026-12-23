@@ -535,14 +535,17 @@ section!(Lockstep {
     settle_watch: bool = false,
 });
 
-/// Torch-burnout sign-off policy (VAN.BURN.2). The fast lockstep (redpiler)
-/// checks function; burnout is measured on MCHPRS's interpreted engine,
-/// which sees every torch turn-off, on the published-period (first) sign-off run:
-/// `window` measures `window` cycles: from reset (reset and the start of the
-/// program) and, with `hot`, half of them at the stretch where the VAN.BURN.1
-/// workload estimate is highest; the rest runs on redpiler;
-/// `full` runs that whole run on the interpreted engine (release); `off` does
-/// not measure (experiments: torch burnout is then UNVERIFIED).
+/// Torch-burnout sign-off policy (VAN.BURN.2): the vanilla rule applied to
+/// every torch turn-off of the published-period (first) sign-off run.
+/// `engine` says where the turn-offs come from: `redpiler` (default), the
+/// compiled engine's own turn-off log, on the run the lockstep checks, every
+/// cycle of it; or `interp`, MCHPRS's interpreted engine, which is slow, so
+/// `mode` rations it: `window` interprets `window` cycles, from reset (reset
+/// and the start of the program) and, with `hot`, half of them at the stretch
+/// where the VAN.BURN.1 workload estimate is highest, the rest on redpiler;
+/// `full` interprets that whole run. A backend that cannot log every torch
+/// falls back to `interp` on its own. `off` does not measure (experiments:
+/// torch burnout is then UNVERIFIED).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(from = "BurnoutRepr")]
 pub struct Burnout {
@@ -560,11 +563,16 @@ pub struct Burnout {
     /// turn-offs of one torch within 30 rt that count as a burnout: 8 is
     /// vanilla's rule; 7 or less keeps a reserve (and repairs down to it)
     pub limit: u32,
+    /// where the turn-offs are counted: `redpiler` (its turn-off log, every
+    /// cycle, at redpiler speed; `interp` when the backend cannot log) or
+    /// `interp` (the interpreted engine over the `mode` windows, the only
+    /// way before 2026-12-23)
+    pub engine: BurnEngine,
 }
 
 impl Default for Burnout {
     fn default() -> Self {
-        Self { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 }
+        Self { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8, engine: BurnEngine::Redpiler }
     }
 }
 
@@ -576,12 +584,13 @@ struct BurnoutKeys {
     hot: bool,
     repair: u32,
     limit: u32,
+    engine: BurnEngine,
 }
 
 impl Default for BurnoutKeys {
     fn default() -> Self {
         let d = Burnout::default();
-        Self { mode: d.mode, window: d.window, hot: d.hot, repair: d.repair, limit: d.limit }
+        Self { mode: d.mode, window: d.window, hot: d.hot, repair: d.repair, limit: d.limit, engine: d.engine }
     }
 }
 
@@ -596,7 +605,9 @@ impl From<BurnoutRepr> for Burnout {
     fn from(r: BurnoutRepr) -> Self {
         match r {
             BurnoutRepr::Mode(mode) => Self { mode, ..Self::default() },
-            BurnoutRepr::Keys(k) => Self { mode: k.mode, window: k.window, hot: k.hot, repair: k.repair, limit: k.limit },
+            BurnoutRepr::Keys(k) => {
+                Self { mode: k.mode, window: k.window, hot: k.hot, repair: k.repair, limit: k.limit, engine: k.engine }
+            }
         }
     }
 }
@@ -660,12 +671,17 @@ section!(
     /// it is written when the tiers end with failed sinks (same fingerprint as `ckpt_save`)
     repair_ckpt: Option<String> = None,
     /// VAN.BURN.2 windows given explicitly, in cycles: "a-b,c-d" = [a, b) and [c, d)
-        /// on the interpreted engine instead of the `signoff.burnout` windows
+        /// measured (on either engine) instead of what `signoff.burnout` selects
         burn_cycles: Option<String> = None,
         /// "x,y,z[;x,y,z...]" (route coordinates): every redstone component of the
         /// cells holding these blocks is traced through the interpreted windows and
-        /// printed around the hottest torch windows (VAN.BURN.2 diagnosis)
+        /// printed around the hottest torch windows (VAN.BURN.2 diagnosis; the
+        /// measurement then runs on the interpreted engine)
         burn_probe: Option<String> = None,
+        /// run the torch-burnout run twice, on redpiler with its turn-off log and on
+        /// the interpreted engine, over the same cycles (the `signoff.burnout` windows),
+        /// and fail unless both saw the same turn-offs (VAN.BURN.2 engine check)
+        burn_compare: bool = false,
         /// stop the process right after the clock/reset trees are built (route.clock_tree
         /// experiments: drop statistics without the rest of the flow)
         tree_only: bool = false,
@@ -722,10 +738,11 @@ enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
 enum_kebab!(Contract { TwoSpeed = "two-speed", Lockstep = "lockstep" });
 enum_kebab!(BurnMode { Window = "window", Full = "full", Off = "off" });
+enum_kebab!(BurnEngine { Redpiler = "redpiler", Interp = "interp" });
 enum_kebab!(TestKind { None = "none", Settle = "settle", Vectors = "vectors", Cpu = "cpu", Wishbone = "wishbone" });
 enum_kebab!(
-    /// `mchprs-redpiler` / `mchprs-interp`: the agni-parity MCHPRS fork
-    /// (f5cd320; c682eec before 2026-12-04) in legacy mode = upstream MCHPRS behaviour, in process.
+    /// `mchprs-redpiler` / `mchprs-interp`: the MCHPRS fork (f6a82d6; f5cd320
+    /// before 2026-12-23) in legacy mode = upstream MCHPRS behaviour, in process.
     /// `mchprs-fork-vanilla`: the same fork in vanilla parity mode (redpiler).
     /// `vanilla`: a vanilla Minecraft server (not built).
     Engine {
@@ -1074,6 +1091,9 @@ impl Config {
                 bail!("macros.{} = {}: expected a fraction in [0, 1)", k, v);
             }
         }
+        if self.diag.burn_compare && (self.signoff.burnout.mode == BurnMode::Off || self.signoff.engine.backend()? != "redpiler") {
+            bail!("diag.burn_compare compares redpiler's turn-off log with the interpreted engine: it needs signoff.burnout: window or full, and a redpiler signoff.engine");
+        }
         if self.signoff.burnout.mode == BurnMode::Window && self.signoff.burnout.window == 0 {
             bail!("signoff.burnout.window = 0: use signoff.burnout: off to skip the measurement");
         }
@@ -1128,6 +1148,9 @@ impl Config {
         }
         if self.diag.burn_cycles.is_some() {
             w.push("diag.burn_cycles: torch burnout (VAN.BURN.2) is measured over the given cycles only".into());
+        }
+        if self.diag.burn_compare {
+            w.push("diag.burn_compare: the torch-burnout run is repeated on the interpreted engine".into());
         }
         if self.place.init.is_some() && self.place.seed != Place::default().seed {
             w.push("place.init is set: place.seed is ignored".into());
@@ -1295,7 +1318,10 @@ mod tests {
         let fv = resolve(&[], &["signoff.engine=mchprs-fork-vanilla".into()], &env_of(&[])).unwrap().cfg;
         assert!(fv.signoff.vanilla_parity() && fv.signoff.engine.backend().unwrap() == "redpiler");
         // torch burnout: window of 200 cycles by default; the scalar form sets the mode
-        assert_eq!(d0().signoff.burnout, Burnout { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 });
+        assert_eq!(
+            d0().signoff.burnout,
+            Burnout { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8, engine: BurnEngine::Redpiler }
+        );
         let b = |sets: &[&str]| {
             let s: Vec<String> = sets.iter().map(|x| x.to_string()).collect();
             resolve(&[], &s, &env_of(&[])).map(|r| r.cfg.signoff.burnout)
@@ -1308,6 +1334,13 @@ mod tests {
         assert_eq!(b(&["signoff.burnout.limit=7"]).unwrap().limit, 7);
         assert!(b(&["signoff.burnout.limit=9"]).is_err() && b(&["signoff.burnout.limit=1"]).is_err());
         assert!(b(&["signoff.burnout=sometimes"]).is_err());
+        assert_eq!(b(&["signoff.burnout.engine=interp"]).unwrap().engine, BurnEngine::Interp);
+        assert_eq!(b(&["signoff.burnout=full"]).unwrap().engine, BurnEngine::Redpiler);
+        assert!(b(&["signoff.burnout.engine=fast"]).is_err());
+        // the engine check needs two engines and a measurement
+        assert!(b(&["diag.burn_compare=true"]).is_ok());
+        assert!(b(&["diag.burn_compare=true", "signoff.burnout=off"]).is_err());
+        assert!(b(&["diag.burn_compare=true", "signoff.engine=mchprs-interp"]).is_err());
         assert!(b(&["signoff.burnout.window=0"]).is_err());
         let y = std::env::temp_dir().join("agni_cfg_burn.yaml");
         std::fs::write(&y, "signoff:

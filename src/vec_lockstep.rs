@@ -92,7 +92,7 @@ fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McP
     workload(&cx, tb, clk, n, &mut dynb)?;
     let bp = BurnPlan::new(&a.clk, Some(&dynb))?.after(rounds);
     drop(dynb);
-    let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
+    let ok = drive_runs(&cp, apply, &mut worlds, bp.compares(), |run, mc| {
         let mut eng = bp.engine(run, mc, &cx)?;
         let ok = run_once(a, &cx, tb, clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), cp.port_lead)?;
         bp.verdict(run, &eng, &cx)?;
