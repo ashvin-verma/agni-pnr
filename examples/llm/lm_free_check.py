@@ -23,7 +23,8 @@ The long run (one release of resetn):
   lamp pads included. The alignment is found (an edge next to the lever), not assumed;
 - text: the symbols read back from the `tok` / `ntok` pads are pico_lm.tok, and the lamps
   at the end spell its last 8 symbols (decoded with font.py);
-- --work A-B: the tick windows that ran on the interpreted engine (the burnout measurement).
+- --work A-B: the tick windows torch burnout was measured over (the whole run through redpiler's
+  turn-off log, or windows on the interpreted engine).
   One of them has to hold the chip at work: a whole symbol computed inside it (two symbols
   in the window, the second ENGINE_CLOCKS or more after the first: the engine takes NF + 35
   clocks, the CPU pushes prompt symbols 11 apart) and a lamp changing. The reset and the wait
@@ -76,7 +77,7 @@ def main():
     ap.add_argument("--ports", required=True, help="ports sidecar of the schematic that was run: its lamps are the lamps to check")
     ap.add_argument("--tv", default="pico_lm.tv")
     ap.add_argument("--tok", default="pico_lm.tok")
-    ap.add_argument("--work", default="", help="A-B[,A-B...]: the tick windows on the interpreted engine; one must hold the chip writing")
+    ap.add_argument("--work", default="", help="A-B[,A-B...]: the tick windows torch burnout was measured over; one must hold the chip writing")
     ap.add_argument("--sweep", type=int, default=0, help="E: the trace is a reset sweep of E releases")
     ap.add_argument("--min-cycles", type=int, default=35, help="sweep: cycles compared after each release, at least")
     a = ap.parse_args()
@@ -235,7 +236,7 @@ def main():
     print(f"text: \"{corpus.decode(got)}\"")
     print(f"lamps at the end: \"{shown}\"")
 
-    # the interpreted windows (the burnout measurement): is the chip at work in one of them?
+    # the windows of the burnout measurement: is the chip at work in one of them?
     if a.work:
         lcols = [li for li, _ in lamps] or [col[p] for p in outs if p.startswith("px[")]
         working = 0
@@ -246,12 +247,12 @@ def main():
             whole = sum(1 for t0, t1 in zip(sym_at, sym_at[1:]) if lo <= t0 and t1 <= hi and t1 - t0 >= ENGINE_CLOCKS * P)
             changes = sum(1 for t0, t1 in zip(ts, ts[1:]) if any(samples[t0][c] != samples[t1][c] for c in lcols))
             working += whole > 0 and changes > 0
-            print(f"interpreted window {lo}-{hi}: {len(ts)} cycles, {syms} symbols enter, {whole} computed from start to end "
+            print(f"burnout measured over {lo}-{hi}: {len(ts)} cycles, {syms} symbols enter, {whole} computed from start to end "
                   f"inside it, the lamps change {changes} times")
-        check(working > 0, "interpreted windows: none holds a whole symbol computed and a lamp changing: "
+        check(working > 0, "burnout windows: none holds a whole symbol computed and a lamp changing: "
                            "the burnout measurement does not cover the chip at work")
     else:
-        print("interpreted windows: none given (--work); whether a burnout measurement covers the chip at work is NOT checked")
+        print("burnout windows: none given (--work); whether a burnout measurement covers the chip at work is NOT checked")
     finish(fails, what)
 
 

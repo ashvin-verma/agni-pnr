@@ -1115,8 +1115,8 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   engines over the same windows and fails unless the monitors are equal (it prints where they part).
   Run it when a new cell or macro type goes in. Every comparison so far is equal, digest for digest:
   p11 all 1,108 cycles (1,251,744 turn-offs), SHA-256 seed 2 before and after the burn repair (200 cycles,
-  2.3 M each, the 2 burnouts in both), SERV seed 1 (200 cycles, 511,379), romseq, rombank16, rombank32b (all
-  cycles), and the pico_tdma8n and vx_soc2 worlds in `sim-world` (table in 3.3).
+  2.3 M each, the 2 burnouts in both), SERV seed 1 (200 cycles, 511,379), romseq, rombank16, rombank32b and the
+  RAM macros of ramtest (all cycles), VexRiscv (wishbone harness), picorv32 under ISA programs, and the pico_tdma8n and vx_soc2 worlds in `sim-world` (table in 3.3).
 - **Speed** (measured, loaded machine): p11's burnout run 155.0 s -> 30.1 s; SHA-256 seed 2 every cycle
   1,301.7 s -> 54 s, whole flow with a repair round 4,567 s -> 1,567 s; a 36k-cell world 157.0 s -> 2.9 s
   for the same 15,400 rt.

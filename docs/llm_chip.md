@@ -10,10 +10,10 @@ symbols the chip writes in MCHPRS are the symbols of a Python integer reference,
 
 **Result** (`place.layers: 4`, defaults, seed 1, section 4.2): 0 failed nets, 0 HARD, 0 router
 and hold violations, LVS PASS, at speed and every-pin lockstep clean over the whole demo (2,983
-cycles), CHECK PASS. **One torch would burn out in vanilla**: the sign-off of 2026-12-17 measured torch
-burnout over 200 of the 2,983 cycles and found none; every cycle measured on 2026-12-23 shows one
-torch at 8 turn-offs in 30 rt, at rt 875,715 (cycle 1,609). Do not paste this build; it is being signed
-off again with every cycle measured (section 4.3). 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
+cycles), 0 torch burnouts measured over every cycle (at most 7 turn-offs in 30 rt, vanilla burns at 8),
+CHECK PASS: run `l4a_e8`, 2026-12-23. The first sign-off (`l4a`, 2026-12-17, the same route) measured
+burnout over 200 of the 2,983 cycles, found none and missed one torch that reaches 8; one repeater
+slowed from 1 to 4 rt repairs it, and the clock did not change (section 4.3). 11,935 cells and 7 macros in 1521 x 57 x 1722 blocks (7.7M
 blocks, 10,573 chunks). The clock is 544 rt and a symbol takes 42 clocks = 22,848 rt: **38
 minutes per symbol in a vanilla world (1.6 per hour), 3.1 s in MCHPRS (1,170 per hour)**. With
 its clock generator attached (`tools/mc/clockgen.py`), the chip runs the whole demo in MCHPRS
@@ -408,10 +408,26 @@ levers of the sign-off run:
 | `l4a`, the published one | 544 rt | 7 | **8: one torch burns out** | 1 / 192 / 384 / 394 | rt 875,685 to 875,715, cycle 1,609, torch at schematic (506, 25, 939) |
 | `l4a_m7`: the same route, 33 glitch filters on the torches the windows showed at 7 | 557 rt | 6 | **8: one torch burns out** | 1 / 135 / 400 / 401 | rt 1,181,282 to 1,181,312, cycle 2,120, torch at (466, 25, 1225) |
 
-The interpreted engine sees the same burnout in `l4a` at the same ticks. The two torches are not the
+The interpreted engine, run around both places, sees the same two burnouts at the same ticks. The two torches are not the
 same one: filtering the torches the windows showed did not reach the one that burns. Neither build
-is fit for a vanilla world. The chip is being signed off again on the same placement with every
-cycle measured; its result replaces this line.
+is fit for a vanilla world.
+
+**Signed off again, every cycle measured** (run `l4a_e8`, burnout limit 8, the same placement; the
+route is `l4a`'s, route_state_hash 7e4320804265916f, and the exported world of the first round equals
+`l4a`'s in all 149,292,234 blocks):
+
+| round | most turn-offs in 30 rt | torches at 8 / 7 / 6 / 5 | repair |
+|---|---|---|---|
+| 1 | 8: the torch of cycle 1,609, and no other | 1 / 192 / 384 / 394 | 1 glitch filter: the repeater before pin A of cell 1784 (net 2725), 1 -> 4 rt |
+| 2 | 7: **0 burnouts in 2,983 of 2,983 cycles** | 0 / 192 / 384 / 394 | |
+
+The rest of the bar on the repaired design: 0 HARD, 0 router and 0 hold violations, LVS PASS, at-speed
+run (544 rt) and every-pin run (678 rt) clean, 2,982 of 2,982 vectors, 334 lamps with 0 errors, CHECK
+PASS. Raw STA 494 rt, period 544 rt and settled period 678 rt are what they were.
+
+The repaired torch is in the output layer's adder tree (`lm_tree`: everything behind it ends in the
+score register `lm.sr`), and so are all the hot torches the report lists. 192 torches stand one
+turn-off below the limit. The figure holds for this prompt and this seed.
 
 ## 5. Speed
 
@@ -441,12 +457,14 @@ per token) the chip is 87 times faster per token with 16 times the weights.
 
 | files | |
 |---|---|
-| `vanilla/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | the chip of 2026-12-17 with its clock generator attached. **Do not paste it: one of its torches would burn out in vanilla (section 4.3).** 1521 x 57 x 1732 blocks, levers `run` (the clock) and `resetn`, 334 lamps; labels for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`: title, how to start it, one area label over the lamp line); 49 `forceload add` commands for 10,670 chunks |
-| `free_l4a/` | the run that made and proved it (section 6.1): the generator alone (`clock.schem`), its traces, `free.trace` |
+| `vanilla/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | **superseded**: the chip of 2026-12-17 (`l4a`), one of whose torches would burn out in vanilla (section 4.3; `SUPERSEDED.txt` beside it). It differs from `vanilla_e8/` in one block of 150 million: the repeater at (504, 23, 947), 1 tick here and 4 there. 1521 x 57 x 1732 blocks, levers `run` (the clock) and `resetn`, 334 lamps; labels for the data pack tool (`tools/mc/schem2pack.py` on branch `mc-pack`: title, how to start it, one area label over the lamp line); 49 `forceload add` commands for 10,670 chunks |
+| `vanilla_e8/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | **the one to paste**: the chip of run `l4a_e8` with its clock generator attached, the schematic the free run of section 6.1 was made on. Size, levers, lamps and labels as above; 56 `forceload add` commands (rectangles of 240 blocks, which stay under the command's 256 chunks wherever the paste point lies) |
+| `free_e8/` | the run that made and proved `vanilla_e8/` |
+| `free_l4a/` | the run that made and proved `vanilla/` (section 6.1): the generator alone (`clock.schem`), its traces, `free.trace` |
 | `signoff/pico_lm.schem`, `.ports.json`, `.labels.json`, `.forceload.mcfunction` | the sign-off's own vanilla export, without a generator: the clock is the lever `clk`, one on / off per step |
 | `signoff/metrics.json`, `signoff/flow.log` | the sign-off run's QoR and log |
 
-Coordinates below are those of `vanilla/pico_lm.schem`.
+Coordinates below are those of `vanilla_e8/pico_lm.schem` (and of `vanilla/pico_lm.schem`).
 
 - **Where to stand.** The lamp line is in the north-west of the build: 24 blocks wide (x 257 ..
   281), 212 long (z 18 .. 230), lamps at y 12 with their pads on top, nothing above them. Stand west of it and face east, or fly over it: the oldest character is at the
@@ -462,8 +480,7 @@ Coordinates below are those of `vanilla/pico_lm.schem`.
 - **Reset.** `resetn` off for at least 12 clocks (4 for the CPU, 8 more shift the lamp line
   blank), then on. A pasted world starts in the settled reset state, lamps dark.
 - **Vanilla parity** rests on the flow's sign-off (docs/vanilla_compat.md, public
-  documentation only): 0 burnouts in the 200 cycles it measured, but 1 over all cycles
-  (section 4.3), lamps lit by their own
+  documentation only): 0 burnouts over every cycle of the demo (section 4.3), lamps lit by their own
   pad only (`ERC.LAMP.1` 0), nothing above the lamps (`DRC.PAD.1` 0). A lamp turns off 2 rt
   after its pad (docs/pads.md); nothing reads a lamp.
 
@@ -478,21 +495,42 @@ the result in MCHPRS twice, with nothing but the two levers driving the world:
   a clock edge, then the whole demo. `lm_free_check.py` checks the clock at the pad in every
   cycle, every port of every cycle against the RTL vectors, every lamp of the ports sidecar
   against its pad (a trace with a lamp column missing fails), the text against the integer
-  reference and the final lamps against the font. Two stretches run on the interpreted engine,
-  which applies vanilla's burnout rule: the first 20,000 rt (the clock starting, the reset, its
-  release) and 100 cycles of the burst, the 100 that sign-off measured as the hottest. The run
-  fails unless a whole symbol is computed and a lamp changes inside an interpreted stretch.
+  reference and the final lamps against the font. Vanilla's burnout rule is applied to every torch
+  turn-off of every tick, design and generator together (redpiler's turn-off log). Until 12-23 two
+  stretches were measured, on the interpreted engine: the first 20,000 rt and 100 cycles of the
+  burst (`WORK=A-B` still does that). The run fails unless the measurement covers every tick and
+  holds a whole symbol computed and a lamp changing.
 - **The reset lever at every phase.** `resetn` goes from its pad straight to the flops of the
   CPU, the engine and the lamp line: there is no synchroniser. So the lever is released 544
   times, once at every tick of the clock period, and switched off again 37 clocks later (at a
   phase that varies too). After each release the chip has to start as the vectors do, every
   port of every cycle from the edge that takes the release in until the lever goes off: that
-  holds the first prompt symbol (cycle 32) and its glyph on the lamps (cycle 33).
+  holds the first prompt symbol (cycle 32) and its glyph on the lamps (cycle 33). `PHASES="p q"`
+  releases at chosen phases only.
 
 A stage that fails fails the script. sim-world prints its burnout line and only then exits
 non-zero, so the script checks sim-world's own exit status, not that of a filter on its output.
 
-Result, run `l4a`, 544 rt / 146 rt (`D:/agni-ops/llm/runs/gen_fresh.log`, `free2_long.log`,
+**Result, run `l4a_e8`**, the build to paste, 544 rt / 146 rt (`D:/agni-ops/llm/runs/free_e8.log`,
+2026-12-23, one binary for every stage: the release build of 9cacd8c):
+
+| | |
+|---|---|
+| generator | the same as for `l4a` below; CLOCK WAVE PASS, CLOCK TORTURE PASS (4,488 lever cases, 0 faults) |
+| merge | the merged schematic equals `l4a`'s but for one block, the repeater of section 4.3 |
+| the chip on it | 1,626,874 rt; 2,990 rising edges at the pad, each exactly 544 rt after the last |
+| ports | **2,970 of 2,970 cycles equal the RTL vectors port for port** (334 ports), from the 15th edge |
+| lamps | all 334 lamps lit exactly when their pad is powered, in all 2,970 cycles (991,980 samples) |
+| text | `alice of the didn't fell it seemed to her the said have it is a too much` = the integer reference; the lamps end on `too much` |
+| burnouts | **0, measured over all 1,626,874 rt**, design and generator together: 22,746,492 torch turn-offs, at most 7 of one torch in 30 rt (192 torches at 7, 384 at 6), 72 symbols entering the lamp line, 66 of them computed by the engine |
+| reset, six phases | released 0, 495, 507, 519, 531 and 543 rt after a clock edge, phases at which the release is taken in one edge later, and followed for 149 cycles each: past the first symbol the engine writes (cycle 140). **All six start as the vectors do** (894 cycles port for port, 334 lamps); 0 burnouts, at most 7 |
+| verdict | **FREE RUN PASS**, **RESET SWEEP PASS** (six phases) |
+
+The sweep over all 544 phases was not repeated for this build. It differs from `l4a` in the delay of
+one repeater on a data wire inside the output layer's adder tree; no reset or clock net passes through
+it. The sweep of `l4a` below stands for the other phases.
+
+**Result, run `l4a`**, 544 rt / 146 rt (`D:/agni-ops/llm/runs/gen_fresh.log`, `free2_long.log`,
 `free2_sweep.log`, 12-23). The generator rows are from the binary of master 75af6a1. The two
 long runs used the cpu-display build of 12-17 (acb45c1 with uncommitted changes), the one
 behind the first free run and behind `pico_disp`'s, on a schematic that is, unpacked, byte for
@@ -531,7 +569,7 @@ picorv32, this chip has none.
 
 Not run: a pause in the middle of the text (the clock lever off and on while the chip writes),
 a release followed through a written symbol at every phase (142 clocks per release instead of
-37, three times the sweep's ticks), the two long runs on master's own binary, and the real
+37, three times the sweep's ticks; six phases were, on `l4a_e8`), and the real
 game (docs/vanilla_clock.md lists what MCHPRS cannot show).
 
 Starting it in a world is section 5 of docs/vanilla_clock.md: force-load, paste, `run` on,

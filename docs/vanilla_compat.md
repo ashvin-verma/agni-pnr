@@ -465,6 +465,9 @@ monitor's hash over the position and tick of every turn-off.
 | romseq (93 cells) | all 122 cycles | 15,989 | 10,431 / 10,431 | 5 / 5 | 0 / 0 | `diag.burn_compare`, digest c8251479b7bc6fcf on both |
 | rombank16 (1,600 cells) | all 122 cycles | 28,781 | 252,688 / 252,688 | 7 / 7 | 0 / 0 | the same, digest 82a1a8fd2d30cb89 on both |
 | rombank32b (3,448 cells) | all 122 cycles | 50,306 | 673,122 / 673,122 | 7 / 7 | 0 / 0 | the same, digest 7c917e634f8e55dc on both |
+| ramtest: three RAM macros | all 364 cycles | 79,569 | 83,793 / 83,793 | 4 / 4 | 0 / 0 | `diag.burn_compare`, digest 47da8f71260dfa95 on both |
+| VexRiscv + register-file macro, wishbone harness | cycles 0-99, 275-374 (hot) of 509 | 80,230 | 299,265 / 299,265 | 5 / 5 | 0 / 0 | `diag.burn_compare`, digest f2d1423c4d4a17e2 on both |
+| picorv32 p11, program harness (3 programs) | cycles 0-99, 1956-2055 (hot) of 2,967 | 94,830 | 239,994 / 239,994 | 4 / 4 | 0 / 0 | `diag.burn_compare`, digest cdf0bd669c5dee75 on both |
 | pico_tdma8n SoC (16,169 cells), signed-off world | 60 cycles on its own clock | 28,810 | 213,294 / 213,294 | 3 / 3 | 0 / 0 | `sim-world` with and without `--interp all`, digest a1257062ea0b8849 on both |
 | vx_soc2 GPU SoC (36,255 cells, 115,556 torches), signed-off world | 30 cycles on its own clock | 15,400 | 458,847 / 458,847 | 2 / 2 | 0 / 0 | the same, digest c3a85fd1ae1d9944 on both |
 
@@ -483,18 +486,20 @@ levers (`sim-world --clock`, 2026-12-23):
 | l4a, 544 rt (2026-12-17) | 200 cycles: at most 7, 0 burnouts | **8** | 1 / 192 / 384 | rt 875,715 (cycle 1,609) |
 | l4a_m7, 557 rt, 33 glitch filters at limit 7 | 200 cycles: at most 6, 0 burnouts | **8** | 1 / 135 / 400 | rt 1,181,312 (cycle 2,120) |
 
-Neither build may ship. The filters of the second treated the torches the windows showed, and another
+| l4a_e8, 544 rt: l4a signed off again with every cycle measured, 1 filter | 2,983 of 2,983 cycles: at most 7 | 7 | 0 / 192 / 384 | none |
+
+The first two builds may not ship; the third replaces them (docs/llm_chip.md section 4.3). The filters of the second treated the torches the windows showed, and another
 torch burns elsewhere. Two checks of the measurement on l4a: kept to the sign-off's own 200 cycles the
 replay gives the sign-off's figures exactly (1,016,589 turn-offs; 27 torches at 7, 270 at 6, 411 at
 5), and the interpreted engine over rt 875,000-876,800 sees the same eight turn-offs of the same
-torch at the same ticks. (The burnout of l4a_m7 has been seen by the log only.) So a `window`
+torch at the same ticks (and those of l4a_m7 over rt 1,180,600-1,182,400). So a `window`
 verdict covers the cycles it measured and no others, and the workload estimate is no safe guide to
 where a torch burns.
 
 **Every cycle of the other builds (2026-12-23).** The published and installed builds whose signed-off
 world is still on disk, replayed with the levers of their sign-off's at-speed run (period, high time,
-input delay and vectors read from the run itself), every tick measured by the log. Besides the two LM
-chip builds above, no torch of any of them passes 5:
+input delay and vectors read from the run itself), every tick measured by the log. Besides the LM
+chip above, no torch of any of them passes 5:
 
 | build | cells | measured in its sign-off | most turn-offs then | every cycle: rt | turn-offs | most in 30 rt | torches at 6 / 7 / 8 | verdict |
 |---|---|---|---|---|---|---|---|---|
@@ -510,6 +515,7 @@ chip builds above, no torch of any of them passes 5:
 | pico_tdma8n, fast MNIST | 18,950 | 200 of 380 | 4 | 316,991 | 1,459,053 | 4 | 0 / 0 / 0 | clean |
 | pico_tdma8n_rf (546 rt) | 16,531 | not measured | – | 4,297,604 | 30,458,243 | 5 (11 torches) | 0 / 0 / 0 | clean |
 | pico_soc seed 11 (483 rt) | 11,571 | not measured | – | 727,880 | 3,736,456 | 3 | 0 / 0 / 0 | clean |
+| LM chip `l4a_e8` on its clock generator, the whole demo text (free run) | 11,935 | 2,983 of 2,983 | 7 | 1,626,874 | 22,746,492 | 7 | 384 / 192 / 0 | clean |
 | pico_disp flat, seed 1 | 5,718 | 200 of 1,000 | 5 | 456,455 | 1,239,891 | 5 (3 torches) | 0 / 0 / 0 | clean |
 | pico_disp, the seven stacked runs (4, 6 and 8 layers) | 5,718 | 200 of 1,000 each | 3 each | 286,285 to 332,331 | 1,203,586 to 1,269,777 | 3 each | 0 / 0 / 0 | clean |
 
