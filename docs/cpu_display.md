@@ -113,6 +113,10 @@ nothing driving it but the two levers. `pico_disp_check.py` reads the trace:
 - **burnout:** the first 20,000 rt (the clock starting, the reset release and the first 40 to 60
   cycles of the program) on the interpreted engine with vanilla's rule.
 
+These four runs were made with the first generator (the lever straight on the ring's gate, two
+rules of use). The generator has a latch now and no rules (docs/vanilla_clock.md section 2);
+section 6 has a run with it.
+
 | run | clock (P / H), side | long run: 1,100 cycles | reset sweep | burnout window |
 |---|---|---|---|---|
 | 4 layers, seed 1 | 322 / 54, north | clock exact in 1,100 cycles; 0000 .. 0119; 994 cycles = RTL vectors | 322 releases (every phase): 15,461 clock cycles exact, 1,128 values, 12,720 cycles = RTL | 0 burnouts, max 2 / 30 rt |
@@ -135,22 +139,98 @@ clock periods (the display shows `----`); `resetn` on. 0000 appears 10 periods l
 4-layer run `resetn` on before `run` starts cleanly as well, because the synchronizer's flops are
 0 in the placed file; the order above does not depend on that.)
 
-## 6. Left for the digit layout
+## 6. The digits (`farm/designs/pico_disp_lamps.yaml`)
 
-The pads are still on the port row (clk, resetn, then the outputs in port order on the tiers).
-`place.pads` and lamps under the pads are on branch `display-pads`, not merged when this was
-written. Once they are:
+The 84 segment pads are pinned as four seven-segment digits in one flat field north of the chip
+(`place.pads`), and the block under every output pad is a redstone lamp (`export.output_lamps`;
+docs/pads.md has both features). The digits are read from above.
 
-1. `examples/rom/pico_disp_pads.py -o pico_disp.pads.json` writes the pad map (port bit -> [x, z],
-   the schema of `place.pads` as that branch has it): four digits west to east, thousands first,
-   each segment three pads long, pitch 2. It prints the picture, so the geometry can be checked
-   before any route. Origin, pitch and gap are options; the defaults are a first guess that the
-   pad rules of the feature (clearance, how far north of the port row) will correct.
-2. Route with `place.pads: pico_disp.pads.json` and `export.output_lamps: true`, sign off, then
-   `free_run.sh` on the new run (new P and H, so a new generator; `clk` and `resetn` stay on the
-   port row, which is all the generator needs).
-3. `export.input_lamps` would put a lamp under the clk lever. The merge refuses anything but stone
-   under the clk pad (the lever powered that block; the stone that replaces it does not), so
-   either leave input lamps off or teach `clockgen.attach` that case.
-4. Labels: `tools/mc/labels/pico_disp.labels.json` names all 84 pads; with digits made of lamps
-   the per-pad labels are clutter and can go (keep `run`, `resetn`, the title).
+**The pad map.** `examples/rom/pico_disp_pads.py` writes `examples/rom/pico_disp.pads.json` (port
+bit -> [x, z]) and the labels, and prints the picture, so the geometry is checked before any
+route:
+
+```
+    .aaa.......aaa.......aaa.......aaa.          showing 1234:
+    f...b.....f...b.....f...b.....f...b              ...........###.......###...........
+    f...b.....f...b.....f...b.....f...b              ....#.........#.........#.....#...#
+    f...b.....f...b.....f...b.....f...b              ....#.........#.........#.....#...#
+    ...................................              ....#.........#.........#.....#...#
+    .ggg.......ggg.......ggg.......ggg.              ...................................
+    ...................................              ...........###.......###.......###.
+    e...c.....e...c.....e...c.....e...c              ...................................
+    e...c.....e...c.....e...c.....e...c              ....#.....#.............#.........#
+    e...c.....e...c.....e...c.....e...c              ....#.....#.............#.........#
+    .ddd.......ddd.......ddd.......ddd.              ....#.....#.............#.........#
+                                                     ...........###.......###...........
+```
+
+- A digit is 5 x 11 pads, a segment is its three pads side by side (pads of one net may touch;
+  pads of two nets are never flat neighbours: the corners of a digit and the rows above and
+  below `g` stay empty). Five free columns between digits: 35 x 11 in all, x 16..50, z -20..-10
+  in pad coordinates.
+- The picture is what the reader sees. The reader stands **north** of the field and looks south
+  (the default, `--view north`): thousands at the east end, segment `a` in the southern row.
+  `--view south` is the mirror image, for a reader standing on the chip.
+- `clk`, `resetn` and `trap` stay on the port row. No lamps under the levers
+  (`export.input_lamps` off): the clock generator replaces the clk lever by a stone and
+  `clockgen.attach` wants stone under it.
+
+**Routed** with stacked layers, which pinned pads had not been through before:
+
+| run | result | period (raw / reg2reg / high) | schematic x, y, z | blocks | chunks | wall / RSS | route state |
+|---|---|---|---|---|---|---|---|
+| 8 layers, seed 2 | **full bar** | **302 rt** (274 / 220 / 54) | 523 x 101 x 514 | 1,408,944 | **1,089** (33 x 33) | 564 s / 395 MB | a05d7fb060a57d34 |
+| 6 layers, seed 1 | full bar | 307 rt (279 / 223 / 56) | 637 x 81 x 637 | 1,498,638 | 1,600 (40 x 40) | 354 s / 438 MB | a7e783e9db24fa35 |
+| 8 layers, seed 1 | 1 net unrouted | | | | | | |
+| 8 layers, seed 3 | 1 net unrouted | | | | | | |
+| 4 layers, seed 1 | 3 nets unrouted | | | | | | |
+
+- Full bar as in section 4: 0 failed nets after repair (44 and 37 before), 0 HARD, 0 router
+  violations, LVS PASS, 0 hold violations, lockstep 0 of 1,001, 0 burnouts (at most 3 turn-offs
+  per torch in 30 rt), vectors 1000/1000, CHECK PASS; every-pin runs at 355 and 368 rt.
+- Against the pads on the port row (section 4): on 6 layers, same seed, the field costs 21 rt
+  (307 against 286, 7%). The 8-layer runs are different seeds (302 with the field on seed 2,
+  324 without it on seed 1) and do not compare; the 8-layer footprint grows by two chunk rows
+  (33 x 33 against 33 x 31).
+- Two of three 8-layer seeds and the one 4-layer seed tried leave nets unrouted. On 8 layers
+  seed 1 it is a segment's own net (`segr` of seg[69..71], thousands `c`: three pads on the
+  side of the digit that faces the next one); the other two runs were not looked at. Pinned
+  pads on a stack are not robust yet; a different seed was enough here.
+- `place.layers` above 8 is rejected (1 to 8).
+
+**What the reader sees.** The lamps are one level under the pads at the bottom tier (8 layers:
+lamps at y 8 of the schematic, the field at x 24..58, z 7..17, the chip south of it). The sky
+above every pad is open (`place.pad_clearance` 3), but nets pass just outside the clearance, 7
+to 8 blocks high 4 blocks from the field, so the digits are not readable from the ground. From
+above they are: `tools/mc/loader.py --view-lamps` casts rays from a few viewpoints north of the
+field through the schematic and takes the lowest one from which all 84 lamps are in sight (8
+layers: 24 blocks above the lamps and 14 north of the field; 6 layers: 16 above, the lowest
+viewpoint it tries).
+
+**On its own clock** (`free_run.sh`, section 5; `pico_disp_check.py` now also compares every
+lamp with its pad one tick before each edge: lit exactly when the pad is powered):
+
+| run | generator | long run | lamps | reset sweep | clock lever |
+|---|---|---|---|---|---|
+| 6 layers, seed 1 | the first one (section 5), 307 / 56, west | clock exact in 1,100 cycles; 0000 .. 0119; 994 cycles = RTL | 85 lamps (84 segments + trap) = their pads in all 1,099 cycles; all 84 seen lit and dark | 307 releases (every phase): 14,741 clock cycles exact, 12,124 cycles = RTL; 0 burnouts, max 3 / 30 rt | not tried |
+| 8 layers, seed 2 | the latch generator (docs/vanilla_clock.md section 2), 302 / 54, west | not run yet | | | |
+
+The 8-layer run is the deliverable, with the generator of docs/vanilla_clock.md section 2: the
+clock lever is a pause switch. Step 5 of `free_run.sh` is the test of that on the design: while
+the program runs, the lever goes off for 1 tick up to three periods and on again, 24 times at
+varying phases, with no reset after any of them, and every pad has to equal the RTL vectors
+cycle for cycle. Not run yet.
+
+**The pack.** `schem2pack.py` (branch `mc-pack`) turns `OUT/pico_disp.schem` + `.ports.json` +
+`.labels.json` into a data pack: 132 structure tiles and ten labels (the title, the two levers,
+`clock`, `trap` and one label per digit: the labels file groups the 84 pads into four `areas`).
+`tools/mc/loader.py PACK pico_disp --corner X Y Z --name cpu --forceload ... --ports ...
+--view-lamps` adds `/function agni:cpu`: it force-loads the 1,190 chunks, moves the player to
+the viewpoint, and 15 s later places the tiles 12 at a time (the generator's tiles in the first
+batch, so the generator lands in one tick), then the labels and a message with the lever
+positions. The levers are on the west face, on the tiers of their pads: at 8 layers `run` at
+y 33 and `resetn` at y 21 of the schematic.
+
+At 20 TPS a clock cycle of 302 rt takes 30 s: `----` shows 90 s after `run` on, 0000 five
+minutes after `resetn` on, and the count goes up every 4 minutes (8 cycles; 5.5 and 7 minutes
+around a decade). `/tick rate` speeds it up.
