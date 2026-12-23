@@ -1,4 +1,4 @@
-//! The tape bank black box (`examples/tape/agni_tape_bank.v`) on its way
+//! The tape bank black box (`examples/tape/agni_tape.v`) on its way
 //! from the Yosys netlist to the macro (`celllib::bank`): the macro cell's
 //! type name and the image file.
 //!
@@ -22,6 +22,8 @@ pub const PREFIX: &str = "$__AGNI_TAPE_";
 /// Shortest bank: below this the address pins of the netlist (clog2 DEPTH)
 /// are fewer than the macro's (`agni_tape.v` pads its last bank to 32).
 pub const MIN_DEPTH: usize = 17;
+/// Deepest bank the generator builds: 7 planes of 32 stacks of 32 words.
+pub const MAX_DEPTH: usize = 7 << 10;
 
 /// What a tape macro's cell type says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,19 @@ pub fn addr_bits(depth: usize) -> usize {
     } else {
         (usize::BITS - (depth - 1).leading_zeros()) as usize
     }
+}
+
+/// The text of a string parameter in Yosys JSON. A plain string is written
+/// as it is (with a space behind it if it could be read as a number); a
+/// string put together by a concatenation, `{NAME, "_tape.hex"}`, is a
+/// constant to Yosys and is written as its bits, first character first.
+pub fn param_string(s: &str) -> String {
+    let bits = s.as_bytes();
+    if !bits.is_empty() && bits.len() % 8 == 0 && bits.iter().all(|b| matches!(b, b'0' | b'1')) {
+        let text: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0, |v, b| v << 1 | (b - b'0'))).skip_while(|c| *c == 0).collect();
+        return String::from_utf8_lossy(&text).trim().to_string();
+    }
+    s.trim().to_string()
 }
 
 /// Where the image of a netlist at `netlist` (None: unknown) is read from.
@@ -205,6 +220,15 @@ mod tests {
         let init = init_bits(&[0x1, 0x2, 0xf], 4);
         assert_eq!(init, "111100100001");
         assert_eq!(crate::celllib::rom::contents_from_init(&init, 3, 4), vec![0x1, 0x2, 0xf]);
+    }
+
+    #[test]
+    fn tape_image_parameter() {
+        assert_eq!(param_string("tape.hex"), "tape.hex");
+        assert_eq!(param_string("01010101 "), "01010101"); // a file of that name
+        let bits: String = "\0\0tf_tape.hex".bytes().map(|b| format!("{:08b}", b)).collect();
+        assert_eq!(param_string(&bits), "tf_tape.hex");
+        assert_eq!(param_string(""), "");
     }
 
     #[test]

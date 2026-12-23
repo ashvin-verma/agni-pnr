@@ -256,17 +256,30 @@ fn parse_at(json_str: &str, file: Option<&std::path::Path>) -> Result<Netlist> {
 /// passed through unchanged and `CellLibrary::check_netlist` rejects it.
 fn lower_memories(cells: &HashMap<String, YosysCell>, file: Option<&std::path::Path>) -> Result<HashMap<String, YosysCell>> {
     let on = crate::config::get().synthesis.memories.regfile == crate::config::RegfileMap::Macro;
+    let ram = crate::config::get().synthesis.memories.ram == crate::config::RegfileMap::Macro;
+    // (unit tests cannot set the configuration: they always lower)
+    let tape = cfg!(test) || crate::config::get().synthesis.memories.tape == crate::config::RegfileMap::Macro;
     let mut out = HashMap::with_capacity(cells.len());
     // image files of the tape banks, read once each
     let mut images: HashMap<std::path::PathBuf, Vec<Option<String>>> = HashMap::new();
     for (name, c) in cells {
-        if c.cell_type == super::tape::MODULE {
+        // `synthesis.memories.tape: macro`; without it the black box is passed through and
+        // `CellLibrary::check_netlist` rejects it
+        if c.cell_type == super::tape::MODULE && tape {
             out.insert(name.clone(), lower_tape(name, c, file, &mut images)?);
             continue;
         }
         // a memory without write ports is a ROM: always lowered
         if c.cell_type == "$mem_v2" && param_int(c, "WR_PORTS").ok() == Some(0) {
             out.insert(name.clone(), lower_rom(name, c)?);
+            continue;
+        }
+        // `synthesis.memories.ram: macro`: one RAM macro per read port, unless the
+        // register-file macro is on and has this shape
+        if ram && c.cell_type == "$mem_v2" && !(on && is_regfile_shape(c)) {
+            for (n, cell) in lower_ram(name, c)? {
+                out.insert(n, cell);
+            }
             continue;
         }
         if !on || c.cell_type != "$mem_v2" {
@@ -291,7 +304,7 @@ fn param_int(c: &YosysCell, k: &str) -> Result<u64> {
     u64::from_str_radix(&b, 2).with_context(|| format!("{} parameter {} = {:?}", c.cell_type, k, b))
 }
 
-/// An `agni_tape_bank` black box (`examples/tape/agni_tape_bank.v`) becomes
+/// An `agni_tape_bank` black box (`examples/tape/agni_tape.v`) becomes
 /// one `$__AGNI_TAPE_{depth}x{bits}_L{latency}_{hash}` macro cell
 /// (`celllib::bank`) with ports C, EN, A[i], D[b] and its words in INIT.
 /// The lowering reads the image file (`netlist::tape`: path rule, format)
@@ -313,16 +326,19 @@ fn lower_tape(
     if !(1..=2).contains(&latency) {
         return fail(format!("LATENCY {} (the macro has 1 or 2; agni_tape.v adds registers for more)", latency));
     }
-    if depth < tape::MIN_DEPTH || depth > 7 << 11 {
-        return fail(format!("DEPTH {} (need {}..{})", depth, tape::MIN_DEPTH, 7 << 11));
+    if depth < tape::MIN_DEPTH || depth > tape::MAX_DEPTH {
+        return fail(format!("DEPTH {} (need {}..{}; agni_tape.v chains banks)", depth, tape::MIN_DEPTH, tape::MAX_DEPTH));
     }
     if lsb + width > line_bits {
         return fail(format!("LSB {} + WIDTH {} exceeds LINE_BITS {}", lsb, width, line_bits));
     }
     let image = match c.parameters.get("IMAGE") {
-        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => return fail("no IMAGE parameter".into()),
+        Some(serde_json::Value::String(s)) => tape::param_string(s),
+        _ => String::new(),
     };
+    if image.is_empty() {
+        return fail("no IMAGE parameter".into());
+    }
     let path = tape::image_path(&image, file).with_context(|| format!("tape bank {}", name))?;
     if !images.contains_key(&path) {
         let text = std::fs::read_to_string(&path).with_context(|| format!("tape bank {}: image {}", name, path.display()))?;
@@ -448,6 +464,129 @@ fn lower_rom(name: &str, c: &YosysCell) -> Result<YosysCell> {
         port_directions,
         connections,
     })
+}
+
+/// A `$mem_v2` the register-file macro has a timing proof for (2 read ports,
+/// a measured shape).
+fn is_regfile_shape(c: &YosysCell) -> bool {
+    let p = |k: &str| param_int(c, k).ok();
+    let (Some(rd), Some(size), Some(width), Some(abits)) = (p("RD_PORTS"), p("SIZE"), p("WIDTH"), p("ABITS")) else {
+        return false;
+    };
+    rd == 2
+        && abits <= 8
+        && size == 1 << abits
+        && crate::celllib::mem::measured(abits as i32, width as i32, crate::celllib::mem::macro_tier()).is_some()
+}
+
+/// `synthesis.memories.ram: macro`: a `$mem_v2` with one write port and one or
+/// two read ports becomes one `$__AGNI_RAM_{words}x{bits}_` macro cell
+/// (`celllib::ram`) per read port, with one-bit ports C, WE, WA[i], WD[b],
+/// RA[i], RD[b]; two read ports give two macros that share the write port
+/// (the second cell is named `{name}$r1`). Accepted: everything on one
+/// positive clock, synchronous reads, SIZE = 2^ABITS <= 4096, OFFSET 0, WIDTH
+/// <= 64, one whole-word write enable, RD_EN tied 1, no read resets, no INIT,
+/// and a read of the word written at the same edge = new data or undefined
+/// (the macro is write-first). Anything else is an error naming the reason.
+fn lower_ram(name: &str, c: &YosysCell) -> Result<Vec<(String, YosysCell)>> {
+    let fail = |why: String| -> Result<Vec<(String, YosysCell)>> {
+        bail!("synthesis.memories.ram: memory {} is not supported by the RAM macro: {}", name, why)
+    };
+    let size = param_int(c, "SIZE")?;
+    let width = param_int(c, "WIDTH")?;
+    let abits = param_int(c, "ABITS")?;
+    let rd = param_int(c, "RD_PORTS")?;
+    let wr = param_int(c, "WR_PORTS")?;
+    let offset = param_int(c, "OFFSET").unwrap_or(0);
+    if wr != 1 || rd == 0 || rd > 2 {
+        return fail(format!("{} write / {} read ports (need 1 write, 1 or 2 read)", wr, rd));
+    }
+    if abits == 0 || abits > 12 || size != 1 << abits || offset != 0 {
+        return fail(format!("SIZE {} ABITS {} OFFSET {} (need SIZE = 2^ABITS <= 4096, OFFSET 0)", size, abits, offset));
+    }
+    if width == 0 || width > 64 {
+        return fail(format!("WIDTH {} (need 1..64)", width));
+    }
+    let nr = rd as usize;
+    let all = |k: &str, ch: char, n: usize| {
+        let b = param_bits(c, k);
+        b.len() >= n && b.chars().rev().take(n).all(|x| x == ch)
+    };
+    for k in ["RD_CLK_ENABLE", "RD_CLK_POLARITY"] {
+        if !all(k, '1', nr) {
+            return fail(format!("{} = {} (need synchronous, posedge reads)", k, param_bits(c, k)));
+        }
+    }
+    for k in ["WR_CLK_ENABLE", "WR_CLK_POLARITY"] {
+        if !all(k, '1', 1) {
+            return fail(format!("{} = {}", k, param_bits(c, k)));
+        }
+    }
+    // per read port: new data (transparent) or undefined on a collision
+    let (tr, cx) = (param_bits(c, "RD_TRANSPARENCY_MASK"), param_bits(c, "RD_COLLISION_X_MASK"));
+    let bit = |s: &str, i: usize| s.chars().rev().nth(i) == Some('1');
+    if (0..nr).any(|i| !bit(&tr, i) && !bit(&cx, i)) {
+        return fail(format!(
+            "read-during-write must be new-data or undefined (RD_TRANSPARENCY_MASK {}, RD_COLLISION_X_MASK {})",
+            tr, cx
+        ));
+    }
+    if param_bits(c, "INIT").chars().any(|x| x == '0' || x == '1') {
+        return fail("INIT contents".into());
+    }
+    let conn = |k: &str| -> Vec<serde_json::Value> { c.connections.get(k).cloned().unwrap_or_default() };
+    let is_const = |v: &serde_json::Value, s: &str| matches!(v, serde_json::Value::String(x) if x == s);
+    let (rd_clk, wr_clk, rd_en) = (conn("RD_CLK"), conn("WR_CLK"), conn("RD_EN"));
+    if wr_clk.len() != 1 || rd_clk.len() != nr || rd_clk.iter().any(|b| *b != wr_clk[0]) {
+        return fail("read and write ports must share one clock".into());
+    }
+    if rd_en.iter().any(|b| !is_const(b, "1")) {
+        return fail("RD_EN must be tied 1".into());
+    }
+    for k in ["RD_ARST", "RD_SRST"] {
+        if conn(k).iter().any(|b| !is_const(b, "0")) {
+            return fail(format!("{} must be tied 0", k));
+        }
+    }
+    let wr_en = conn("WR_EN");
+    if wr_en.len() != width as usize || wr_en.iter().any(|b| *b != wr_en[0]) {
+        return fail("per-bit write enables differ (need one whole-word enable)".into());
+    }
+    let (ab, w) = (abits as usize, width as usize);
+    let (wa, wd, ra, rdd) = (conn("WR_ADDR"), conn("WR_DATA"), conn("RD_ADDR"), conn("RD_DATA"));
+    if wa.len() != ab || wd.len() != w || ra.len() != nr * ab || rdd.len() != nr * w {
+        return fail("port widths do not match ABITS/WIDTH".into());
+    }
+    let mut out = Vec::new();
+    for port in 0..nr {
+        let mut connections = HashMap::new();
+        let mut port_directions = HashMap::new();
+        let mut add = |k: String, v: &serde_json::Value, out: bool| {
+            port_directions.insert(k.clone(), if out { "output" } else { "input" }.to_string());
+            connections.insert(k, vec![v.clone()]);
+        };
+        add("C".into(), &wr_clk[0], false);
+        add("WE".into(), &wr_en[0], false);
+        for i in 0..ab {
+            add(format!("WA[{}]", i), &wa[i], false);
+            add(format!("RA[{}]", i), &ra[port * ab + i], false);
+        }
+        for b in 0..w {
+            add(format!("WD[{}]", b), &wd[b], false);
+            add(format!("RD[{}]", b), &rdd[port * w + b], true);
+        }
+        if let Some((k, _)) = connections
+            .iter()
+            .find(|(k, v)| port_directions[*k] == "input" && matches!(v[0], serde_json::Value::String(_)))
+        {
+            return fail(format!("input {} is a constant", k));
+        }
+        let mut parameters = HashMap::new();
+        parameters.insert("MEMID".to_string(), c.parameters.get("MEMID").cloned().unwrap_or_default());
+        let cell = YosysCell { cell_type: format!("$__AGNI_RAM_{}x{}_", size, width), parameters, port_directions, connections };
+        out.push((if port == 0 { name.to_string() } else { format!("{}$r{}", name, port) }, cell));
+    }
+    Ok(out)
 }
 
 fn lower_mem(name: &str, c: &YosysCell) -> Result<YosysCell> {

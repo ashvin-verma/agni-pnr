@@ -4,7 +4,7 @@
 // clock with the plain model the interface was agreed on (tape_ref below:
 // a counter and one synchronous ROM read, agni_tape.v as of d68ff69), and
 // LATENCY 1 and 2 also with the words the consumer expects.
-//   iverilog -g2012 -o tape_tb.vvp tape_tb.v agni_tape.v agni_tape_bank.v && vvp tape_tb.vvp
+//   iverilog -g2012 -o tape_tb.vvp tape_tb.v agni_tape.v && vvp tape_tb.vvp
 `timescale 1ns / 1ps
 module tape_ref #(
     parameter LANES = 16,

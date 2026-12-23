@@ -1,0 +1,12 @@
+# One full default tape bank (32 bits x 3,584 words, LATENCY 2) read every clock into a 32-bit
+# signature: a whole pass with a hold, a rewind and the first words again (docs/dense_rom.md)
+design:
+  top: tape32
+  netlist: examples/tape/tape32_synth.json
+synthesis:
+  memories: {tape: macro}
+test:
+  kind: vectors
+  vectors: examples/tape/tape32.tv
+signoff:
+  drc: on  # the deck is automatic only for large designs

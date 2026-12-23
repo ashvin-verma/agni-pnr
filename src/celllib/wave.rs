@@ -110,7 +110,7 @@ impl Geo {
     }
 }
 
-const GLASS: &str = "minecraft:glass";
+pub(crate) const GLASS: &str = "minecraft:glass";
 
 /// Slot timing, in rt after the launch ladder's base dust rises: word `w`
 /// of the selected plane is on group g's roof input during
@@ -251,22 +251,22 @@ pub(crate) fn roof_latches(b: &mut Builder, geo: &Geo) {
 
 /// Bumped whenever the geometry changes (timing cache key).
 pub const GEOMETRY_VERSION: u32 = 2;
-const ZF: i32 = 5;
+pub(crate) const ZF: i32 = 5;
 /// band column (direct path; the delayed path is at XB + 2)
-const XB: i32 = 10;
-const XC: i32 = 11;
-const W0: i32 = 16;
+pub(crate) const XB: i32 = 10;
+pub(crate) const XC: i32 = 11;
+pub(crate) const W0: i32 = 16;
 /// fewest delay-3 repeaters between the edge detector and X1
-const TW_MIN: i32 = 6;
+pub(crate) const TW_MIN: i32 = 6;
 /// repeater spacing of the launch line down the west strip: sparser than
 /// the band's direct path (one per 8 rows), so the strobe is never early
 const LAUNCH_EVERY: i32 = 13;
 /// repeater spacing of the plane-select lines
 const NSEL_EVERY: i32 = 11;
 /// rt an address-decoded level is in place before the pulse it gates
-const LEVEL_LEAD: i32 = 2;
+pub(crate) const LEVEL_LEAD: i32 = 2;
 
-fn slot_x(s: i32) -> i32 {
+pub(crate) fn slot_x(s: i32) -> i32 {
     W0 + 8 * s
 }
 
@@ -300,7 +300,7 @@ pub fn fits(abits: i32, bits: i32, planes: i32) -> bool {
 
 /// One stage of the delay band: rows, the direct path (true = repeater,
 /// delay 1) and the delays of the delayed path's repeaters.
-fn stage_plan(k: i32) -> (Vec<bool>, Vec<u32>) {
+pub(crate) fn stage_plan(k: i32) -> (Vec<bool>, Vec<u32>) {
     let diff = 3 * (1 << k);
     let mut nc = 4;
     loop {
@@ -344,7 +344,7 @@ fn line_south(b: &mut Builder, x: i32, y: i32, z_a: i32, z_b: i32, every: i32) -
 
 /// Row at y 2 flowing west from `x_from` down to `x_to`, with a repeater
 /// over every slot's true literal column.
-fn row_west(b: &mut Builder, x_from: i32, x_to: i32, z: i32, net: &str) {
+pub(crate) fn row_west(b: &mut Builder, x_from: i32, x_to: i32, z: i32, net: &str) {
     for x in x_to..=x_from {
         if x >= W0 && (x - W0) % 8 == 0 && x < x_from {
             b.rep(x, 2, z, "east", 1);

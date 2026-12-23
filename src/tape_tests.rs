@@ -24,6 +24,7 @@ fn timing() -> BankTiming {
         out_open: 7,
         out_close: 10,
         period_floor: 221,
+        out_hold: 20,
         tick_peak: 128,
     }
 }
@@ -107,11 +108,11 @@ fn tape_shape_choice() {
     let s = |slots, stacks, planes, latency| BankSpec { bits: 32, slots, stacks, planes, latency, tier: 12 };
     // the default bank: 7 planes of 16 stacks of 32 words, floor estimate 219 rt -> 241 with the margin
     assert_eq!(pick(3584, 2, None, None), s(32, 16, 7, 2));
-    assert_eq!(crate::celllib::bank::floor_estimate(&s(32, 16, 7, 2)), 219);
+    assert_eq!(crate::celllib::bank::floor_of(&s(32, 16, 7, 2)), 219);
     assert_eq!(pick(3584, 2, None, Some(263)), s(32, 16, 7, 2));
     assert_eq!(pick(3584, 2, None, Some(241)), s(32, 16, 7, 2));
     // a faster target: 16 words per plane (floor estimate 187 -> 206)
-    assert_eq!(crate::celllib::bank::floor_estimate(&s(16, 32, 7, 2)), 187);
+    assert_eq!(crate::celllib::bank::floor_of(&s(16, 32, 7, 2)), 187);
     assert_eq!(pick(3584, 2, None, Some(240)), s(16, 32, 7, 2));
     // no shape meets it: the one with the lower floor
     assert_eq!(pick(3584, 2, None, Some(150)), s(16, 32, 7, 2));
@@ -121,8 +122,12 @@ fn tape_shape_choice() {
     assert_eq!(pick(1792, 1, None, None), s(16, 16, 7, 1));
     assert_eq!(pick(1792, 1, Some(32), None), s(32, 8, 7, 1));
     // the netlist's address pins (clog2 depth) are the macro's for every depth the lowering takes
-    for depth in tape::MIN_DEPTH..=7 << 11 {
+    for depth in tape::MIN_DEPTH..=tape::MAX_DEPTH {
         for slots in [16, 32] {
+            // 16 words per plane: at most 32 stacks, 3,584 words
+            if slots == 16 && depth > 7 << 9 {
+                continue;
+            }
             let sp = CellLibrary::tape_shape_for(depth, 32, 2, 12, Some(slots), None, 1.10).unwrap();
             assert!(sp.words() >= depth && sp.planes <= 7, "{} {:?}", depth, sp);
             assert_eq!(sp.abits() as usize, tape::addr_bits(depth), "{} words, {} per plane: {:?}", depth, slots, sp);

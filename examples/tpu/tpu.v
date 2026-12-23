@@ -3,18 +3,19 @@
 //
 //   instruction ROM --> dispatcher (statically scheduled: every instruction carries its delay)
 //   host ROM (the batch of input images) --+
-//   unified buffer (N*DW/32 banks, 32 rows) -+-> array: one N-vector per cycle, ternary weights
+//   unified buffer (N*DW/32 banks, 2^RB rows) -+-> array: one N-vector per cycle, ternary weights
 //        ^                                        (weight ROMs, loaded by a token that runs
 //        |                                         through the array just ahead of a tile's data)
 //   activation: ReLU, >> s, clamp to DW bits        |
 //        ^                                          v  column sums, N + 2 + j cycles after the issue
-//   accumulators (N*AW/32 RAMs, 32 rows): row = bias + sum over the layer's tiles (AW bits, wraps)
+//   accumulators (N*AW/32 RAMs, 2^RB rows): row = bias + sum over the layer's tiles (AW bits, wraps)
 //        |
 //        +--> argmax over the first NCLS columns --> out_valid, out_idx, out_class, out_score
 //
 // Memories: ROMs (tp_rom: $readmemh, synchronous read) become ROM macros; the unified buffer and
-// the accumulators (tp_rf: 32 x 32 2R1W, write-first) become register-file macros
-// (synthesis.memories.regfile: macro). Every macro pin is driven by a flop and every macro output
+// the accumulators (tp_rf: 2^RB x 32, write-first) become register-file macros at 32 rows
+// (RB = 5, synthesis.memories.regfile: macro) and RAM macros above (synthesis.memories.ram: macro,
+// docs/ram_macro.md: one 1R1W macro per read port). Every macro pin is driven by a flop and every macro output
 // ends in a flop or one mux; the dispatch strobes and the units' busy flags are flops: no
 // controller path is longer than a counter or an AW-bit adder.
 //
@@ -29,6 +30,10 @@
 //       (first unified-buffer row), [29] wr (write clamp(acc >> sh, 0, 2^DW - 1) to the unified
 //       buffer), [30] out (argmax of the row to the host port), [32:31] sh
 //   HALT: done = 1.
+//   (bit positions for RB = 5, 32 rows. In general src is RB + 2 bits from bit 11, len RB + 1 bits
+//   after it, dst RB bits, then first / wr and the rest; ACT's row is RB bits from bit 10. RB = 6:
+//   src [18:11], len [25:19], dst [31:26], first [32], bsel [34:33], ldw [35], wset [38:36];
+//   ACT row [15:10], wr [32], out [33], sh [35:34].)
 // One vector (row) per cycle in every unit; MM and ACT run side by side. Timing, with d the
 // dispatch cycle: an MM presents source row k in cycle d + 1 + k and its sums are in the
 // accumulators (readable) from cycle d + 1 + k + 2N + 2; an ACT presents accumulator row k in
@@ -40,13 +45,17 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
              parameter XW = 3,          // host pixel bits, unsigned (<= DW)
              parameter AW = 8,          // accumulator and partial-sum bits (sums wrap); 32 / AW columns per RAM
              parameter NCLS = 10,       // classes: argmax over accumulator columns 0 .. NCLS - 1 (<= 16)
+             parameter RB = 5,          // log2 rows of the unified buffer and the accumulators = images per batch (5..6)
              parameter PFX = "tpu16")   // ROM files PFX_i.hex, PFX_h.hex, PFX_wRR.hex, PFX_bRR.hex
   (input clk, input resetn,
-   output reg out_valid, output reg [4:0] out_idx, output reg [3:0] out_class, output reg [AW-1:0] out_score,
+   output reg out_valid, output reg [RB-1:0] out_idx, output reg [3:0] out_class, output reg [AW-1:0] out_score,
    output done);
   localparam ILW = 40;
   localparam IAB = 4;                    // 16 instructions
-  localparam HAB = 7;                    // host ROM: 4 tiles x 32 images
+  localparam HAB = RB + 2;               // host ROM: 4 tiles x 2^RB images
+  localparam LEN_LO = 11 + HAB;          // instruction fields: len (RB + 1 bits),
+  localparam DST_LO = LEN_LO + RB + 1;   // dst (RB bits),
+  localparam F_LO = DST_LO + RB;         // first / wr and what follows
   localparam G = 32 / AW;                // columns per accumulator RAM
   localparam NG = N / G;                 // accumulator RAMs
   localparam NUB = N * DW / 32;          // unified-buffer banks
@@ -86,24 +95,24 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
 
   // ---------------- MM unit: one source row per cycle
   reg [HAB-1:0] mm_src;
-  reg [4:0] mm_dst;
-  reg [5:0] mm_rem;
+  reg [RB-1:0] mm_dst;
+  reg [RB:0] mm_rem;
   reg mm_sel, mm_first, mm_tok, mm_ftok;
   reg [2:0] ksel;                        // weight tile (weight ROM address): 8 tiles
   reg [1:0] bsel;                        // bias set (bias ROM address)
   reg issue;                             // = (mm_rem != 0), kept as a flop
   always @(posedge clk)
     if (rst) begin
-      mm_rem <= 6'd0; issue <= 1'b0; mm_tok <= 1'b0; mm_ftok <= 1'b0;
+      mm_rem <= {(RB + 1){1'b0}}; issue <= 1'b0; mm_tok <= 1'b0; mm_ftok <= 1'b0;
     end else if (go_mm) begin
-      mm_sel <= ir[10]; mm_src <= ir[17:11]; mm_rem <= ir[23:18]; mm_dst <= ir[28:24]; mm_first <= ir[29];
-      issue <= |ir[23:18];
-      mm_tok <= ir[32]; mm_ftok <= ir[29];
-      if (ir[29]) bsel <= ir[31:30];
-      if (ir[32]) ksel <= ir[35:33];
+      mm_sel <= ir[10]; mm_src <= ir[11 +: HAB]; mm_rem <= ir[LEN_LO +: RB + 1]; mm_dst <= ir[DST_LO +: RB]; mm_first <= ir[F_LO];
+      issue <= |ir[LEN_LO +: RB + 1];
+      mm_tok <= ir[F_LO + 3]; mm_ftok <= ir[F_LO];
+      if (ir[F_LO]) bsel <= ir[F_LO + 1 +: 2];
+      if (ir[F_LO + 3]) ksel <= ir[F_LO + 4 +: 3];
     end else if (issue) begin
-      mm_src <= mm_src + 1'b1; mm_dst <= mm_dst + 1'b1; mm_rem <= mm_rem - 6'd1; mm_tok <= 1'b0; mm_ftok <= 1'b0;
-      issue <= mm_rem != 6'd1;
+      mm_src <= mm_src + 1'b1; mm_dst <= mm_dst + 1'b1; mm_rem <= mm_rem - 1'b1; mm_tok <= 1'b0; mm_ftok <= 1'b0;
+      issue <= mm_rem != 1;
     end
 
   // the cycle after the issue: the source row is on the memory outputs
@@ -118,7 +127,7 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
   (* mem2reg *) reg dv [1:DLN];
   (* mem2reg *) reg df [1:DLN];
   (* mem2reg *) reg dt [1:DLN];
-  (* mem2reg *) reg [4:0] dr [1:DLN];
+  (* mem2reg *) reg [RB-1:0] dr [1:DLN];
   always @(posedge clk) begin : dline
     integer q;
     dv[1] <= !rst && issue; df[1] <= mm_first; dt[1] <= !rst && issue && mm_ftok; dr[1] <= mm_dst;
@@ -163,7 +172,7 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
   // N + 2 + j; a group waits for its last column (JL), adds the old row (or the bias) and writes.
   // A group latches its biases when the first row of a tile that starts from the bias reaches
   // it (dt), so the bias ROM only has to hold as long as the weight ROMs do.
-  reg [4:0] a_row;                       // ACT unit's row (read port 1 of every accumulator RAM)
+  reg [RB-1:0] a_row;                    // ACT unit's row (read port 1 of every accumulator RAM)
   wire [N*AW-1:0] accq;
   generate
     for (g = 0; g < NG; g = g + 1) begin : accg
@@ -190,33 +199,34 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
         old_r <= df[N + JL + 1] ? bias_r : old;
         for (c = 0; c < G; c = c + 1) sum_r[AW * c +: AW] <= old_r[AW * c +: AW] + ya[AW * c +: AW];
       end
-      tp_rf rf (.clk(clk), .we(dv[N + JL + 3]), .wa(dr[N + JL + 3]), .wd(sum_r),
+      tp_rf #(.AB(RB)) rf (.clk(clk), .we(dv[N + JL + 3]), .wa(dr[N + JL + 3]), .wd(sum_r),
         .ra1(a_row), .rd1(accq[32 * g +: 32]), .ra2(dr[N + JL]), .rd2(old));
     end
   endgenerate
 
   // ---------------- ACT unit: one accumulator row per cycle
-  reg [4:0] a_dst;
-  reg [5:0] a_rem;
+  reg [RB-1:0] a_dst;
+  reg [RB:0] a_rem;
   reg a_wr, a_out;
   reg [1:0] a_sh;
   reg a_issue;                           // = (a_rem != 0), kept as a flop
   always @(posedge clk)
     if (rst) begin
-      a_rem <= 6'd0; a_issue <= 1'b0;
+      a_rem <= {(RB + 1){1'b0}}; a_issue <= 1'b0;
     end else if (go_act) begin
-      a_row <= ir[14:10]; a_rem <= ir[23:18]; a_dst <= ir[28:24]; a_wr <= ir[29]; a_out <= ir[30]; a_sh <= ir[32:31];
-      a_issue <= |ir[23:18];
+      a_row <= ir[10 +: RB]; a_rem <= ir[LEN_LO +: RB + 1]; a_dst <= ir[DST_LO +: RB]; a_wr <= ir[F_LO]; a_out <= ir[F_LO + 1];
+      a_sh <= ir[F_LO + 2 +: 2];
+      a_issue <= |ir[LEN_LO +: RB + 1];
     end else if (a_issue) begin
-      a_row <= a_row + 1'b1; a_dst <= a_dst + 1'b1; a_rem <= a_rem - 6'd1;
-      a_issue <= a_rem != 6'd1;
+      a_row <= a_row + 1'b1; a_dst <= a_dst + 1'b1; a_rem <= a_rem - 1'b1;
+      a_issue <= a_rem != 1;
     end
   // stage s = s cycles after the row was presented; the row is in r1 at stage 2
   localparam PS = 2 + LV;                // the result reaches the host port at this stage
   (* mem2reg *) reg pw [1:3];
   (* mem2reg *) reg po [1:PS-1];
-  (* mem2reg *) reg [4:0] pd [1:3];
-  (* mem2reg *) reg [4:0] pr [1:PS-1];
+  (* mem2reg *) reg [RB-1:0] pd [1:3];
+  (* mem2reg *) reg [RB-1:0] pr [1:PS-1];
   (* mem2reg *) reg [1:0] psh [1:2];
   reg [N*AW-1:0] r1;
   always @(posedge clk) begin : apipe
@@ -238,10 +248,11 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
       always @(posedge clk) a2[DW * j +: DW] <= neg ? {DW{1'b0}} : ovf ? {DW{1'b1}} : ms[DW-1:0];
     end
     for (i = 0; i < NUB; i = i + 1) begin : ub
-      // read port 2 is not used (the macro is 2R1W); it reads the row being written
+      // read port 2 is not used. The register-file macro (RB = 5) is 2R1W: there the port reads
+      // the row being written; a RAM macro (RB > 5) is built without it.
       (* keep *) wire [31:0] spare;
-      tp_rf rf (.clk(clk), .we(pw[3]), .wa(pd[3]), .wd(a2[32 * i +: 32]),
-        .ra1(mm_src[4:0]), .rd1(ubq[32 * i +: 32]), .ra2(pd[3]), .rd2(spare));
+      tp_rf #(.AB(RB), .R2(RB == 5)) rf (.clk(clk), .we(pw[3]), .wa(pd[3]), .wd(a2[32 * i +: 32]),
+        .ra1(mm_src[RB-1:0]), .rd1(ubq[32 * i +: 32]), .ra2(pd[3]), .rd2(spare));
     end
   endgenerate
 
@@ -290,7 +301,7 @@ module tpu #(parameter N = 16,          // array side: inputs per tile (rows), o
   endgenerate
   always @(posedge clk)
     if (rst) begin
-      out_valid <= 1'b0; out_idx <= 5'd0; out_class <= 4'd0; out_score <= {AW{1'b0}};
+      out_valid <= 1'b0; out_idx <= {RB{1'b0}}; out_class <= 4'd0; out_score <= {AW{1'b0}};
     end else begin
       out_valid <= po[PS - 1];
       if (po[PS - 1]) begin
@@ -363,13 +374,23 @@ module tp_rom #(parameter AB = 4, parameter W = 40, parameter FILE = "tpu16_i.he
   always @(posedge clk) q <= m[a];
 endmodule
 
-// 32 x 32 2R1W synchronous RAM, write-first on both read ports (the register-file macro).
-module tp_rf (input clk, input we, input [4:0] wa, input [31:0] wd,
-              input [4:0] ra1, output reg [31:0] rd1, input [4:0] ra2, output reg [31:0] rd2);
-  reg [31:0] m [0:31];
+// 2^AB x 32 synchronous RAM with one write port and two read ports (R2 = 0: one), write-first.
+// 32 rows with both ports: the register-file macro; other shapes: RAM macros, one per read port.
+module tp_rf #(parameter AB = 5, parameter R2 = 1)
+  (input clk, input we, input [AB-1:0] wa, input [31:0] wd,
+   input [AB-1:0] ra1, output reg [31:0] rd1, input [AB-1:0] ra2, output [31:0] rd2);
+  reg [31:0] m [0:(1 << AB) - 1];
   always @(posedge clk) begin
     if (we) m[wa] <= wd;
     rd1 <= (we && wa == ra1) ? wd : m[ra1];
-    rd2 <= (we && wa == ra2) ? wd : m[ra2];
   end
+  generate
+    if (R2) begin : p2
+      reg [31:0] q;
+      always @(posedge clk) q <= (we && wa == ra2) ? wd : m[ra2];
+      assign rd2 = q;
+    end else begin : p1
+      assign rd2 = 32'd0;
+    end
+  endgenerate
 endmodule

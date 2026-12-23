@@ -836,6 +836,8 @@ pub enum MacroKind {
     /// 2, an output row; its own timing besides `MacroInfo::timing`
     /// (= `BankTiming::rf`)
     Tape(std::sync::Arc<super::bank::BankMeta>, super::bank::BankTiming),
+    /// 1R1W RAM of stacked planes (`ram::ram`)
+    Ram(std::sync::Arc<super::ram::RamMeta>),
 }
 
 /// A generated macro as the flow uses it.

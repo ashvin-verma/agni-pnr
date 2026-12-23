@@ -108,6 +108,12 @@ impl PinMap {
                     m.tapes.push((c.id, meta.row1.iter().map(|q| to_world(*at + *q, origin)).collect()));
                 }
             }
+            if let Some(crate::celllib::mem::MacroKind::Ram(meta)) = lib.macros.get(&c.cell_type).map(|i| &i.kind) {
+                // one copy of every word (the second "plane" stays empty)
+                let store: Vec<Vec<BlockPos>> =
+                    meta.store.iter().map(|w| w.iter().map(|q| to_world(*at + *q, origin)).collect()).collect();
+                m.mems.push((c.id, [store, Vec::new()]));
+            }
             m.cells.insert(c.id, (c.name.clone(), c.cell_type.clone()));
             for p in &d.ports {
                 let Some(&net) = c.connections.get(&p.name).and_then(|v| v.first()) else { continue };
@@ -128,6 +134,7 @@ impl PinMap {
         t.contains("DFF")
             || t.starts_with("$__AGNI_RF_")
             || t.starts_with("$__AGNI_ROM_")
+            || t.starts_with("$__AGNI_RAM_")
             || t.starts_with(crate::netlist::tape::PREFIX)
     }
     fn name(&self, net: NetId) -> &str {

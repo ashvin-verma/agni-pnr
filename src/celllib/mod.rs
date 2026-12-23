@@ -8,6 +8,7 @@ pub mod mem;
 pub mod rom;
 pub mod bank;
 pub mod wave;
+pub mod ram;
 pub mod macro_sta;
 #[cfg(test)]
 mod mem_tests;
@@ -15,6 +16,10 @@ mod mem_tests;
 mod rom_tests;
 #[cfg(test)]
 mod wave_tests;
+#[cfg(test)]
+mod bank_tests;
+#[cfg(test)]
+mod ram_tests;
 #[cfg(test)]
 mod primitives_tests;
 
@@ -174,6 +179,13 @@ impl CellLibrary {
             }
             lib.use_dff_fall();
         }
+        // the same for RAM macros (their inputs are held 30 rt or more after C)
+        if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_RAM_")) && !lib.dff_fall {
+            if matches!(dff, DffMode::Classic | DffMode::Pulse) {
+                panic!("RAM macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
+            }
+            lib.use_dff_fall();
+        }
         for c in &nl.cells {
             if c.cell_type.starts_with("$__AGNI_RF_") && !lib.cells.contains_key(&c.cell_type) {
                 lib.add_regfile(&c.cell_type);
@@ -185,6 +197,9 @@ impl CellLibrary {
             if c.cell_type.starts_with(tape) && !lib.cells.contains_key(&c.cell_type) {
                 let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
                 lib.add_tape(&c.cell_type, init);
+            }
+            if c.cell_type.starts_with("$__AGNI_RAM_") && !lib.cells.contains_key(&c.cell_type) {
+                lib.add_ram(&c.cell_type);
             }
         }
         lib
@@ -224,13 +239,13 @@ impl CellLibrary {
         }
         let dense = shape(32);
         let (Ok(d), Some(target)) = (&dense, target) else { return dense.or_else(|_| shape(16)) };
-        let fits = |s: &bank::BankSpec| (bank::floor_estimate(s) as f64 * margin).ceil() <= target as f64;
+        let fits = |s: &bank::BankSpec| (bank::floor_of(s) as f64 * margin).ceil() <= target as f64;
         if fits(d) {
             return dense;
         }
         match shape(16) {
             // 16 words per plane meet the target, or at least come closer
-            Ok(s) if fits(&s) || bank::floor_estimate(&s) < bank::floor_estimate(d) => Ok(s),
+            Ok(s) if fits(&s) || bank::floor_of(&s) < bank::floor_of(d) => Ok(s),
             _ => dense,
         }
     }
@@ -283,8 +298,8 @@ impl CellLibrary {
     }
 
     /// Generate a tape bank macro (`bank::bank`) from the words the
-    /// lowering read from the image (`netlist::tape`). Timing and its
-    /// MCHPRS proof: `bank::timing`.
+    /// lowering read from the image (`netlist::tape`), its timing proven in
+    /// MCHPRS with these contents.
     fn add_tape(&mut self, t: &str, init: &str) {
         let name = crate::netlist::tape::parse_name(t).unwrap_or_else(|| panic!("bad tape macro name {}", t));
         if mem::macro_tier() == 0 {
@@ -298,8 +313,7 @@ impl CellLibrary {
         }
         let mut data = rom::contents_from_init(init, name.depth, name.bits as usize);
         data.resize(spec.words(), 0);
-        let bt = bank::timing(&spec, &data).unwrap_or_else(|e| panic!("{}: tape bank proof failed: {:#}", t, e));
-        let (mut def, meta, _) = bank::bank(&spec, &data);
+        let (mut def, meta, bt) = bank::bank(&spec, &data).unwrap_or_else(|e| panic!("{}: tape bank proof failed: {:#}", t, e));
         def.name = t.to_string();
         def.delay_ticks = bt.rf.access as u32;
         for port in def.ports.iter_mut() {
@@ -314,10 +328,13 @@ impl CellLibrary {
             t, name.depth, name.bits, spec.planes, spec.stacks, spec.slots, spec.latency, def.width, def.height, def.depth,
             def.blocks.len(), bt.rf.access, bt.d_min, bt.rf.setup, bt.rf.hold, bt.rf.min_high, bt.period_floor, bt.tick_peak, tier
         );
+        // `tier` carries the body's depth: more than 3 planes do not fit a
+        // layer of the stack
+        let depth = bank::body_depth(&def);
         self.cells.insert(t.to_string(), def);
         self.macros.insert(
             t.to_string(),
-            mem::MacroInfo { timing: bt.rf, kind: mem::MacroKind::Tape(std::sync::Arc::new(meta), bt), tier, keepout },
+            mem::MacroInfo { timing: bt.rf, kind: mem::MacroKind::Tape(std::sync::Arc::new(meta), bt), tier: depth, keepout },
         );
     }
 
@@ -389,6 +406,41 @@ impl CellLibrary {
         self.macros.insert(
             t.to_string(),
             mem::MacroInfo { timing, kind: mem::MacroKind::Rom(std::sync::Arc::new(meta)), tier, keepout },
+        );
+    }
+
+    /// Generate a RAM macro (`ram::ram`). Timing: static analysis of the
+    /// macro's blocks plus a redpiler spot check, cached by shape
+    /// (`ram::timing`). RAMs are always placed on the macro tier.
+    fn add_ram(&mut self, t: &str) {
+        let (abits, bits) = ram::parse_name(t).unwrap_or_else(|| panic!("bad RAM macro name {}", t));
+        if mem::macro_tier() == 0 {
+            panic!("{}: RAM macros are tier-only (macros.placement: edge is not supported)", t);
+        }
+        let tier = ram::RAM_TIER_D;
+        let planes = ram::pick_planes(abits, bits);
+        let timing = ram::timing(abits, bits, planes, tier).unwrap_or_else(|e| panic!("{}: RAM timing failed: {:#}", t, e));
+        let (mut def, meta) = ram::ram(&ram::RamSpec { abits, bits, planes, tier });
+        assert_eq!(def.name, t);
+        def.delay_ticks = timing.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        let keepout = mem::logic_keepout(&def);
+        log::info!(
+            "macro {}: RAM {}x{} in {} planes, {}x{}x{} blocks ({} placed), access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, lowest plane {} below the logic, keep-out {:?}",
+            t, 1 << abits, bits, 1 << planes, def.width, def.height, def.depth, def.blocks.len(), timing.access, timing.setup,
+            timing.hold, timing.min_high, ram::body_depth(planes), keepout
+        );
+        self.cells.insert(t.to_string(), def);
+        // `tier` carries the depth of the lowest plane: a body deeper than
+        // the register file's does not fit a layer of the stack
+        self.macros.insert(
+            t.to_string(),
+            mem::MacroInfo { timing, kind: mem::MacroKind::Ram(std::sync::Arc::new(meta)), tier: ram::body_depth(planes), keepout },
         );
     }
 
@@ -512,8 +564,10 @@ impl CellLibrary {
             return Ok(());
         }
         let list: Vec<String> = missing.iter().map(|(t, n)| format!("{} x{}", t, n)).collect();
-        let hint = if missing.contains_key("$mem_v2") {
-            "; a $mem_v2 register file needs synthesis.memories.regfile: macro (was AGNI_MEM_MACRO=1), or synthesize memories to flops"
+        let hint = if missing.contains_key(crate::netlist::tape::MODULE) {
+            "; the banks of a weight tape need synthesis.memories.tape: macro"
+        } else if missing.contains_key("$mem_v2") {
+            "; a $mem_v2 register file needs synthesis.memories.regfile: macro (was AGNI_MEM_MACRO=1), any other memory with one write port synthesis.memories.ram: macro, or synthesize memories to flops"
         } else {
             ""
         };

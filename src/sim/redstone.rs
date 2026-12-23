@@ -215,6 +215,17 @@ impl PostPnrSim {
                             last_c: false,
                         });
                     }
+                    crate::celllib::mem::MacroKind::Ram(meta) => {
+                        let ab = meta.words.trailing_zeros() as usize;
+                        mems.push(Mem {
+                            cell: cell.id,
+                            c: pin("C".into())?,
+                            write: Some((pin("WE".into())?, bus("WA", ab)?, bus("WD", meta.bits)?)),
+                            reads: vec![(bus("RA", ab)?, bus("RD", meta.bits)?)],
+                            data: vec![0; meta.words],
+                            last_c: false,
+                        });
+                    }
                     crate::celllib::mem::MacroKind::Rom(meta) => {
                         let ab = meta.words.trailing_zeros() as usize;
                         mems.push(Mem {

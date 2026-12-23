@@ -472,6 +472,7 @@ pub fn build_probes(
                         t.contains("DFF")
                             || t.starts_with("$__AGNI_RF_")
                             || t.starts_with("$__AGNI_ROM_")
+                            || t.starts_with("$__AGNI_RAM_")
                             || t.starts_with(crate::netlist::tape::PREFIX)
                     })
                     .map(|(name, _, _)| name.clone());
@@ -1091,6 +1092,12 @@ pub fn sta(
             continue;
         }
         let ca = clk_arr.get(&c.id).copied().unwrap_or(0);
+        // the every-pin run also reads a tape bank's first row, which is final
+        // only just before the output row takes it: not a path of the published
+        // period (`macro_floor` is), but of the settled one
+        if let Some(t) = lib.macros.get(&c.cell_type).and_then(|m| m.tape()) {
+            r.settle = r.settle.max(ca + t.row1_ready);
+        }
         for (port, setup, _) in lib.capture_pins(&c.cell_type).unwrap_or_default() {
             let Some(inet) = c.connections.get(&port).and_then(|v| v.first()) else { continue };
             let d = drv(&mut cx, *inet, wd, pn);
