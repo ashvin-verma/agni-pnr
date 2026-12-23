@@ -75,7 +75,7 @@ fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McP
     cp.metrics();
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
-    let mut worlds = Worlds::new(mc, &schem, Vec::new(), origin);
+    let mut worlds = Worlds::new(mc, &schem, Vec::new(), origin).break_lamp(&a.clk.break_lamp);
     // vanilla torch burnout (VAN.BURN) at the published clock: the first sign-off run
     crate::clocked_cmds::burn_check(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply)?;
     // VAN.BURN.1 workload over the gate model's cycles; it also places the hot burnout window

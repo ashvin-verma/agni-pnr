@@ -222,6 +222,10 @@ replaces that block.
   a lamp forced to the wrong state fails its vector, with a full settle and with a budget of
   2 ticks, and fails a clocked run on both engines; a pad whose dust is gone fails the export;
   a covered pad without a listed lamp fails LVS.
+- Fault injection in a real sign-off run: `--break-lamp <port bit>` on `sim-mc-clocked`,
+  `sim-mc-lockstep` and `sim-cpu-mc`. After the world is loaded and the static checks have
+  passed, the lamp under that pad is a plain solid block: it conducts as before and never
+  lights. The run must end in "SIGN-OFF FAIL: pad lamps" (section 4 has a measured pair).
 
 ### How a lamp is judged
 
@@ -297,3 +301,23 @@ and wrong for 39 lamps; it needs a way to leave the names of a display out.
 - p11 (picorv32, macro register file): `route_state_hash` 6c0f20dd73808367.
 - The pin-claim code for row pads, the port strip and the sidecar of a design without lamps are
   untouched; the new router code runs only when `Placement::pinned` is not empty.
+
+## 5. Review fixes (2026-12-23): measured
+
+- **calc** with the placement checks, the lamp errors and the new judging rule: unchanged route
+  (3779 wire blocks, 210 repeaters), 256/256 vectors, `pad lamps: 47 lamps, 0 wrong states over
+  256 vectors (12032 lamp states judged); 47 seen both lit and dark`.
+- **A pinned constant** (tinycpu_seq, `mem_addr[0]` is 0, `place.pads: {"mem_addr[0]": [40, -20]}`,
+  `export-vanilla`): 72 cells (70 and the two tie cells), `mem_addr[0]` in `outputs`, 0 failed
+  nets, LVS PASS. With both lamp keys: 57 lamps (35 inputs, 24 of them drive nothing; 22
+  outputs), one of them under `mem_addr[0]`; the 48 unpinned constant-0 outputs are named in a
+  warning. Before, this run failed LVS (`LVS.PORT`, no pad in the sidecar).
+- **Clocked sign-off with lamps** (counter4, `q[3:0]` pinned in a line at z -12, both lamp keys,
+  `sim-mc-lockstep --anneal --sta`, period 31 rt): CHECK PASS, lockstep 0 of 12 cycles differ,
+  `pad lamps: 6 lamps, 0 wrong states over 12 output samples (72 lamp states judged); 5 seen
+  both lit and dark`.
+- **The same run with `--break-lamp q[0]`**, on the redpiler and on the interpreted engine: LVS
+  PASS and lockstep 0 of 12 as before (nothing else can see a dead lamp), `pad lamps: 6 lamps,
+  5 wrong states`, each listed as `lamp(q[0]) at 92 rt: the pad is on, the lamp is dark`,
+  `SIGN-OFF FAIL: pad lamps`, CHECK FAIL, exit code 1.
+- 7-design suite: routes identical. Tests: 206 pass.
