@@ -18,9 +18,12 @@
 #     TV, TOK   the vectors and symbols the run was signed off with (default: this directory's)
 #     RESUME    set: OUT already holds clock.schem and the merged pico_lm.schem; skip steps 1, 2
 #     LONG      0 = skip step 3, the whole text
-#     WORK      A-B: the second interpreted window of step 3, in ticks (default: the 100 cycles
-#               sign-off measured as the hottest, from metrics.json)
+#     WORK      A-B: run these ticks of step 3 and the first 20,000 on the interpreted engine and
+#               measure torch burnout there only (the way before 2026-12-23). Default: unset, the
+#               whole run on redpiler and every tick measured through its torch turn-off log
 #     EPISODES  reset releases of step 4 (default: the period, every phase once; 0 = skip)
+#     PHASES    "p q ...": step 4 at these phases of the clock only (rt after an edge), instead of
+#               EPISODES
 #     REL       clocks from a release to the lever going off again in step 4 (default 37)
 # Run through tmp/heavy.sh. Exit 0 = every stage ran and every check passed.
 #
@@ -48,7 +51,7 @@ sim() {
     echo "FAIL: sim-world exited non-zero ($log)"
     exit 1
   fi
-  grep -E "settled|sim-world|BURN" "$log"
+  grep -E "settled|sim-world|BURN|WARNING" "$log"
 }
 
 if [ -z "${RESUME:-}" ]; then
@@ -71,30 +74,28 @@ RSTV=$(grep -c "^0 |" $TV)     # reset cycles of the vectors
 NV=$(grep -c "^1 |" $TV)       # cycles after reset
 
 # 3. the whole text: clock lever at tick 20, resetn lever 14 clocks later, 123 rt after an edge
-#    (8 clocks of reset clear the lamps), then every cycle of the vectors. Two windows run on
-#    the interpreted engine, which applies vanilla's burnout rule: the reset and its release,
-#    and 100 cycles of the chip writing (vector cycle c is edge 15 + c - RSTV: the lever at
-#    14 P + 123 is taken in at edge 15). The run fails unless sim-world interpreted both
-#    windows and the checker finds a whole symbol computed and a lamp changing inside one.
+#    (8 clocks of reset clear the lamps), then every cycle of the vectors. Vanilla's burnout
+#    rule is applied to every torch turn-off of every tick, design and generator together. The
+#    run fails unless the measurement covered every tick (with WORK: both interpreted windows)
+#    and the checker finds a whole symbol computed and a lamp changing inside it.
 if [ "${LONG:-1}" != 0 ]; then
-  if [ -z "${WORK:-}" ]; then
-    WORK=$($PY -c "
-import json, sys
-r0, p, rst, nv = map(int, sys.argv[2:])
-b = json.load(open(sys.argv[1]))['qor'].get('burnout_window') or {}
-w = max(zip(b.get('hot_score', []), b.get('windows', [])), default=(0, [rst + nv // 2, rst + nv // 2 + 100]))[1]
-print(f'{r0 + (15 + w[0] - rst) * p}-{r0 + (15 + w[1] - rst) * p}')" $RUN/metrics.json $R0 $P $RSTV $NV)
-  fi
-  N=$((14 + 6 + NV))
+  N=$((14 + 6 + NV)); TICKS=$((R0 + N * P))
   rm -f $O/free.trace
-  sim $O/free.log --schem $O/pico_lm.schem --at $T0:run=1,$((R0 + 14 * P + 123)):resetn=1 \
-    --sample $((R0 - 1)):$P:$N,$R0:$P:$N --ticks $((R0 + N * P)) --interp 0-20000,$WORK \
-    --out $O/free.trace --run-dir $O/run_free
-  IR=$(sed -n 's/^sim-world: .* (\([0-9]*\) interpreted).*/\1/p' $O/free.log)
-  WANT=$((20000 + ${WORK#*-} - ${WORK%-*}))
-  [ "${IR:-0}" -ge $WANT ] || { echo "FAIL: ${IR:-0} rt interpreted, $WANT asked for (--interp 0-20000,$WORK)"; exit 1; }
+  LEVERS=(--at $T0:run=1,$((R0 + 14 * P + 123)):resetn=1 --sample $((R0 - 1)):$P:$N,$R0:$P:$N)
+  if [ -n "${WORK:-}" ]; then
+    sim $O/free.log --schem $O/pico_lm.schem "${LEVERS[@]}" --ticks $TICKS --interp 0-20000,$WORK \
+      --out $O/free.trace --run-dir $O/run_free
+    IR=$(sed -n 's/^sim-world: .* (\([0-9]*\) interpreted).*/\1/p' $O/free.log)
+    WANT=$((20000 + ${WORK#*-} - ${WORK%-*})); SEEN=0-20000,$WORK
+  else
+    sim $O/free.log --schem $O/pico_lm.schem "${LEVERS[@]}" --ticks $TICKS \
+      --out $O/free.trace --run-dir $O/run_free
+    IR=$(sed -n 's/^VAN.BURN.2 measured (redpiler turn-off log, \([0-9]*\) rt).*/\1/p' $O/free.log)
+    WANT=$TICKS; SEEN=0-$TICKS
+  fi
+  [ "${IR:-0}" -ge $WANT ] || { echo "FAIL: torch burnout measured over ${IR:-0} rt, $WANT wanted ($SEEN)"; exit 1; }
   $PY $HERE/lm_free_check.py $O/free.trace --period $P --rise0 $R0 --tv $TV --tok $TOK \
-    --ports $O/pico_lm.ports.json --work 0-20000,$WORK
+    --ports $O/pico_lm.ports.json --work $SEEN
 fi
 
 # 4. the reset lever at every phase of the clock: E releases, release i at phase i P / E, the
@@ -103,12 +104,14 @@ fi
 #    every release the chip has to start as the vectors do, for REL - 2 cycles at least.
 #    REL = 37 holds the first prompt symbol (cycle 32) and its glyph on the lamps (cycle 33),
 #    REL = 47 the second symbol too: 11 clocks more per release for two more instructions of
-#    the kinds the first symbol already needed.
+#    the kinds the first symbol already needed. REL = 150 holds the first symbol the engine
+#    writes (cycle 140).
 E=${EPISODES:-$P}; REL=${REL:-37}; RST=11
+PHL=(${PHASES:-}); [ ${#PHL[@]} -gt 0 ] && E=${#PHL[@]}
 if [ "$E" -gt 0 ]; then
   AT="$T0:run=1"
   for ((i = 0; i < E; i++)); do
-    r=$((R0 + (14 + (REL + RST) * i) * P + i * P / E))
+    r=$((R0 + (14 + (REL + RST) * i) * P + ${PHL[i]:-$((i * P / E))}))
     AT="$AT,$r:resetn=1,$((r + REL * P + (i * 131) % P)):resetn=0"
   done
   M=$((14 + (REL + RST) * E))
