@@ -206,7 +206,8 @@ list.
 start 1 x4, start 2 x1, ...): starts that differ in the weight as well as in the noise (section
 4.4). Default "1".
 
-Not with `place.macro_place: sa` (the macro annealer places one placement).
+Not with `place.macro_place: sa` or `pack` (the macro annealer and gpl's macro packing place one
+placement).
 
 ### 3.2 Warm restarts (`--restarts R`, `place.restarts`)
 

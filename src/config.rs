@@ -117,8 +117,10 @@ section!(
         seed: u32 = 1,
         /// gpl --timing-w (`flow`); the gpl default is 8 (docs/signoff.md)
         timing_weight: Option<f64> = None,
-        /// gpl macro placement with >= 2 tier macros: push (default) or sa
-        /// (legalize + anneal, docs/macro_placement.md); `flow`
+        /// gpl macro placement with >= 2 tier macros: push (default), sa (legalize +
+        /// anneal, docs/macro_placement.md) or pack (gpl packs the macros plane by plane
+        /// once it converges, pins them and keeps placing the cells; docs/routing_3d.md
+        /// section 5.9); `flow`
         macro_place: GplMacroPlace = GplMacroPlace::Push,
         /// gpl `--wall-w` (`flow`): weight of the macro-wall term, 0 = off. A macro body
         /// inside the stack (`macros.stack`) is a wall in its layer; with a weight, gpl
@@ -147,6 +149,12 @@ section!(
         target_util: f64 = 0.8,
         /// with >= 2 macros the die holds at least their padded footprints / macro_pack. AGNI_MACRO_PACK
         macro_pack: f64 = 0.5,
+        /// macros of one plane that overlap at their targets: slots (the largest first, a
+        /// macro that meets an earlier one moves to the nearest free slot; the die grows
+        /// where there is none), pack (every macro gives way a little under the placer's
+        /// arrangement, `placer::macro_pack`), or auto (pack above 1 layer; on 1 layer
+        /// slots, and pack where the slots find no room) (docs/routing_3d.md section 5.9)
+        macro_legal: MacroLegal = MacroLegal::Slots,
         /// scales the old die rule; overrides target_util. AGNI_DIE_SCALE
         die_scale: Option<f64> = None,
         /// AGNI_SPACING_X / AGNI_SPACING_Z (placer default spacing)
@@ -731,7 +739,8 @@ enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(MacroStack { Auto = "auto", Off = "off", All = "all" });
-enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
+enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa", Pack = "pack" });
+enum_kebab!(MacroLegal { Slots = "slots", Pack = "pack", Auto = "auto" });
 enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
 enum_kebab!(ClockPort { Row = "row", Mid = "mid" });
 enum_kebab!(PortClock { Pad = "pad", Tree = "tree" });
@@ -1069,8 +1078,11 @@ impl Config {
         if self.place.restarts > 16 {
             bail!("place.restarts = {}: 0 to 16", self.place.restarts);
         }
-        if (self.place.starts > 1 || self.place.restarts > 0) && self.place.macro_place == GplMacroPlace::Sa {
-            bail!("place.macro_place: sa places one placement: not with place.starts > 1 or place.restarts > 0");
+        if (self.place.starts > 1 || self.place.restarts > 0) && self.place.macro_place != GplMacroPlace::Push {
+            bail!(
+                "place.macro_place: {} places one placement: not with place.starts > 1 or place.restarts > 0",
+                self.place.macro_place.as_str()
+            );
         }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {

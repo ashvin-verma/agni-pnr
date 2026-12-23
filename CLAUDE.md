@@ -827,6 +827,11 @@ local search on the real objective; fix the macros and re-place the cells around
   Rust then never moves a macro on large designs. 0-1 macro and edge macros: old code path.
 - `--macro-hold-w` (off): clock-skew proxy in the SA cost. `place.macro_pack: f` (was `AGNI_MACRO_PACK=f`; Rust, default 0.5):
   multi-macro die floor = padded macro footprints / f.
+- `place.macro_legal` (2026-12-23, branch macro-pack, `docs/routing_3d.md` section 5.9): slots (default: one macro
+  at a time to the nearest free slot, the die grows where there is none) / pack (`src/placer/macro_pack.rs`: all
+  macros of a plane give way a little under the placer's arrangement) / auto (pack above 1 layer, on 1 layer only
+  where the slots fail; proposed as the default). gpl `--macro-place pack` (`place.macro_place: pack`, opt-in) does
+  the same inside gpl and then moves the cells.
 - Benchmark designs: `examples/rom/gen_rombank.py` -> `rombank16`, `rombank32` (16/32 ROMs, 3 shapes,
   lanes in a ring), `rombank32b` (macro-bound die). `GPL_ARGS` passes gpl flags through `flow.sh`;
   `tools/gpl/macro_metrics.py` tabulates runs.
