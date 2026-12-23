@@ -123,6 +123,14 @@ pub(crate) const TOKEN: i32 = 4;
 /// The array, the south periphery of every plane, the plane gates and the
 /// roof latches. `data[a]` bit g = word a, bit g.
 pub(crate) fn core(b: &mut Builder, geo: &Geo, data: &[u64]) {
+    planes(b, geo, data);
+    roof_latches(b, geo);
+}
+
+/// `core` without the roof: the array, the south periphery of every plane,
+/// the plane gates and the ladders (the top of group g's data ladder is the
+/// dust below `Geo::din(g)`).
+pub(crate) fn planes(b: &mut Builder, geo: &Geo, data: &[u64]) {
     assert_eq!(data.len() as i32, geo.words());
     assert!(geo.p >= 1 && geo.p <= 7, "wave ROM: 1..7 planes (ladder strength)");
     let (zh, zl) = (geo.zh, geo.zl());
@@ -181,8 +189,11 @@ pub(crate) fn core(b: &mut Builder, geo: &Geo, data: &[u64]) {
     }
     b.rep(X0 - 4, geo.f(0), zl, "west", 1);
     b.wn(X0 - 5, geo.f(0), zl, "launch_in");
+}
 
-    // roof: lock line (y 1) and one latch per group
+/// The roof of `core`: the lock line (y 1) and one latch per group.
+pub(crate) fn roof_latches(b: &mut Builder, geo: &Geo) {
+    let zh = geo.zh;
     b.wn(X0 - 1, 1, zh + 1, "lock0");
     let lock_tap = |b: &mut Builder, x: i32, net: &str| {
         b.wn(x, 1, zh + 2, net);
@@ -783,7 +794,8 @@ pub(crate) fn prove(spec: &WaveSpec, data: &[u64], backend: crate::sim::clocked:
         }
         eng.set_input("C", false)?;
         let fall = rise + high;
-        let next_rise = fall + (period - high);
+        // not always the same period: successive reads start at every phase of 3 rt
+        let next_rise = fall + (period - high) + k % 3;
         let mut v = read(&mut eng);
         let mut last = 0i32;
         for tt in (fall + 1)..(next_rise - t.setup.max(1) as u64) {

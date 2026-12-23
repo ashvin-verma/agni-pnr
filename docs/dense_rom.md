@@ -14,13 +14,14 @@ bit" is always bounding volume divided by stored bits, never placed blocks.
 
 ## 0. Bottom line
 
-**Status: design and generator written, proven only in the desk model. Nothing here has run in
-MCHPRS yet** (section 5 says why). Every figure below is [D] or [E] until it has.
+**Status: the wave ROM cell and the 64 kbit macro are proven in MCHPRS (interpreted engine and
+redpiler); the tape read path is proven as a prototype; the tape macro and its flow integration
+are in progress.** Section 5 has the measurements.
 
 - **The target is reachable with static, digital, palette-only storage.** The wave ROM cell
   stores 2 bits in 3 x 2 x 2 blocks, planes directly on each other: 6.0 blocks³ per bit in the
   array. With all periphery a 1024 x 64 macro in 4 planes is 197 x 12 x 273 = **9.85 blocks³
-  per bit**, 4096 x 64 is 9.28, against 57 for today's ROM. Seven planes per stack give about
+  per bit** [M], 4096 x 64 is 9.28 [D], against 57 for today's ROM. Seven planes per stack give about
   7.8-8.5 [E]. Below 6 there are only cells with several bits per block (a barrel read by a
   comparator, about 4.5), which are outside the vanilla palette and analog.
 - **How it works.** No word lines and no decoder: a pulse walks down a chain of cells, each
@@ -90,11 +91,11 @@ Volume per bit of the array cell with its plane pitch, then what the periphery a
 |---|---|---|---|---|---|---|---|
 | R1 today: repeater tap, wired-OR bit line | static word line, decoder | 48 (3 x 4 x 4) | 57 [U] | yes | yes | random; 265 rt for 4096 x 32 [C, `mem_rom.md`] | the baseline |
 | R1 planes stacked tighter | same | 48: the 4 levels are the cell (row, its support, bit line, its support); pitch 4 already has no gap | 57 | yes | yes | same | no gain. R1 cannot shrink in plan either: z pitch 3 lets a tap's hub power the next word line, x pitch 2 couples a stub to two bit lines [E] |
-| R2 torch ROM: active-low word line on a row of solids, a 1 = wall torch on the solid, bit line of dust under the torches | static word line | 16 (2 x 2 x 4) | about 19-20 [E] (same decoder as R1) | yes | yes | random, as R1 | prototype written (`dense_torch_rom`), not yet run (section 5). Not under 10 |
+| R2 torch ROM: active-low word line on a row of solids, a 1 = wall torch on the solid, bit line of dust under the torches | static word line | 16 (2 x 2 x 4) | about 19-20 [E] (same decoder as R1) | yes | yes | random, as R1 | every word exact in MCHPRS [M, section 5]. Not under 10 |
 | no-torch crossing arrays: repeater or solid pass-through, glass-diode matrix | static word line | 18-20 [E] | 21-24 [E] | yes | yes | random | no better than the torch cell: any cell where a word line crosses a bit line needs both lines, their supports and an isolating element, and bottoms out at 16-18 |
-| container read by a comparator (barrel, 16 levels = 4 bits; "barrel tape") | a token walks a chain; each cell puts its level on a comparator bus for 2 rt | 3.75 (15 per 4-bit cell) | about 4.5 [E] plus a 16-level converter per bus | yes | **no** (barrel block entities with items) | sequential, 4 rt per cell | prototype written (`dense_barrel_tape`), not yet run (section 5). Densest found, but outside `VAN.BLK.1`, analog at the bus, and every cell is a block entity |
+| container read by a comparator (barrel, 16 levels = 4 bits; "barrel tape") | a token walks a chain; each cell puts its level on a comparator bus for 2 rt | 3.75 (15 per 4-bit cell) | about 4.5 [E] plus a 16-level converter per bus | yes | **no** (barrel block entities with items) | sequential, 4 rt per cell | exact in MCHPRS [M, section 5]. Densest found, but outside `VAN.BLK.1`, analog at the bus, and every cell is a block entity |
 | composter read by a comparator (9 levels = 3 bits) | same | 5.0 | about 6 [E] | yes | no (composter) | sequential | no block entity, still outside the palette and analog |
-| **wave ROM** (section 4): the word line is a travelling pulse, the row address is a time | a token walks a chain of cells; a bus brings the bits back serially; the output latch opens for one slot | **6.0** (3 x 2 x 2 per 2 bits) | 9.85 at 1024 x 64 and 9.28 at 4096 x 64, 4 planes [D]; about 7.8-8.5 at 7 planes [E] | yes | yes | random by time: 3 rt per word of a plane | **the winner under the constraints** |
+| **wave ROM** (section 4): the word line is a travelling pulse, the row address is a time | a token walks a chain of cells; a bus brings the bits back serially; the output latch opens for one slot | **6.0** (3 x 2 x 2 per 2 bits) | **9.85** at 1024 x 64 [M]; 9.28 at 4096 x 64, 4 planes [D]; about 7.8-8.5 at 7 planes [E] | yes | yes | random by time: 3 rt per word of a plane | **the winner under the constraints** |
 | locked-repeater shift loop (the data moves; `ram_macro.md` section 8) | shift | 16 [E, theirs] | about 18 [E, theirs] | no: every bit moves on every clock, and the contents are block state | yes | sequential, a few rt | not for weights: section 7.3 |
 | repeater / comparator delay line | recirculating | 1-4 [C, `arch_review.md`] | | no: millions of events per tick at 1 Mbit | yes | sequential | ruled out: not static |
 
@@ -190,47 +191,83 @@ Access = fixed part + 3 rt x (words per plane) + 1 rt per group.
 
 ## 5. Measurements
 
-**Status of the MCHPRS runs.** The prototypes and the macro proof are tests (section 11).
-**At this commit none of them has run in MCHPRS.** The shared build queue (`tmp/heavy.sh`)
-had not reached the two jobs when this was written, so the code has not even been compiled,
-and this section has no [M] number. It will be updated when they have run.
+Everything in this section was run in MCHPRS through `cargo test` (section 11), on the
+interpreted engine and on redpiler unless a row says otherwise. Logs:
+`D:/agni-ops/dense-rom/test2.log` to `test4.log`.
 
-What stands in for them below is the desk model [D]: the block lists come from a Python port
-of the generator, and they are simulated under a Python port of MCHPRS's interpreted rules.
-That is an estimate of what MCHPRS will say, not a measurement. In the macro runs the address
-flops are levers switched at the flops' output times; the clock spine and the flops
-themselves are not modelled.
+**Cell, planes, ladders and latch** (`wave_core_slots`, `wave_core_latch`: 5 groups, 6 cells
+per chain, 3 planes; 6 data sets: random, ones, zeros, a lone 1, a lone 0, checkerboard) [M]:
 
-**Cell, planes, ladders and latch** (`core`: 5 groups, 6 cells per chain, 3 planes; 6 data
-sets: zeros, ones, two checkerboards, two random) [D]:
+| check | interpreted | redpiler |
+|---|---|---|
+| stream on every group's roof input, every plane selected in turn, every rt of the wave (5,040 samples) | 0 wrong | 0 wrong |
+| latch reads of every word of every plane, in order and scrambled, outputs checked every rt (432 reads) | 0 wrong | 0 wrong |
+| events left after a wave | none | none |
 
-| check | result |
-|---|---|
-| stream on every group's roof input, every plane selected in turn, every sample of every slot | 0 wrong |
-| latch reads of every word of every plane | 0 wrong of 432 |
-| the same with the order of equal-priority ticks and of component updates shuffled, 3 seeds | 0 wrong |
-| lock window moved by 1 rt either way (`LOCK_LEAD` 0 or 2 instead of 1) | 52 and 248 of 432 wrong |
+**The lock window** (`wave_core_window`, same core; wrong reads of 432 for every position
+and width; "lead" = rt from the start of the word's slot at the lock line's first dust, launches
+at every phase of a 5 rt cycle) [M]. Both engines give the same table:
 
-The last row is the margin statement: the window is exact to the redstone tick. Nothing in it
-is analog, and redstone delays are whole ticks, so the proof either holds for every read or
-fails at once; it is the same kind of timing the library flop relies on.
+| lock low for | lead -4 | -3 | -2 | -1 | 0 | 1 | 2 | 3 |
+|---|---|---|---|---|---|---|---|---|
+| 2 rt | 292 | 294 | 294 | 250 | 52 | **0** | 248 | 286 |
+| 3 rt | 294 | 294 | 250 | **0** | **0** | 248 | 292 | 292 |
+| 4 rt | 294 | 250 | **0** | **0** | 248 | 292 | 292 | 286 |
 
-**Macro through its pins** (`rom`, every word read once plus word 0 again; the 1024 x 64 shape
-three words only) [D]:
+Why the table looks like this. Symbols are 4 rt long in 3 rt slots, so at a latch a 1 between
+two 0s is high for 4 rt but a 0 between two 1s is low for only 2 rt. The latch takes the value
+its input had when it was unlocked, and a turn-off also needs the input still low one rt later;
+it must be locked again before the next symbol can reach its output. That leaves two instants
+at which the lock may close, whatever the width: 3 or 4 rt after the slot starts.
 
-| shape | planes | box | blocks³ per bit | placed blocks per bit | reads, wrong | last output change | access |
+- **2 rt, lead 1** (one position): unlocks in the second rt of the slot and locks as the next
+  symbol's first rt ends. In that last rt the latch's own turn-off and the next symbol's rise
+  fall in the same tick, and the read is right because a repeater that turns off ticks before
+  one that turns on (priority -2 before -1 [W, Tick; S]).
+- **3 rt, lead -1** (the earlier of two positions): unlocks as the slot starts and locks before
+  the next symbol arrives. Nothing it depends on happens in the same tick as something else;
+  the only rule used is that a locked repeater does not change. It still reads correctly if the
+  lock comes 1 rt late (lead 0, which is the 2 rt case again), not if it comes early.
+
+**In the game.** A lever or a clock edge can land on either game tick of a redstone tick.
+The launch and the lock pulse of a read both start from the same edge of C, and every element
+between them and the latch (repeater 1-4 rt, comparator 1 rt, torch 1 rt [W]) delays by a
+whole number of redstone ticks, so an edge on the other game tick moves both by the same game
+tick and the window does not move against the data. The only signals that cross from another
+source are the address pins, and they have a setup and hold of several rt against C with 4 rt
+of guard. MCHPRS has no half ticks, so this is an argument from the documented delays, not a
+measurement.
+
+**Macro through its pins** (`wave_rom_small`, `wave_rom_tier`, `wave_rom_256x64`,
+`wave_rom_1024x64`: address applied exactly `setup` before the rise of C and replaced by its
+complement `hold` after it; every word once in a scrambled order plus word 0 again; outputs
+must not move while C is high and must end on the stored word within the access) [M]:
+
+| shape | planes | box | blocks³ per bit | placed blocks per bit | engines | data sets | worst read / access with 4 rt guard |
 |---|---|---|---|---|---|---|---|
-| 8 x 3 | 1 | 37 x 6 x 50 | | | 9, 0 | 61 rt | 62 rt |
-| 32 x 4 | 2 | 54 x 8 x 69 | | | 33, 0 | 88 rt | 89 rt |
-| 64 x 5 | 4 | 62 x 12 x 78 | | | 65, 0 | 92 rt | 93 rt |
-| 1024 x 64 | 4 | 197 x 12 x 273 | **9.85** | 5.7 with random contents, 6.2 with all zeros (a 0 is two repeaters on two supports, a 1 a repeater and a solid) | 3, 0 (words 1023, 0, 677) | 901 rt | 902 rt |
+| 8 x 3 | 1 | 37 x 6 x 50 | | | both | 5 | 61 / 66 rt |
+| 32 x 4 | 2 | 54 x 8 x 69 | | | both | 5 | 88 / 93 rt |
+| 64 x 5 | 4 | 62 x 12 x 78 | | | both | 5 | 92 / 97 rt |
+| 32 x 4, roof 8 below the pins | 2 | 54 x 14 x 91 | | | redpiler | 1 | 91 / 96 rt |
+| 256 x 64 | 4 | 197 x 12 x 119 | 17.17 | 6.09 | redpiler | 1 | 301 / 306 rt |
+| **1024 x 64** | 4 | 197 x 12 x 273 | **9.85** | 5.70 | redpiler | 1 | 901 / 906 rt |
 
-In every read the pulse reached the band at the time the generator computed, and the lock
-fell at `t_open + 3 x word`. The tiny shapes are far from 10 blocks³ per bit because their
-roof logic is larger than their array (section 6).
+Setup 4, hold 7-14, clock high at least 18-25 rt (static timing of the address section, as for
+the classic ROM). The 1024 x 64 proof is 1,025 reads and took 242.5 s. `wave_rom_trace` checks
+that the pulse reaches the band and the lock line falls at the rt the generator computed. The
+tiny shapes are far from 10 blocks³ per bit because their roof logic is larger than their
+array (section 6).
 
-**Boxes of other shapes** (generator port, no simulation; a box is geometry, so these hold as
-soon as the generator compiles) [D]:
+**Core alone** (`wave_core_volume`: planes, ladders, plane gates, latches; no address
+section) [M]: 64 groups x 128 cells x 4 planes: 197 x 11 x 261, 8.63 per bit, 5.59 placed; 64 x
+64 x 7 planes: 197 x 17 x 133, 7.77 per bit, 5.66 placed.
+
+**The desk model agrees.** A Python port of the generator simulated under a port of MCHPRS's
+interpreted rules [D] gave the same worst reads (61, 88, 92, 901) and the same window table
+before any of this ran. Its figures are used below only where MCHPRS has no counter: events.
+
+**Boxes of other shapes** (generator port, no simulation; the three shapes that were also
+built in MCHPRS have exactly these boxes) [D]:
 
 | shape | planes | box | blocks³ per bit | access |
 |---|---|---|---|---|
@@ -255,10 +292,20 @@ section. The 64 kbit target shape is the 1024 x 64 row.
 570,941 and 584,847 for words 1023, 0 and 677. No tick was pending after any read: the store
 is static between reads.
 
-**Torch ROM and barrel tape.** Both prototypes exist as tests (`dense_torch_rom`: 2 planes at
-pitch 4, 6 words of 5 bits, every engine; `dense_barrel_tape`: 2 planes at pitch 2, 16 cells
-per bus with all 16 levels, 2 rt per cell). They were not desk-modelled, so their rows in
-section 3 are paper figures until the tests run.
+**Torch ROM** (`dense_torch_rom`: 2 planes at pitch 4, 6 words of 5 bits) [M]: every word
+exact on the interpreted engine, redpiler and optimised redpiler; select to sense 2 rt; array
+cell 2 x 2 x 4 = 16 blocks³ per bit.
+
+**Barrel tape** (`dense_barrel_tape`: 2 planes at pitch 2, 2 lanes of 8 cells, all 16 levels)
+[M]: 320 bus samples exact on both engines, cell k on the bus end during [5 + 4k, 7 + 4k) rt;
+array cell 5 x 3 x 2 per 2 cells = 15 blocks³ per 4-bit cell.
+
+**Tape read path** (`wave_tape_small`, `wave_tape_32`; section 7.2) [M]: 3 lanes x 8 bits x 3 planes and 4 lanes x 32 bits x 4 planes, 6 data sets, every plane read three
+times: 162 and 288 lane reads, 0 wrong on both engines, no events left afterwards. The last
+latch settles 38 and 111 rt after the launch: 3 rt per bit of the word plus 14-15. Lock pulse
+of 3 rt: right at the computed time and 1 rt later, wrong 1 rt earlier or 2 rt later (192-240
+of 288 reads wrong); 2 rt: one position; 4 rt: two. The stack of 4 lanes is 17 x 9 x 36 for
+512 bits.
 
 ## 6. What the limit is, and why
 
@@ -309,7 +356,7 @@ replaces the row decoder of a crossing array, which is not where the volume is.
 | fixed, exact latency | 1 clock | 1 clock | 1 clock, which is then at least the access | K clocks, exact | 1 clock for 32-bit words (about 140 rt), 1 or 2 for 64-bit words (about 240 rt) [E] | fixed |
 | must not set the period | sets it: 265 rt for 4096 x 32 [C] | as R1 | **sets it**: about 900 rt for 1024 words | does not, with K x 263 rt >= access (K = 4 for 1024-word banks) | does not for 32-bit words; tight for 64 | does not |
 | depth 1,953-3,906 words per lane | yes | yes | yes, at 3,300 rt access for 4096 words [D] | 4 banks x 1024 | 448 words per stack of 7 planes x 64 groups; 9 stacks per lane | any |
-| blocks³ per bit with periphery | 57 [U] | about 19-20 [E] | 9.85 (1024 words), 9.28 (4096 words) [D] | the same banks | about 8.7 (64-bit words) to 9.5 (32-bit) [E] | about 4.5 [E] |
+| blocks³ per bit with periphery | 57 [U] | about 19-20 [E] | 9.85 (1024 words) [M], 9.28 (4096 words) [D] | the same banks | about 8.7 (64-bit words) to 9.5 (32-bit) [E] | about 4.5 [E] |
 | diode toggles per token, 2 Mbit [E] | of the order of 0.1 G (thousands per read, not counted) | as R1 | as T1 | **17-20 G** (0.55-0.63M per read [D] x 31,250 reads) | about 1.0-1.3 G (every group of the page's plane fires); about 0.02 G with a launch gate per group | not counted |
 | static, digital, palette | yes | yes | yes | yes | yes | static; analog bus; barrels are outside `VAN.BLK.1` |
 | token embedding (random access, 16-64 kbit) | yes (today) | yes | yes: 1024 x 64 is the shape proven here | n/a | yes, with a group decoder instead of a ring | no |
@@ -401,9 +448,10 @@ per token, and it grows with the square of the store:
 
 - MCHPRS. The datapath alone needs 3,906 x 263 rt per token at 2 Mbit, 18-68 s at the 15k-57k
   rt/s recorded for today's designs [C, `arch_review.md`]. The one-loop store adds 10M repeater
-  changes per clock. What redpiler pays per change is not measured here (the 1024 x 64 proof
-  will give a rate: about 0.6 G toggles in its run time). At an assumed 50-100 ns per change
-  the store alone is 0.5-1 s per clock and 33-65 min per token [E].
+  changes per clock. The 1024 x 64 proof gives a rate: about 0.59 G changes in 242.5 s, 2.4M per
+  second on redpiler when the world is stepped 1 rt at a time and the outputs are read every rt
+  [M; an upper bound on the cost of a change]. At that rate the one-loop store is about 4 s per
+  clock and 4.5 hours per token, T1 about 2 hours, T2 seconds [E from M].
   Either way the store, not the datapath, sets the simulation time, by one to two orders of
   magnitude, and it gets worse with the square of the size. T1 has the same problem at half
   the count; that is why section 9 does not recommend it either.
@@ -470,7 +518,7 @@ no ROM can replace it there.
 ## 8. The box for 0.5M, 1M and 5M ternary weights
 
 2 bits per weight. Wave ROM at the density of the 1024 x 64 macro (9.85 blocks³
-per bit [D], 4 planes, 197 x 12 x 273 per macro); "7 planes" is the same footprint at 18 levels
+per bit [M], 4 planes, 197 x 12 x 273 per macro); "7 planes" is the same footprint at 18 levels
 [E]. R1 at 57 [U]. Barrel tape at 4.5 [E].
 
 | weights | bits | R1 today | wave ROM, 4 planes | wave ROM, 7 planes [E] | barrel tape [E] |
@@ -496,7 +544,7 @@ to organise it for the weight stream is a choice between flow work and redstone 
 
 | | option | blocks³ per bit | what it needs | cost and risk |
 |---|---|---|---|---|
-| A | **Wave ROM as built**, opt-in drop-in for today's ROM (`macros.rom_wave`) | 9.85 at 1024 x 64 [D] | nothing more | slow and event-heavy as a random-access ROM: about 900 rt and 0.6M toggles per read at 1024 x 64. Fine for a ROM read rarely (the embedding), wrong for one read every clock |
+| A | **Wave ROM as built**, opt-in drop-in for today's ROM (`macros.rom_wave`) | 9.85 at 1024 x 64 [M] | nothing more | slow and event-heavy as a random-access ROM: about 900 rt and 0.6M toggles per read at 1024 x 64. Fine for a ROM read rarely (the embedding), wrong for one read every clock |
 | B | **T1 tape**: K banks of A per lane | as A | launch enable pin, output mux, multi-clock access in STA and the models | flow work only, but 17-20 G toggles per token at 2 Mbit [E]: the store would dominate simulation time |
 | C | **T2 tape**: a word along time, same planes, new roof | about 8.7-9.5 [E] | group select, exit line, capture row, stack merge; a new macro kind with rewind and advance | redstone and generator work of about the size of this macro; one clock, no band, 15 times fewer events than B, 1,000 times fewer with a group launch gate |
 | D | **Barrel tape** | about 4.5 [E] | barrels with items in the exporter and in `VANILLA_PALETTE`, a 16-level converter per bus, analog margins | block entities by the million, analog; a different kind of machine |
