@@ -161,11 +161,11 @@ Variants of the wave idea that were set aside, with the reason:
   level, 2 per plane: **at most 7 planes per stack**.
 - On the roof, per group: the ladder top, a data repeater locked by a lock repeater, the
   output wire. The **lock line** runs along x with the same 1 rt per group as the launch line,
-  so every group sees its own slot. It is normally high and goes low for 2 rt. The data
-  repeater is then open during the last rt of the slot and the first rt of the next: it
-  decides on the slot's bit while nothing moves, and if the next symbol rises in its second
-  rt, its own turn-off tick runs first (priority again). No read depends on the order of
-  equal-priority ticks.
+  so every group sees its own slot. It is normally high and goes low for 3 rt, from 1 rt
+  before the word's slot reaches the latch until the slot's last rt. The data repeater is
+  unlocked as the slot starts and locked again before the next symbol can reach it, so nothing
+  the latch depends on happens in the same tick as its lock (section 5 has the measured window
+  and the 2 rt alternative). No read depends on the order of equal-priority ticks.
 
 ### 4.3 The macro (`wave::rom`): same pins as the classic ROM
 
@@ -181,7 +181,7 @@ reused unchanged. Roof logic, over the array:
 - **Strobe path, the address-to-time converter:** a band of binary-weighted delay stages.
   Stage k passes the pulse either straight on or through a chain 3 x 2^k rt longer, chosen by
   address bit k through two subtract comparators. After the last stage an edge detector and
-  a torch make the 2 rt low pulse of the lock line. Launch and strobe are trimmed against
+  a torch make the 3 rt low pulse of the lock line. Launch and strobe are trimmed against
   each other by construction, so the lock opens in slot w for word w.
 - **Plane decode** (2 or 4 planes): a decoder row per plane, as in the classic ROM, down the
   west strip to the plane's gate.
@@ -224,10 +224,17 @@ at which the lock may close, whatever the width: 3 or 4 rt after the slot starts
   symbol's first rt ends. In that last rt the latch's own turn-off and the next symbol's rise
   fall in the same tick, and the read is right because a repeater that turns off ticks before
   one that turns on (priority -2 before -1 [W, Tick; S]).
-- **3 rt, lead -1** (the earlier of two positions): unlocks as the slot starts and locks before
-  the next symbol arrives. Nothing it depends on happens in the same tick as something else;
-  the only rule used is that a locked repeater does not change. It still reads correctly if the
-  lock comes 1 rt late (lead 0, which is the 2 rt case again), not if it comes early.
+- **3 rt, lead -1** (the earlier of two positions; **the built default**, `LOCK_LOW` and
+  `LOCK_LEAD` in `wave.rs`): unlocks as the slot starts and locks before the next symbol
+  arrives. Nothing at the latch happens in the same tick as something else; the only rule used
+  is that a locked repeater does not change. It still reads correctly if the lock comes 1 rt
+  late (lead 0, which is the 2 rt case again), not if it comes early.
+
+The 2 rt pulse was the first built version (commit d68ff69: every proof below also passed
+with it, 1 rt faster); it is kept only as this measured comparison. The same map from the desk
+model [D], with the ticks of equal priority run in a shuffled order (2 seeds), is identical;
+with the priorities ignored altogether no position works, because the bus itself relies on
+them (section 4.1).
 
 **In the game.** A lever or a clock edge can land on either game tick of a redstone tick.
 The launch and the lock pulse of a read both start from the same edge of C, and every element
@@ -245,31 +252,32 @@ must not move while C is high and must end on the stored word within the access)
 
 | shape | planes | box | blocks³ per bit | placed blocks per bit | engines | data sets | worst read / access with 4 rt guard |
 |---|---|---|---|---|---|---|---|
-| 8 x 3 | 1 | 37 x 6 x 50 | | | both | 5 | 61 / 66 rt |
-| 32 x 4 | 2 | 54 x 8 x 69 | | | both | 5 | 88 / 93 rt |
-| 64 x 5 | 4 | 62 x 12 x 78 | | | both | 5 | 92 / 97 rt |
-| 32 x 4, roof 8 below the pins | 2 | 54 x 14 x 91 | | | redpiler | 1 | 91 / 96 rt |
+| 8 x 3 | 1 | 37 x 6 x 50 | | | both | 5 | 60 / 64 rt |
+| 32 x 4 | 2 | 54 x 8 x 67 | | | both | 5 | 88 / 92 rt |
+| 64 x 5 | 4 | 62 x 12 x 77 | | | both | 5 | 90 / 94 rt |
+| 32 x 4, roof 8 below the pins | 2 | 54 x 14 x 89 | | | redpiler | 1 | 91 / 95 rt |
 | 256 x 64 | 4 | 197 x 12 x 119 | 17.17 | 6.09 | redpiler | 1 | 301 / 306 rt |
-| **1024 x 64** | 4 | 197 x 12 x 273 | **9.85** | 5.70 | redpiler | 1 | 901 / 906 rt |
+| **1024 x 64** | 4 | 197 x 12 x 273 | **9.85** | 5.70 | redpiler | 1 | 902 / 906 rt |
 
 Setup 4, hold 7-14, clock high at least 18-25 rt (static timing of the address section, as for
-the classic ROM). The 1024 x 64 proof is 1,025 reads and took 242.5 s. `wave_rom_trace` checks
-that the pulse reaches the band and the lock line falls at the rt the generator computed. The
-tiny shapes are far from 10 blocks³ per bit because their roof logic is larger than their
-array (section 6).
+the classic ROM). Successive reads start at every phase of 3 rt. The 1024 x 64 proof is 1,025
+reads and took 267 s. `wave_rom_trace` checks that the pulse reaches the band and the lock
+line falls at the rt the generator computed. The tiny shapes are far from 10 blocks³ per bit
+because their roof logic is larger than their array (section 6).
 
 **Core alone** (`wave_core_volume`: planes, ladders, plane gates, latches; no address
 section) [M]: 64 groups x 128 cells x 4 planes: 197 x 11 x 261, 8.63 per bit, 5.59 placed; 64 x
 64 x 7 planes: 197 x 17 x 133, 7.77 per bit, 5.66 placed.
 
 **The desk model agrees.** A Python port of the generator simulated under a port of MCHPRS's
-interpreted rules [D] gave the same worst reads (61, 88, 92, 901) and the same window table
-before any of this ran. Its figures are used below only where MCHPRS has no counter: events.
+interpreted rules [D] gave the same worst reads and the same window table before any of this
+ran (with the 2 rt pulse: 61, 88, 92 and 901 rt in both). Its figures are used below only
+where MCHPRS has no counter: events.
 
 **Boxes of other shapes** (generator port, no simulation; the three shapes that were also
 built in MCHPRS have exactly these boxes) [D]:
 
-| shape | planes | box | blocks³ per bit | access |
+| shape | planes | box | blocks³ per bit | access, without the 4 rt guard |
 |---|---|---|---|---|
 | 4096 x 64 | 4 | 197 x 12 x 1029 | 9.28 | 3,304 rt |
 | 2048 x 64 | 4 | | 9.32 | 1,702 rt |
@@ -406,7 +414,7 @@ from the paper design, for whoever builds it [E]:
 - Capture row: pitch 4 columns per latch, so 64 latches need 256 columns (86 groups) and 32
   latches need 128. The data line gives 1 rt per latch, the lock line 4 rt per latch at y 2
   (dust, delay-2 repeater, dust, delay-2 repeater), so that the outputs leave under it.
-- The lock pulse is a 2 rt low on a line that is normally high. It only survives repeaters
+- A 2 rt low pulse on a line that is normally high only survives repeaters
   of delay 1, or of delay 2 whose input is dust: a delay-3 or delay-4 repeater swallows it, and
   so does a delay-2 repeater fed directly by another repeater (that one's ticks run first)
   [S, `repeater.rs`]. The built lock line uses delay 1 with dust between.

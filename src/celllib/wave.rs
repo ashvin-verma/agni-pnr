@@ -38,10 +38,12 @@
 //!
 //! Roof (y = 0, the pin level): per group a data repeater locked by a lock
 //! repeater; the lock line (y = 1, row ZH+1, normally high, the same 1 rt
-//! per group as the launch line) goes low for 2 rt so that the data
-//! repeater is open during the last rt of the slot and the first of the
-//! next: it decides on the slot's bit while nothing moves, and if the next
-//! symbol rises in its second rt, its own tick (turning off) runs first.
+//! per group as the launch line) goes low for 3 rt (`LOCK_LOW`), so that
+//! the data repeater is unlocked as the word's slot starts and locked
+//! again before the next symbol can reach it. Nothing the latch depends on
+//! changes in the same tick as its lock; the window is measured in
+//! `wave_core_window` (a 2 rt pulse one position later also reads every
+//! word, by the tick priority of a repeater that turns off).
 
 use super::mem::Builder;
 use super::Pos3;
@@ -113,10 +115,12 @@ const GLASS: &str = "minecraft:glass";
 /// Slot timing, in rt after the launch ladder's base dust rises: word `w`
 /// of the selected plane is on group g's roof input during
 /// `[SLOT0 + g + 3 w, +4)` (its slot is the first 3 rt), and the lock
-/// line's first dust must be low during `[SLOT0 + LOCK_LEAD + 3 w, +2)`
+/// line's first dust must be low during `[SLOT0 + LOCK_LEAD + 3 w, +LOCK_LOW)`
 /// (the line adds the same g).
 pub(crate) const SLOT0: i32 = 10;
-pub(crate) const LOCK_LEAD: i32 = 1;
+pub(crate) const LOCK_LEAD: i32 = -1;
+/// rt the lock line stays low
+pub(crate) const LOCK_LOW: i32 = 3;
 /// length of the launch pulse (the token)
 pub(crate) const TOKEN: i32 = 4;
 
@@ -238,7 +242,7 @@ pub(crate) fn roof_latches(b: &mut Builder, geo: &Geo) {
 //     The direct one is blocked by address bit k (repeater into its side),
 //     the delayed one by NOT bit k (a torch over the dust at its side); the
 //     delayed path is 3 * 2^k rt longer. Both end in a repeater into the
-//     next stage's row. After the last stage an edge detector makes a 2 rt
+//     next stage's row. After the last stage an edge detector makes a 3 rt
 //     pulse and a torch inverts it onto the lock line;
 //   * plane decode (2 or 4 planes): one row per plane at y 2, the wired OR
 //     of the plane-bit literals that mismatch it, down the west strip (x 4)
@@ -246,7 +250,7 @@ pub(crate) fn roof_latches(b: &mut Builder, geo: &Geo) {
 // The band's word delay is 3 rt per word, so the lock opens for slot w.
 
 /// Bumped whenever the geometry changes (timing cache key).
-pub const GEOMETRY_VERSION: u32 = 1;
+pub const GEOMETRY_VERSION: u32 = 2;
 const ZF: i32 = 5;
 /// band column (direct path; the delayed path is at XB + 2)
 const XB: i32 = 10;
@@ -577,7 +581,7 @@ fn layout(spec: &WaveSpec, data: &[u64], tw: i32, pad: i32) -> Layout {
         assert_eq!(chain.iter().sum::<u32>() as i32, dd + 3 * (1 << k));
         t_m += 1 + dd;
     }
-    // raw strobe -> pad -> 2 rt pulse -> inverted onto the lock feed
+    // raw strobe -> pad -> `LOCK_LOW` rt pulse -> inverted onto the lock feed
     for x in XB..=(XB + 2) {
         b.wn(x, 0, zm, "m");
     }
@@ -591,7 +595,7 @@ fn layout(spec: &WaveSpec, data: &[u64], tw: i32, pad: i32) -> Layout {
     for (x, z) in [(XB, ze), (XB - 1, ze), (XB - 2, ze), (XB - 2, ze + 1)] {
         b.wn(x, 0, z, me);
     }
-    b.rep(XB - 1, 0, ze + 1, "west", 2);
+    b.rep(XB - 1, 0, ze + 1, "west", LOCK_LOW as u32);
     b.cmp(XB, 0, ze + 1, "north");
     b.wn(XB, 0, ze + 2, "e2");
     b.solid(XB, 0, ze + 3);
@@ -703,7 +707,8 @@ pub(crate) fn rom(spec: &WaveSpec, data: &[u64]) -> (super::CellDef, super::rom:
     let def = super::CellDef { name: String::new(), width, height, depth, delay_ticks: 0, ports, blocks };
     let meta = super::rom::RomMeta { words: 1usize << ab, bits: bits as usize, data: data.to_vec(), flop_c, flop_q, flop_d };
     // the lock line falls t_open + 3 w after C falls at the pin, 1 rt
-    // later per group, and a latch has its new value 3 rt after that
+    // later per group, and a latch has its new value 3 rt after that (a
+    // 0 after a 1: unlocked, the input falls 1 rt later, then its delay)
     let access = t_open + 3 * (2 * geo.n - 1) + (bits - 1) + 3;
     (def, meta, WaveInfo { geo, access, t_x1, t_open, x1 })
 }

@@ -182,7 +182,7 @@ fn wave_core_slots() {
 }
 
 /// The roof latches: every word of every plane is read by pulling the lock
-/// line low for 2 rt, `LOCK_LEAD` rt into its slot; the outputs must hold
+/// line low for `LOCK_LOW` rt, `LOCK_LEAD` rt from the start of its slot; the outputs must hold
 /// the previous word until then and the new word afterwards (checked every
 /// rt).
 #[test]
@@ -220,7 +220,7 @@ fn wave_core_latch() {
                     if t == open {
                         rig.eng.set_input("LK", false).unwrap();
                     }
-                    if t == open + 2 {
+                    if t == open + LOCK_LOW as u64 {
                         rig.eng.set_input("LK", true).unwrap();
                     }
                     rig.eng.advance_to(t + 1).unwrap();
@@ -318,7 +318,7 @@ fn window_map(geo: Geo, backend: Backend, combos: &[(i32, i32)], sets: &[(&'stat
 }
 
 /// The lock window, measured: every position from 4 rt early to 3 rt late
-/// and widths of 2 to 4 rt. The built window (2 rt at `LOCK_LEAD`) must
+/// and widths of 2 to 4 rt. The built window (`LOCK_LOW` rt at `LOCK_LEAD`) must
 /// read every word; the line printed is the margin statement of
 /// docs/dense_rom.md.
 #[test]
@@ -333,7 +333,7 @@ fn wave_core_window() {
         }
         let ok: Vec<(i32, i32)> = combos.iter().zip(&bad).filter(|(_, b)| **b == 0).map(|(c, _)| *c).collect();
         println!("WAVE|window|{:?}|windows (width, lead) with no wrong read: {:?}", backend, ok);
-        assert!(ok.contains(&(2, LOCK_LEAD)), "the built lock window fails on {:?}", backend);
+        assert!(ok.contains(&(LOCK_LOW, LOCK_LEAD)), "the built lock window fails on {:?}", backend);
     }
 }
 
@@ -353,7 +353,8 @@ fn wave_core_window_large() {
             "WAVE|window|{:?}|{} groups x {} rows x {} planes|(width,lead):wrong of {} reads|{}|seconds={:.1}",
             backend, geo.g, geo.n, geo.p, reads, line.join(" "), t0.elapsed().as_secs_f64()
         );
-        assert_eq!(bad[1], 0, "the built lock window fails on {:?}", backend);
+        let built = combos.iter().position(|c| *c == (LOCK_LOW, LOCK_LEAD)).unwrap();
+        assert_eq!(bad[built], 0, "the built lock window fails on {:?}", backend);
     }
 }
 
