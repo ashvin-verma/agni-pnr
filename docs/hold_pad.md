@@ -183,7 +183,7 @@ The route is bit-identical (`route_hash`). Every row has the full bar on both si
 nets, 0 HARD, 0 router violations, 0 hold violations, at-speed state and ports clean, lockstep
 clean, CHECK PASS, 0 burnouts, LVS PASS. Periods are the sign-off period (raw STA x 1.10) in rt.
 `after` = the default placement of that seed; `before` and `k8` are placements of the
-`place.starts` study.
+`place.starts` study; `tpu` = the saved runs of docs/tpu.md.
 
 | design | placement | period off -> on | change | high off -> on (floor) | reg2reg off -> on | same route | full bar | repeaters slowed (rt added) | burnout repair rounds off / on |
 |---|---|---|---|---|---|---|---|---|---|
@@ -202,12 +202,14 @@ clean, CHECK PASS, 0 burnouts, LVS PASS. Periods are the sign-off period (raw ST
 | pico_tdma8n_rf | after s1 | 547 -> 492 | -10.1% | 104 -> 54 (54) | 393 -> 393 | yes | yes | 236 (653) | 0 / 0 |
 | pico_tdma8n_rf | after s2 | 500 -> 475 | -5.0% | 77 -> 54 (54) | 377 -> 377 | yes | yes | 32 (86) | 0 / 0 |
 | pico_tdma8n_rf | after s3 | 565 -> 532 | -5.8% | 84 -> 54 (54) | 429 -> 429 | yes | yes | 272 (727) | 0 / 0 |
+| tpu16 | tpu s1 | 263 -> 244 | -7.2% | 72 -> 54 (54) | 167 -> 167 | yes | yes | 51 (128) | 0 / 0 |
+| tpu16 | tpu s2 | 259 -> 245 | -5.4% | 67 -> 54 (54) | 168 -> 168 | yes | yes | 52 (121) | 0 / 0 |
 | SERV | k8 s3 | 346 -> 293 | -15.3% | 70 -> 22 (5) | 244 -> 244 | yes | yes | 720 (1880) | 0 / 0 |
 | picorv32+macro | k8 s1 | 419 -> 386 | -7.9% | 84 -> 54 (54) | 289 -> 289 | yes | yes | 243 (676) | 0 / 0 |
 | SHA-256 | before s2 | 488 -> 450 | -7.8% | 47 -> 13 (5) | 396 -> 396 | yes | yes | 895 (2300) | 1 / 1 (2 filters) |
 
-18 placements, mean period 443 -> 408 rt (-8.0%), 0 slower. The 15 default placements
-alone: 448 -> 414 rt (-7.7%), from -15.5% to -1.6%.
+20 placements, mean period 425 -> 391 rt (-7.9%), 0 slower. The 17 default placements
+alone: 426 -> 394 rt (-7.6%), from -15.5% to -1.6%.
 
 The pass itself takes 0.9-3.8 s. reg2reg is the same before and after in every run but
 one: SHA-256 `after s1` measures one torch burnout with the pass on (none without it), and the
@@ -270,7 +272,7 @@ designs); it is too slow for the annealer's inner loop.
 
 1. **Default.** `signoff.hold_pad` is off. Turning it on changes the period of every large
    design (down) and the block states of a few hundred repeaters, never the route. It needs the
-   user's approval; the wider paired run is section 3.1 (18 placements, none slower).
+   user's approval; the wider paired run is section 3.1 (20 placements, none slower).
 2. **Delay that belongs to one pin** (section 3.2). A repeater slowed on a shared trunk cannot
    serve a net whose pins see the clock up to 170 rt apart. Candidates: new repeaters on the
    pin's own branch (`burn_repair` already turns a dust block into a repeater where the
