@@ -1,4 +1,4 @@
-# Hold padding on the data wires (`signoff.hold_pad`) â€” status: opt-in (2026-12-17)
+# Hold padding on the data wires (`signoff.hold_pad`) — status: opt-in (2026-12-23)
 
 `signoff.hold_pad: true` slows the repeaters of data wires after routing so that the clock high
 time comes down to its floor. Code: `src/sim/pad.rs` (`pad_wires`, called from `do_pnr` in
@@ -127,29 +127,94 @@ and both bounds are reached. Unit tests of the assignment and of one pass on a s
 `tools/hold/fuzz.py` checks it on random graphs (400 graphs: the plan's high is the measured high, and
 none of the four setup terms grows).
 
+### 2.2 A slowed repeater must be at rest
+
+Both bounds of section 2.1 are measured from rest. A repeater schedules one tick when its input
+changes and ignores further changes until that tick fires; the tick then reads the input as it
+is at that moment. So a repeater at delay D that still has a tick pending from the last glitch
+of the cycle before does not delay the next cycle's first edge by D: the stretched glitch and
+the new edge merge, and the old value never shows at its output.
+
+Measured in the MCHPRS engine by `prim_tests::slowed_chain_not_at_rest`, on ten chains of one to
+four repeaters at delays 1-4. A 1 rt glitch falls at L and the new edge arrives `gap` rt later.
+By the model the old value is settled from L + sum + max - 1 on and the new one shows no earlier
+than L + gap + sum: a window of gap - max + 1 rt in which a capture pin may sample.
+
+* **Dust between the repeaters, as on every routed wire:** the old value is missing for the gaps
+  max to 2 max - 2, that is in windows of up to max - 1 rt (3 rt at delay 4, 2 at 3, 1 at 2).
+* **Repeaters back to back:** a repeater that feeds a slowest one directly ticks before it
+  within an rt, and the old value is also missing at gap 2 max - 1: windows of up to max rt.
+  Routes have no such pair (on SERV `after s2`, 0 of 56,911 repeaters feed another one
+  directly).
+* Over 400 random glitch trains per chain, every window wider than max rt holds the old value
+  throughout and the new edge shows `sum` rt after it; the last answer is never later than
+  sum + max - 1 rt after the last input change, whatever the gap.
+
+What keeps a repeater at rest is a capture pin behind it. Let the pin have S rt of hold slack on
+the path through the repeater and its setup met. The data of the cycle before settles at the pin
+by (capture edge - setup), so at the repeater's output by that less the delay from there to the
+pin. The new data reaches the repeater's input no earlier than (capture edge + hold + S), less
+the same delay, less D. The model's window at the repeater is therefore at least
+S + setup + hold = S + 1 rt wide (setup 2, hold -1; macro and pulsed-latch pins have wider
+windows), and with S >= D it is wider than any window in which the old value can be missing.
+
+The rule, in `hold::analyze`: every capture pin needs as much hold slack as the largest delay of
+a slowed repeater (hold padding or a glitch filter) anywhere upstream of it, through the gates
+(`HoldPair::rest`). A pair with less is a hold violation, and the planned clock high time and
+input delay cover it (`HoldReport::high_for`, `apply_for`). Unit test:
+`hold::tests::a_pin_behind_a_slowed_repeater_needs_its_delay_as_slack` (each of the 55 data
+repeaters of a routed counter4 slowed in turn).
+
+* At the default margin of 16 rt the rule never binds for falling-launch flops: every pair is
+  planned to 16 rt of slack and no repeater is slower than 4.
+* It binds when `signoff.period.hold_margin_rt` is set below 4, when `high_rt` is given by hand,
+  and for rising-launch pairs behind a glitch filter, where the slack is whatever the route
+  left. Glitch filters have had this exposure since before the padding pass.
+* `pad_wires` does nothing at a margin below 4.
+* The rule is per pin, so it is on the safe side for a pin whose shortest path goes around the
+  slowed repeater, and by 1 rt on routed wires (max - 1 would do there).
+
 ## 3. Results
 
 ### 3.1 Paired runs (same placement, same route, full sign-off in MCHPRS)
 
-Saved placements of the `place.starts` study, routed again with `signoff.hold_pad: true`. The
-route is bit-identical to the saved run (`route_hash`). Every row has the full bar: 0 failed nets,
-0 HARD, 0 router violations, 0 hold violations, at-speed state and ports clean, lockstep clean,
-CHECK PASS, 0 burnouts, LVS PASS. Periods are the sign-off period (raw STA x 1.10) in rt.
+Saved placements routed again with `signoff.hold_pad: true`; the run without it is the saved one.
+The route is bit-identical (`route_hash`). Every row has the full bar on both sides: 0 failed
+nets, 0 HARD, 0 router violations, 0 hold violations, at-speed state and ports clean, lockstep
+clean, CHECK PASS, 0 burnouts, LVS PASS. Periods are the sign-off period (raw STA x 1.10) in rt.
+`after` = the default placement of that seed; `before` and `k8` are placements of the
+`place.starts` study; `tpu` = the saved runs of docs/tpu.md.
 
-| design | placement | period before | period with the pass | change | clock high | floor | reg2reg | repeaters slowed | capture pins still short | wall s, before / with |
-|---|---|---|---|---|---|---|---|---|---|---|
-| SERV | k8 s3 | 346 | **293** | -15.3% | 70 -> 22 | 5 | 244 | 720 (+1880 rt) | 921 | 831 / 855 |
-| SERV | after s1 | 315 | **310** | -1.6% | 41 -> 36 | 5 | 245 | 7 (+11 rt) | 1784 | 1177 / 1050 |
-| picorv32+macro | k8 s1 | 419 | **386** | -7.9% | 84 -> 54 | 54 | 289 | 243 (+676 rt) | 0 | 607 / 622 |
-| pico_soc_rf | after s1 | 384 | **361** | -6.0% | 89 -> 68 | 54 | 260 | 60 (+161 rt) | 37 | 634 / 610 |
-| SHA-256 | before s2 | 488 | **450** | -7.8% | 47 -> 13 | 5 | 396 | 895 (+2300 rt) | 692 | 4284 / 3793 |
-| pico_tdma8n_rf | after s2 | 500 | **475** | -5.0% | 77 -> 54 | 54 | 377 | 32 (+86 rt) | 0 | 3765 / 3130 |
+| design | placement | period off -> on | change | high off -> on (floor) | reg2reg off -> on | same route | full bar | repeaters slowed (rt added) | burnout repair rounds off / on |
+|---|---|---|---|---|---|---|---|---|---|
+| SERV | after s1 | 315 -> 310 | -1.6% | 41 -> 36 (5) | 245 -> 245 | yes | yes | 7 (11) | 0 / 0 |
+| SERV | after s2 | 403 -> 369 | -8.4% | 68 -> 37 (5) | 298 -> 298 | yes | yes | 260 (683) | 0 / 0 |
+| SERV | after s3 | 336 -> 284 | -15.5% | 63 -> 16 (5) | 242 -> 242 | yes | yes | 574 (1505) | 0 / 0 |
+| picorv32+macro | after s1 | 405 -> 398 | -1.7% | 61 -> 54 (54) | 307 -> 307 | yes | yes | 29 (67) | 0 / 0 |
+| picorv32+macro | after s2 | 431 -> 405 | -6.0% | 77 -> 54 (54) | 314 -> 314 | yes | yes | 103 (273) | 0 / 0 |
+| picorv32+macro | after s3 | 403 -> 389 | -3.5% | 67 -> 54 (54) | 299 -> 299 | yes | yes | 58 (146) | 0 / 0 |
+| pico_soc_rf | after s1 | 384 -> 361 | -6.0% | 89 -> 68 (54) | 260 -> 260 | yes | yes | 60 (161) | 0 / 0 |
+| pico_soc_rf | after s2 | 349 -> 336 | -3.7% | 66 -> 54 (54) | 251 -> 251 | yes | yes | 9 (23) | 0 / 0 |
+| pico_soc_rf | after s3 | 347 -> 333 | -4.0% | 67 -> 54 (54) | 248 -> 248 | yes | yes | 30 (75) | 0 / 0 |
+| SHA-256 | after s1 | 602 -> 517 | -14.1% | 91 -> 8 (5) | 456 -> 462 | yes | yes | 6949 (19622) | 0 / 1 (1 filters) |
+| SHA-256 | after s2 | 581 -> 512 | -11.9% | 78 -> 15 (5) | 450 -> 450 | yes | yes | 2298 (6315) | 0 / 0 |
+| SHA-256 | after s3 | 559 -> 498 | -10.9% | 68 -> 12 (5) | 440 -> 440 | yes | yes | 3610 (9973) | 0 / 0 |
+| pico_tdma8n_rf | after s1 | 547 -> 492 | -10.1% | 104 -> 54 (54) | 393 -> 393 | yes | yes | 236 (653) | 0 / 0 |
+| pico_tdma8n_rf | after s2 | 500 -> 475 | -5.0% | 77 -> 54 (54) | 377 -> 377 | yes | yes | 32 (86) | 0 / 0 |
+| pico_tdma8n_rf | after s3 | 565 -> 532 | -5.8% | 84 -> 54 (54) | 429 -> 429 | yes | yes | 272 (727) | 0 / 0 |
+| tpu16 | tpu s1 | 263 -> 244 | -7.2% | 72 -> 54 (54) | 167 -> 167 | yes | yes | 51 (128) | 0 / 0 |
+| tpu16 | tpu s2 | 259 -> 245 | -5.4% | 67 -> 54 (54) | 168 -> 168 | yes | yes | 52 (121) | 0 / 0 |
+| SERV | k8 s3 | 346 -> 293 | -15.3% | 70 -> 22 (5) | 244 -> 244 | yes | yes | 720 (1880) | 0 / 0 |
+| picorv32+macro | k8 s1 | 419 -> 386 | -7.9% | 84 -> 54 (54) | 289 -> 289 | yes | yes | 243 (676) | 0 / 0 |
+| SHA-256 | before s2 | 488 -> 450 | -7.8% | 47 -> 13 (5) | 396 -> 396 | yes | yes | 895 (2300) | 1 / 1 (2 filters) |
 
-6 placements, mean period 409 -> 379 rt (-7.2%).
+20 placements, mean period 425 -> 391 rt (-7.9%), 0 slower. The 17 default placements
+alone: 426 -> 394 rt (-7.6%), from -15.5% to -1.6%.
 
-The pass itself takes 0.9-3.8 s. reg2reg, in2reg, clk2out and in2out are the same before and
-after in every run. The SHA-256 placement needs one burn-repair round (two glitch filters) with
-the pass as without it, and the period after the repair is the same 450 rt.
+The pass itself takes 0.9-3.8 s. reg2reg is the same before and after in every run but
+one: SHA-256 `after s1` measures one torch burnout with the pass on (none without it), and the
+glitch filter of the burn repair takes reg2reg from 456 to 462 rt. SHA-256 `before s2` needs one
+repair round with the pass as without it. Elsewhere the most is 6 turn-offs in 30 rt (vanilla burns at 8).
 
 Regression with the pass off (the default): `cargo test --release` 197 passed (192 + the five
 new tests); the suite routes identically (`farm farm/suite.yaml`, 7 of 7); the saved p11
@@ -207,7 +272,7 @@ designs); it is too slow for the annealer's inner loop.
 
 1. **Default.** `signoff.hold_pad` is off. Turning it on changes the period of every large
    design (down) and the block states of a few hundred repeaters, never the route. It needs the
-   user's approval, and a wider paired run first (section 3.1 is six placements).
+   user's approval; the wider paired run is section 3.1 (20 placements, none slower).
 2. **Delay that belongs to one pin** (section 3.2). A repeater slowed on a shared trunk cannot
    serve a net whose pins see the clock up to 170 rt apart. Candidates: new repeaters on the
    pin's own branch (`burn_repair` already turns a dust block into a repeater where the

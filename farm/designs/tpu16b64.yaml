@@ -1,0 +1,15 @@
+# tpu16 with a batch of 64 (docs/ram_macro.md, docs/tpu.md): the 16x16 TPU with 64-row unified
+# buffer and accumulators in RAM macros (2 with one read port, 4 with two: 10 macros of 64x32),
+# the MNIST classifier on 64 test images from reset; only clk and resetn are driven.
+# Netlist and vectors from `sh examples/tpu/run.sh tpu16b64`.
+design:
+  top: tpu16b64
+  netlist: examples/tpu/tpu16b64_synth.json
+synthesis:
+  memories:
+    ram: macro
+place:
+  layers: 4
+test:
+  kind: vectors
+  vectors: examples/tpu/tpu16b64.tv

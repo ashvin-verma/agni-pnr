@@ -7,7 +7,7 @@ use crate::celllib::{BlockPlacement, CellLibrary, Pos3};
 use crate::drc::{Blk, DCell, Layout, KEY_NONE, O_ROUTED, O_SUPPORT};
 use crate::export::{ExportOpts, Placed, PortsSidecar};
 use crate::netlist::Netlist;
-use crate::placer::{place, place_with_pads, PinnedPad, Placement, PORT_ROW_Z};
+use crate::placer::{place, place_with_pads, place_with_pads_clear, PinnedPad, Placement, PORT_ROW_Z};
 use crate::router::RoutingResult;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -111,10 +111,38 @@ fn pad_rules() {
     assert!(err(&[("a[0]", 40, far), ("a[1]", 41, far)]).contains("too close"));
     assert!(err(&[("a[0]", 40, far), ("a[1]", 40, far - 4)]).contains("too close"));
     assert!(err(&[("a[0]", 40, far), ("ones_a[0]", 41, far - 2)]).contains("too close"));
-    assert!(try_pads(&[("a[0]", 40, far), ("a[1]", 42, far), ("a[2]", 40, far - 5), ("ones_a[0]", 41, far - 3)]).is_ok());
+    assert!(try_pads(&[("a[0]", 40, far), ("a[1]", 42, far), ("a[2]", 40, far - 5)]).is_ok());
+    assert!(try_pads(&[("a[0]", 40, far), ("a[1]", 42, far), ("ones_a[0]", 41, far - 4)]).is_ok());
     // a pad left on the port row keeps its lane as well (the first row pad is at x 0)
     assert!(err(&[("ones_a[0]", 1, PORT_ROW_Z - 2)]).contains("port-row pad"));
     assert!(try_pads(&[("ones_a[0]", 2, PORT_ROW_Z - 2)]).is_ok());
+
+    // every pad must be reachable: a wire keeps one block away from the pads of other nets.
+    // Nothing touches here, but the output pad between the three lanes has no free block
+    // next to it
+    assert!(err(&[("a[0]", 40, far), ("a[1]", 42, far), ("a[2]", 40, far - 5), ("ones_a[0]", 41, far - 3)])
+        .contains("cannot be reached"));
+    // pads of other nets two blocks away on every side, or on every diagonal
+    let ring = [("ones_a[0]", 40, far), ("ones_b[0]", 42, far), ("ones_c[0]", 38, far), ("ones_d[0]", 40, far - 2), ("ones_e[0]", 40, far + 2)];
+    let e = err(&ring);
+    assert!(e.contains("'ones_a[0]'") && e.contains("cannot be reached"), "{e}");
+    assert!(try_pads(&ring[..4]).is_ok(), "open on one side");
+    assert!(err(&[("ones_a[0]", 40, far), ("ones_b[0]", 41, far - 1), ("ones_c[0]", 39, far - 1), ("ones_d[0]", 41, far + 1), ("ones_e[0]", 39, far + 1)])
+        .contains("cannot be reached"));
+    // the calc demo's pad field passes
+    let calc: BTreeMap<String, [i32; 2]> =
+        serde_json::from_str(&std::fs::read_to_string("examples/demo/calc.pads.json").unwrap()).unwrap();
+    let calc: BTreeMap<String, (i32, i32)> = calc.into_iter().map(|(k, v)| (k, (v[0], v[1]))).collect();
+    assert_eq!(place_with_pads(&nl, &lib, &Default::default(), &calc).unwrap().pinned.len(), 47);
+
+    // the open sky of an output pad (place.pad_clearance) ends north of the cell rows (z 0)
+    let clear = |list: &[(&str, i32, i32)], r: i32| place_with_pads_clear(&nl, &lib, &Default::default(), &pads(list), r);
+    assert!(clear(&[("ones_a[0]", 42, -5)], 4).is_ok());
+    assert!(clear(&[("ones_a[0]", 42, -6)], 5).is_ok());
+    let e = format!("{:#}", clear(&[("ones_a[0]", 42, -5)], 5).err().expect("must be refused"));
+    assert!(e.contains("reaches the cell rows") && e.contains("z <= -6"), "{e}");
+    // a lever keeps only its own column open
+    assert!(clear(&[("a[0]", 42, -5)], 16).is_ok());
 }
 
 /// One digit, placed, routed and exported with lamps.
@@ -126,6 +154,23 @@ struct Digit {
     /// settled vanilla schematic (its `.ports.json` next to it)
     schem: std::path::PathBuf,
     sidecar: PortsSidecar,
+}
+
+/// Export with `opts`, settle to the vanilla schematic, read its sidecar back.
+fn export_settled(
+    tag: &str,
+    nl: &Netlist,
+    lib: &CellLibrary,
+    pl: &Placement,
+    rt: &RoutingResult,
+    opts: ExportOpts,
+) -> (std::path::PathBuf, PortsSidecar) {
+    let schem = std::env::temp_dir().join(format!("agni_pads_{tag}_{}.schem", std::process::id()));
+    let raw = schem.with_extension("raw.schem");
+    crate::export::export_schem_with(&raw, nl, lib, pl, rt, opts).unwrap();
+    crate::sim::mc::settle_to_vanilla(&raw, &schem, 20_000).unwrap();
+    let sidecar = serde_json::from_str(&std::fs::read_to_string(schem.with_extension("ports.json")).unwrap()).unwrap();
+    (schem, sidecar)
 }
 
 fn built() -> &'static Digit {
@@ -328,7 +373,7 @@ fn digit_lvs_and_faults() {
 fn digit_in_mchprs() {
     let b = built();
     let mut sim = crate::sim::mc::McSim::load_unprimed(&b.schem).unwrap();
-    assert_eq!(sim.lamps.len(), 11);
+    assert_eq!(sim.lamps.at.len(), 11);
     // examples/sevenseg.v: digit -> gfedcba
     let table: [u8; 16] = [
         0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110, 0b1101101, 0b1111101, 0b0000111, 0b1111111, 0b1101111,
@@ -361,7 +406,7 @@ fn digit_in_mchprs() {
     assert_eq!(sim.burn.burnouts, 0);
 
     // a lamp that disagrees with its pad fails the vector
-    let (name, &pos) = sim.lamps.iter().find(|(n, _)| n.starts_with("seg")).unwrap();
+    let (name, &pos) = sim.lamps.at.iter().find(|(n, _)| n.starts_with("seg")).unwrap();
     let name = name.clone();
     let was = matches!(sim.world.get_block(pos), mchprs_blocks::blocks::Block::RedstoneLamp { lit: true });
     use mchprs_world::World as _;
@@ -369,6 +414,249 @@ fn digit_in_mchprs() {
     let wrong = sim.lamp_mismatches();
     assert_eq!(wrong.len(), 1);
     assert_eq!(wrong[0].0, name);
+}
+
+/// Inputs and expected outputs of sevenseg for digit `d` (examples/sevenseg.v: gfedcba).
+fn digit_vector(d: usize) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
+    let table: [u8; 16] = [
+        0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110, 0b1101101, 0b1111101, 0b0000111, 0b1111111, 0b1101111,
+        0b1110111, 0b1111100, 0b0111001, 0b1011110, 0b1111001, 0b1110001,
+    ];
+    (
+        (0..4).map(|i| (format!("d[{i}]"), d >> i & 1 == 1)).collect(),
+        (0..7).map(|i| (format!("seg[{i}]"), table[d] >> i & 1 == 1)).collect(),
+    )
+}
+
+/// A vector read before the world has settled (the settle budget ran out): a
+/// lamp goes dark 2 rt after its pad, so a lit lamp over a pad that has just
+/// gone dark is right. It must not fail the vector; a lamp that is wrong for
+/// longer still does.
+#[test]
+fn lamps_when_the_settle_budget_runs_out() {
+    use crate::sim::mc::{has_pending, McSim};
+    let b = built();
+    let run = |sim: &mut McSim, d: usize, budget: u32| {
+        let (ins, outs) = digit_vector(d);
+        let ins: Vec<(&str, bool)> = ins.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        let outs: Vec<(&str, bool)> = outs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
+        sim.run_test_vector(&ins, &outs, None, budget).unwrap()
+    };
+    // the window exists: going from 8 to 1, lamps are lit over dark pads for a while
+    let mut sim = McSim::load_unprimed(&b.schem).unwrap();
+    assert!(run(&mut sim, 8, 128).0);
+    for i in 0..4 {
+        sim.set_input(&format!("d[{i}]"), i == 0).unwrap();
+    }
+    let mut late = 0;
+    for _ in 0..128 {
+        late += sim.lamp_mismatches().iter().filter(|m| !m.1 && m.2).count();
+        if !has_pending(&sim.world) {
+            break;
+        }
+        sim.tick();
+    }
+    assert!(late > 0, "no lamp was ever lit over a dark pad");
+    assert!(sim.lamp_mismatches().is_empty(), "settled");
+
+    // whatever the budget, no lamp is reported wrong
+    let (mut unsettled, mut unjudged, mut checks) = (0, 0, 0);
+    for budget in 1..=48u32 {
+        let mut sim = McSim::load_unprimed(&b.schem).unwrap();
+        for d in [8usize, 1, 8, 1, 0] {
+            let (_, res) = run(&mut sim, d, budget);
+            assert!(!res.iter().any(|r| r.0.starts_with("lamp(")), "budget {budget}, digit {d}: {res:?}");
+        }
+        assert_eq!(sim.lamps.wrong_n, 0, "budget {budget}: {:?}", sim.lamps.wrong);
+        assert_eq!(sim.lamps.samples, 5);
+        assert_eq!(sim.lamps.checks + sim.lamps.unjudged, 5 * 11);
+        unsettled += sim.lamps.unsettled;
+        unjudged += sim.lamps.unjudged;
+        checks += sim.lamps.checks;
+    }
+    assert!(unsettled > 0 && unjudged > 0 && checks > unjudged, "{unsettled} {unjudged} {checks}");
+
+    // a lamp that stays lit over a dark pad is still caught with a short budget
+    let mut sim = McSim::load_unprimed(&b.schem).unwrap();
+    run(&mut sim, 1, 128);
+    let pos = sim.lamps.at["seg[0]"];
+    use mchprs_world::World as _;
+    sim.world.set_block(pos, mchprs_blocks::blocks::Block::RedstoneLamp { lit: true });
+    let (pass, res) = run(&mut sim, 4, 2);
+    assert!(!pass && res.iter().any(|r| r.0 == "lamp(seg[0])"), "{res:?}");
+}
+
+/// y = !a, a two-bit output tied to 1 and an output tied to 0.
+const CONSTS: &str = r#"{"modules":{"k":{"ports":{
+ "a":{"direction":"input","bits":[2]},
+ "y":{"direction":"output","bits":[3]},
+ "hi":{"direction":"output","bits":["1","1"]},
+ "lo":{"direction":"output","bits":["0"]}},
+ "cells":{"g":{"type":"$_NOT_","port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[3]}}},
+ "netnames":{}}}}"#;
+
+/// A constant output named in `place.pads`. Read with `place.pads` set, the
+/// netlist gives it a driven net (tie cells), so it has a pad and a lamp that
+/// shows its value. Read without, it has no pad: the sidecar lists it by value
+/// (it used to be in neither list, and sign-off failed), and with the lamp key
+/// on a constant 1 is refused instead of silently showing nothing.
+#[test]
+fn pinned_constant_outputs() {
+    use crate::sim::mc::McSim;
+    let plain = crate::netlist::parse_yosys_json(CONSTS).unwrap();
+    assert_eq!(plain.cells.len(), 1);
+    let field = pads(&[("hi[0]", 8, -14), ("hi[1]", 9, -14), ("lo", 14, -14), ("y", 20, -14)]);
+    let expect = [("hi[0]", true), ("hi[1]", true), ("lo", false)];
+
+    // with tie cells
+    let mut nl = plain.clone();
+    assert!(crate::netlist::tie_constant_pads(&mut nl.clone(), &pads(&[("y", 20, -14)])).is_empty(), "no constant is pinned");
+    assert_eq!(crate::netlist::tie_constant_pads(&mut nl, &field), ["hi[0]", "hi[1]", "lo"]);
+    assert_eq!(nl.cells.len(), 3);
+    assert!(crate::sim::clocked::const_output_bits(&nl).is_empty());
+    let lib = CellLibrary::for_netlist(&nl);
+    let pl = place_with_pads(&nl, &lib, &Default::default(), &field).unwrap();
+    assert_eq!(pl.pinned.len(), 4);
+    let rt = crate::router::route(&nl, &lib, &pl, &Default::default()).unwrap();
+    assert_eq!(rt.stats.failed_nets, 0);
+    let opts = crate::drc::Opts::default();
+    let rep = crate::drc::check(&Layout::from_flow_with(&nl, &lib, &pl, &rt, &opts, LAMPS), &opts);
+    assert_eq!(rep.hard(), 0, "{}", rep.summary());
+    let (schem, sidecar) = export_settled("const", &nl, &lib, &pl, &rt, LAMPS);
+    assert!(sidecar.const_outputs.is_empty());
+    assert_eq!(sidecar.outputs.len(), 4);
+    assert_eq!(sidecar.lamps.len(), 5);
+    let lvs = crate::lvs::Opts { lamps: LAMPS, ..Default::default() };
+    let rep = crate::lvs::check(&nl, &lib, &crate::lvs::World::read(&schem).unwrap(), &sidecar, &lvs);
+    assert!(rep.pass(), "{}", rep.summary());
+    let mut sim = McSim::load_unprimed(&schem).unwrap();
+    for a in [false, true, false] {
+        let mut want = vec![("y", !a)];
+        want.extend(expect);
+        let (pass, res) = sim.run_test_vector(&[("a", a)], &want, None, 128).unwrap();
+        assert!(pass, "a={a}: {res:?}");
+        let lit: BTreeMap<String, bool> = sim.lamp_states().into_iter().map(|s| (s.0, s.2)).collect();
+        assert!(lit["hi[0]"] && lit["hi[1]"] && !lit["lo"], "a={a}: {lit:?}");
+        assert_eq!((lit["y"], lit["a"]), (!a, a));
+    }
+    assert_eq!((sim.lamps.samples, sim.lamps.wrong_n, sim.lamps.checks), (3, 0, 15));
+
+    // without: no pad, listed by value
+    let lib = CellLibrary::for_netlist(&plain);
+    let pl = place_with_pads(&plain, &lib, &Default::default(), &field).unwrap();
+    assert_eq!(pl.pinned.len(), 1);
+    assert!(expect.iter().all(|(n, _)| !pl.port_positions.contains_key(*n)));
+    let rt = crate::router::route(&plain, &lib, &pl, &Default::default()).unwrap();
+    assert_eq!(rt.stats.failed_nets, 0);
+    let (schem, sidecar) = export_settled("const_plain", &plain, &lib, &pl, &rt, ExportOpts::default());
+    assert_eq!(sidecar.outputs.len(), 1);
+    assert_eq!(sidecar.const_outputs.len(), 3);
+    assert!(expect.iter().all(|(n, v)| sidecar.const_outputs[*n] == *v));
+    let rep = crate::lvs::check(&plain, &lib, &crate::lvs::World::read(&schem).unwrap(), &sidecar, &Default::default());
+    assert!(rep.pass(), "{}", rep.summary());
+    let mut sim = McSim::load_unprimed(&schem).unwrap();
+    let mut want = vec![("y", false)];
+    want.extend(expect);
+    let (pass, res) = sim.run_test_vector(&[("a", true)], &want, None, 128).unwrap();
+    assert!(pass, "{res:?}");
+    // lamp key on: a constant 1 without a pad would have to show lit
+    let raw = std::env::temp_dir().join(format!("agni_pads_const_refused_{}.schem", std::process::id()));
+    let e = crate::export::export_schem_with(&raw, &plain, &lib, &pl, &rt, LAMPS).err().expect("a constant 1 without a lamp");
+    assert!(format!("{e:#}").contains("constant 1"), "{e:#}");
+    // a constant 0 without a pad shows nothing, which is right
+    let mut zero = plain.clone();
+    for port in zero.ports.iter_mut().filter(|p| p.name == "hi") {
+        port.net_ids = vec![crate::netlist::CONST0_NET; 2];
+    }
+    crate::export::export_schem_with(&raw, &zero, &lib, &pl, &rt, LAMPS).unwrap();
+}
+
+/// With a lamp key on, a pad that got no lamp is an export error, and LVS
+/// (told the keys) wants every covered pad listed with a lamp.
+#[test]
+fn missing_lamp_is_an_error() {
+    let b = built();
+    let pad = b.pl.port_positions["seg[0]"];
+    let mut rt = b.rt.clone();
+    for w in &mut rt.wires {
+        w.path.retain(|p| *p != pad);
+    }
+    let raw = std::env::temp_dir().join(format!("agni_pads_nolamp_{}.schem", std::process::id()));
+    let e = crate::export::export_schem_with(&raw, &b.nl, &b.lib, &b.pl, &rt, LAMPS).err().expect("a pad without its lamp");
+    let e = format!("{e:#}");
+    assert!(e.contains("1 of 11 pads got no lamp") && e.contains("seg[0]"), "{e}");
+    // an unrouted layout is not signed off anyway: there it is a warning
+    rt.stats.failed_nets = 1;
+    crate::export::export_schem_with(&raw, &b.nl, &b.lib, &b.pl, &rt, LAMPS).unwrap();
+
+    let world = crate::lvs::World::read(&b.schem).unwrap();
+    let opts = crate::lvs::Opts { lamps: LAMPS, ..Default::default() };
+    assert!(crate::lvs::check(&b.nl, &b.lib, &world, &b.sidecar, &opts).pass());
+    // seg[0]'s lamp turned back into stone and taken off the list: clean without the keys
+    let mut w = crate::lvs::World { blocks: world.blocks.clone(), palette: world.palette.clone() };
+    let l = b.sidecar.lamps["seg[0]"];
+    w.set(Pos3::new(l[0], l[1], l[2]), "minecraft:stone");
+    let mut s: PortsSidecar = serde_json::from_str(&serde_json::to_string(&b.sidecar).unwrap()).unwrap();
+    s.lamps.remove("seg[0]");
+    assert!(crate::lvs::check(&b.nl, &b.lib, &w, &s, &Default::default()).pass());
+    let rep = crate::lvs::check(&b.nl, &b.lib, &w, &s, &opts);
+    assert_eq!(rep.count("LVS.PORT"), 1, "{}", rep.summary());
+    assert!(!rep.pass());
+}
+
+/// Clocked sign-off reads the lamps too: at every output sample of the clocked
+/// engine (`Engine::advance_to_sample`), on both MCHPRS engines.
+#[test]
+fn clocked_lamps() {
+    use crate::sim::clocked::{Backend, Engine};
+    use crate::sim::mc::McSim;
+    let nl = netlist("examples/counter4_synth.json");
+    let tb = crate::sim::parse_test_vectors(std::path::Path::new("examples/counter4.tv")).unwrap();
+    let lib = CellLibrary::for_netlist(&nl);
+    let pl = place(&nl, &lib, &Default::default()).unwrap();
+    let rt = crate::router::route(&nl, &lib, &pl, &Default::default()).unwrap();
+    assert_eq!(rt.stats.failed_nets, 0);
+    let (schem, sidecar) = export_settled("counter", &nl, &lib, &pl, &rt, LAMPS);
+    assert_eq!(sidecar.lamps.len(), 6, "clk, rst, q[3:0]");
+    // inputs 5 rt after the edge, outputs sampled 1 rt before the next (the CPU harness's frame)
+    let st = crate::sim::clocked::sta(&nl, &lib, &pl, &rt, Some("clk"));
+    let p = (st.suggested_cpu_period(5) as u64 + 4).max(60);
+    let cycles = 2 * tb.vectors.len() as u64;
+    let run = |mut e: Engine| {
+        e.set_clock("clk", p as u32, (p / 2) as u32, p);
+        for k in 0..cycles {
+            let tv = &tb.vectors[k as usize % tb.vectors.len()];
+            e.advance_to(k * p + 5).unwrap();
+            for (n, v) in &tv.inputs {
+                e.set_input(n, *v).unwrap();
+            }
+            e.advance_to_sample((k + 1) * p - 1).unwrap();
+            // a harness may ask for the same instant again: judged once
+            e.advance_to_sample((k + 1) * p - 1).unwrap();
+        }
+        e
+    };
+    for (name, backend) in [("interp", Backend::Interp), ("redpiler", Backend::Redpiler)] {
+        let e = run(Engine::new(McSim::load_unprimed(&schem).unwrap(), backend).unwrap());
+        let l = &e.mc.lamps;
+        assert_eq!(l.samples, cycles, "{name}");
+        assert_eq!(l.wrong_n, 0, "{name}: {:?}", l.wrong);
+        assert_eq!(l.checks + l.unjudged, 6 * cycles, "{name}");
+        assert!(l.checks > 5 * cycles, "{name}: {} judged, {} not", l.checks, l.unjudged);
+        assert_eq!(l.seen["q[0]"], (true, true), "{name}: q[0] counts");
+        assert!(l.line("output samples").unwrap().starts_with("pad lamps: 6 lamps, 0 wrong states"), "{name}");
+    }
+    // a lamp that does not follow its pad: lit over q[3], which stays 0 for eight cycles
+    for (name, backend) in [("interp", Backend::Interp), ("redpiler", Backend::Redpiler)] {
+        let mut mc = McSim::load_unprimed(&schem).unwrap();
+        let pos = mc.lamps.at["q[3]"];
+        use mchprs_world::World as _;
+        mc.world.set_block(pos, mchprs_blocks::blocks::Block::RedstoneLamp { lit: true });
+        let e = run(Engine::new(mc, backend).unwrap());
+        let l = &e.mc.lamps;
+        assert!(l.wrong_n > 0, "{name}");
+        assert_eq!((l.wrong[0].1.as_str(), l.wrong[0].2, l.wrong[0].3), ("q[3]", false, true), "{name}: {:?}", l.wrong);
+    }
 }
 
 /// What a redstone lamp does in MCHPRS (the fork the sign-off runs): docs/pads.md

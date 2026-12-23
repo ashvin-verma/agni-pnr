@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{bail, Result};
 
@@ -6,6 +6,7 @@ use crate::celllib::{CellDef, CellLibrary, Pos3};
 use crate::netlist::{CellId, Netlist};
 
 mod import;
+pub mod macro_pack;
 pub use import::{export_problem, place_from_init};
 
 const MIN_CELL_SPACING: i32 = 2;
@@ -167,11 +168,22 @@ fn row_port_bits(netlist: &Netlist, pads: &BTreeMap<String, (i32, i32)>) -> i64 
 ///   touch, or one would stand in the other's lane. Pads of one net (several
 ///   output ports on one signal) may touch;
 /// - with stacked layers, the open sky of a pinned pad does not reach the lane
-///   of a port-row pad of an upper layer.
+///   of a port-row pad of an upper layer;
+/// - the open sky of a pinned output pad (`clearance`: `place.pad_clearance`)
+///   ends north of the first cell row (z + clearance < 0);
+/// - every pad can be reached: a wire keeps one block away from what the pads
+///   of other nets reserve, so a pad (with the pads of its net that touch it)
+///   needs a block next to it that is free of them, and a second one behind
+///   that (the room to step down below pad level).
+///
+/// A constant output bit reaches this function only when the netlist was not
+/// read with `place.pads` set (`netlist::tie_constant_pads` gives a pinned
+/// constant a driven net): it has no pad, which is logged.
 fn pin_pads(
     netlist: &Netlist,
     pads: &BTreeMap<String, (i32, i32)>,
     ports: &mut HashMap<String, Pos3>,
+    clearance: i32,
 ) -> Result<HashMap<String, PinnedPad>> {
     let mut pinned = HashMap::new();
     if pads.is_empty() {
@@ -251,7 +263,10 @@ fn pin_pads(
     for (name, &(x, z)) in pads {
         let (net, input) = bit_of[name];
         if is_const(net) {
-            log::warn!("place.pads: '{}' is a constant output: it has no pad (and no lamp)", name);
+            log::warn!(
+                "place.pads: '{}' is a constant output of a netlist read without place.pads: it has no pad (and no lamp)",
+                name
+            );
             continue;
         }
         all.push(Pad { name: name.clone(), x, z, net, pinned: true, lane: input });
@@ -283,9 +298,73 @@ fn pin_pads(
             }
         }
     }
-    let r = crate::config::get().place.pad_clearance.max(0);
+    // every pad can be reached
+    {
+        let same = |i: usize, j: usize| i == j || (all[i].net.is_some() && all[i].net == all[j].net);
+        let mut owners: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for (i, a) in all.iter().enumerate() {
+            for c in a.cells() {
+                owners.entry(c).or_default().push(i);
+            }
+        }
+        const N4: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        // a block the net of pad i may use: not reserved, not next to a block another net reserved
+        let open = |c: (i32, i32), i: usize| {
+            !owners.contains_key(&c)
+                && N4.iter().all(|d| {
+                    owners.get(&(c.0 + d.0, c.1 + d.1)).map_or(true, |o| o.iter().all(|&j| same(i, j)))
+                })
+        };
+        let mut grouped = vec![false; all.len()];
+        for i in 0..all.len() {
+            if grouped[i] {
+                continue;
+            }
+            // pad i and the pads of its net whose reservations touch, one after the other
+            grouped[i] = true;
+            let mut group = 1usize;
+            let mut cells = all[i].cells();
+            let mut k = 0;
+            while k < cells.len() {
+                let c = cells[k];
+                k += 1;
+                for d in N4 {
+                    let Some(o) = owners.get(&(c.0 + d.0, c.1 + d.1)) else { continue };
+                    for &j in o {
+                        if !grouped[j] && same(i, j) {
+                            grouped[j] = true;
+                            group += 1;
+                            cells.extend(all[j].cells());
+                        }
+                    }
+                }
+            }
+            let reach = cells.iter().any(|c| {
+                N4.iter().any(|d| {
+                    let c0 = (c.0 + d.0, c.1 + d.1);
+                    open(c0, i) && N4.iter().any(|e| open((c0.0 + e.0, c0.1 + e.1), i))
+                })
+            });
+            if !reach {
+                bail!(
+                    "place.pads: {}{} cannot be reached: a wire keeps one block away from the pads of other nets, and no block next to it is free of them with a second free block behind it. Leave three free blocks between it and the pads of other nets on one side",
+                    all[i].what(),
+                    if group > 1 { format!(" (with the {} pads of its net that touch it)", group - 1) } else { String::new() }
+                );
+            }
+        }
+    }
+    let r = clearance.max(0);
     for pin in all.iter().filter(|a| a.pinned) {
         let r = if pin.lane { 0 } else { r };
+        if pin.z + r >= 0 {
+            bail!(
+                "place.pads: {}: its open sky (place.pad_clearance {}) reaches the cell rows, which start at z 0: put it at z <= {} or lower place.pad_clearance",
+                pin.what(),
+                r,
+                -1 - r
+            );
+        }
         for up in &upper {
             // open sky x, z +- r against the lane and its ring: x +- 1, z-3..z+2
             if (pin.x - up.1).abs() <= r + 1 && pin.z + r >= up.2 - 3 && pin.z - r <= up.2 + 2 {
@@ -546,7 +625,13 @@ pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) 
         let floor_under = if n_under >= 2 { under / pack } else { 0.0 };
         ((mass + ins) / util / n as f64).max(floor_under).max(ins / pack)
     };
-    let mut inside = vec![cfg.macros.stack == MacroStack::All; macros.len()];
+    // a body deeper than the register file's (a RAM of more than 2 planes) does not fit
+    // one layer of the stack: it stays under it
+    let deep: Vec<bool> = macros
+        .iter()
+        .map(|&(_, i)| celllib.macros.get(&netlist.cells[i].cell_type).map_or(false, |m| m.tier > crate::celllib::mem::TIER_D))
+        .collect();
+    let mut inside: Vec<bool> = deep.iter().map(|&d| cfg.macros.stack == MacroStack::All && !d).collect();
     if cfg.macros.stack == MacroStack::Auto {
         if macros.len() < 2 {
             return layer;
@@ -555,6 +640,9 @@ pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) 
         let all_under = die(&inside);
         let mut best = all_under;
         for k in 0..macros.len() {
+            if deep[k] {
+                continue;
+            }
             inside[k] = true;
             let d = die(&inside);
             if d <= best * (1.0 - step_gain) {
@@ -686,7 +774,7 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     // Several macros: their whole footprints must fit side by side (the
     // macro slots in `import::abacus_legalize`), whatever covers the logic
     // tier. Floor: the padded footprints at place.macro_pack, each side at least
-    // the largest macro plus margins. One macro keeps the old rule.
+    // the largest macro plus margins. One macro: see below.
     let macro_defs: Vec<&CellDef> = netlist
         .cells
         .iter()
@@ -720,6 +808,20 @@ pub fn effective_area(netlist: &Netlist, celllib: &CellLibrary, config: &PlacerC
     let side = (target as f64).sqrt().ceil() as i32;
     let need_x = round_chunk(side.max(port_span).max(cfg_x).max(min_x));
     let need_z = round_chunk(((target / i64::from(need_x).max(1)) as i32 + 1).max(cfg_z).max(min_z));
+
+    // One macro keeps the rule without a floor, except when it could not fit
+    // even after `DIE_GROW_MAX_STEPS` (a full tape bank next to little logic)
+    let (need_x, need_z) = match macro_defs.as_slice() {
+        [d] => {
+            let floor = |need: i32, own: i32| {
+                let grown = f64::from(need) * DIE_GROW_FACTOR.powi(DIE_GROW_MAX_STEPS as i32);
+                if grown < f64::from(own) { round_chunk(own) } else { need }
+            };
+            let pitch = std_row_pitch(netlist, celllib, spacing_z);
+            (floor(need_x, d.width + 2 * spacing_x), floor(need_z, d.depth + pitch + spacing_z))
+        }
+        _ => (need_x, need_z),
+    };
 
     // AGNI_DIE_SCALE=<f> scales both sides of the 10/3 die, never below the
     // port row. Same knob as branch die-shrink (039fb87).
@@ -777,6 +879,18 @@ pub(crate) fn place_with_pads(
     celllib: &CellLibrary,
     config: &PlacerConfig,
     pads: &BTreeMap<String, (i32, i32)>,
+) -> Result<Placement> {
+    place_with_pads_clear(netlist, celllib, config, pads, crate::config::get().place.pad_clearance)
+}
+
+/// `place_with_pads` with the clearance of the pinned output pads given
+/// (`place.pad_clearance`; here it only decides what `pin_pads` accepts).
+pub(crate) fn place_with_pads_clear(
+    netlist: &Netlist,
+    celllib: &CellLibrary,
+    config: &PlacerConfig,
+    pads: &BTreeMap<String, (i32, i32)>,
+    clearance: i32,
 ) -> Result<Placement> {
     let mut cell_positions = HashMap::new();
     let mut port_positions = HashMap::new();
@@ -842,7 +956,7 @@ pub(crate) fn place_with_pads(
     }
 
     clock_port_mid(netlist, celllib, &mut port_positions, max_x);
-    let pinned = pin_pads(netlist, pads, &mut port_positions)?;
+    let pinned = pin_pads(netlist, pads, &mut port_positions, clearance)?;
 
     log::info!(
         "placed {} cells ({} probes), bounding box: {}x x {}z",

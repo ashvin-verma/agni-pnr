@@ -1,0 +1,24 @@
+
+11. Printing statistics.
+
+=== tpu8 ===
+
+        +----------Local Count, excluding submodules.
+        | 
+     4522 wires
+    10202 wire bits
+     1085 public wires
+     6131 public wire bits
+        7 ports
+       21 port bits
+     5636 cells
+      780   $_AND_
+     1690   $_DFF_P_
+      454   $_MUX_
+     1257   $_NAND_
+       83   $_NOR_
+      103   $_NOT_
+      256   $_OR_
+     1005   $_XOR_
+        8   $mem_v2
+

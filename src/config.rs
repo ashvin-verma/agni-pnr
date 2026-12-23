@@ -88,6 +88,21 @@ section!(Memories {
     /// macro; `none` leaves it unmapped, which is an error unless synthesis
     /// mapped memories to flops. AGNI_MEM_MACRO
     regfile: RegfileMap = RegfileMap::None,
+    /// other `$mem_v2` with one write port and one or two read ports (any
+    /// power-of-two depth up to 4096, width up to 64): `macro` lowers each
+    /// read port to a generated 1R1W RAM macro (docs/ram_macro.md); a
+    /// register-file shape still goes to `regfile` when that is on
+    ram: RegfileMap = RegfileMap::None,
+    /// the banks of a weight tape (`agni_tape_bank`, a black box of the netlist;
+    /// examples/tape/agni_tape.v): `macro` lowers each to the generated tape
+    /// bank with the contents of its image file (docs/dense_rom.md section 7);
+    /// `none` leaves them unmapped, which is an error
+    tape: RegfileMap = RegfileMap::None,
+    /// the module `agni_shift` (examples/shift/agni_shift.v, a store read and
+    /// written in a fixed order), kept as a black box by synthesis: `macro`
+    /// lowers every instance to a generated shift loop macro
+    /// (docs/ram_macro.md section 8)
+    shift: RegfileMap = RegfileMap::None,
 });
 
 section!(
@@ -107,8 +122,10 @@ section!(
         seed: u32 = 1,
         /// gpl --timing-w (`flow`); the gpl default is 8 (docs/signoff.md)
         timing_weight: Option<f64> = None,
-        /// gpl macro placement with >= 2 tier macros: push (default) or sa
-        /// (legalize + anneal, docs/macro_placement.md); `flow`
+        /// gpl macro placement with >= 2 tier macros: push (default), sa (legalize +
+        /// anneal, docs/macro_placement.md) or pack (gpl packs the macros plane by plane
+        /// once it converges, pins them and keeps placing the cells; docs/routing_3d.md
+        /// section 5.9); `flow`
         macro_place: GplMacroPlace = GplMacroPlace::Push,
         /// gpl `--wall-w` (`flow`): weight of the macro-wall term, 0 = off. A macro body
         /// inside the stack (`macros.stack`) is a wall in its layer; with a weight, gpl
@@ -137,6 +154,12 @@ section!(
         target_util: f64 = 0.8,
         /// with >= 2 macros the die holds at least their padded footprints / macro_pack. AGNI_MACRO_PACK
         macro_pack: f64 = 0.5,
+        /// macros of one plane that overlap at their targets: slots (the largest first, a
+        /// macro that meets an earlier one moves to the nearest free slot; the die grows
+        /// where there is none), pack (every macro gives way a little under the placer's
+        /// arrangement, `placer::macro_pack`), or auto (pack above 1 layer; on 1 layer
+        /// slots, and pack where the slots find no room) (docs/routing_3d.md section 5.9)
+        macro_legal: MacroLegal = MacroLegal::Slots,
         /// scales the old die rule; overrides target_util. AGNI_DIE_SCALE
         die_scale: Option<f64> = None,
         /// AGNI_SPACING_X / AGNI_SPACING_Z (placer default spacing)
@@ -211,6 +234,32 @@ section!(Macros {
     /// ROM words per row (log2) for every ROM, clamped to the shape; 0 = the
     /// 1-D layout; auto = the lowest estimated access (`rom::pick_mux`). AGNI_ROM_MUX
     rom_mux: Option<i32> = None,
+    /// wave ROM (docs/dense_rom.md): every ROM it fits (up to 64 bits wide, 4 or more
+    /// words per plane) is built as a wave ROM with this many planes (1, 2 or 4): 6
+    /// blocks³ per bit in the array instead of 48, access 3 rt per word of a plane.
+    /// unset = the classic ROM
+    rom_wave: Option<i32> = None,
+    /// tape banks (docs/dense_rom.md): words per plane of one stack, 16 or 32, for
+    /// every bank. unset = 32 with an output row (LATENCY 2) unless its period floor
+    /// x `signoff.period.margin` is above `signoff.period.period_rt` and 16 words
+    /// meet it; 16 without the output row (`CellLibrary::tape_shape`)
+    tape_slots: Option<i32> = None,
+    /// tape banks with an output row: when D is final after the clock's fall. late =
+    /// the row's lock pulse walks with the data (shortest inner path, for fast clocks of
+    /// small designs); early = it takes the fastest line (D earlier by 25 to 40 rt, the
+    /// inner path longer by as much, for engines whose own first stage reads D)
+    tape_out: TapeOut = TapeOut::Late,
+    /// RAM macro: number of stacked planes (banks) for every RAM, a power of two
+    /// clamped to the shape; auto = the lowest estimated access with at most 2 planes
+    /// up to 128 words (the body then fits a layer of the stack) and at most 16 above
+    /// (`ram::pick_planes`, docs/ram_macro.md)
+    ram_planes: Option<i32> = None,
+    /// shift loop macro: most scheduled block ticks one loop may run per game tick
+    /// (Java Edition runs 65,536 in the whole world); layers and rail repeaters are
+    /// picked for the smallest box within it (`shift::pick`, docs/ram_macro.md 8.4)
+    shift_ticks: u32 = crate::celllib::shift::TICK_BUDGET,
+    /// shift loop macro: number of layers for every loop, 1 to 8; auto = the pick above
+    shift_layers: Option<i32> = None,
     /// stacked layers (3 or more): macros whose bodies go inside the stack instead of under
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)
@@ -478,6 +527,14 @@ section!(
         /// `window` (default), `full` or `off`; `signoff.burnout: full` is
         /// short for `signoff.burnout.mode: full`
         burnout: Burnout = Burnout::default(),
+        /// torches to give glitch filters before the first sign-off round, as if the burnout
+        /// measurement had found them: lists of `sim-world --hot-out` made on this route with other
+        /// programs, `FILE[,FILE...]`, `FILE@N` = the torches with N turn-offs or more
+        burn_torches: Option<String> = None,
+        /// the longest clock period (rt) `burn_torches` may lead to: the torches at vanilla's limit
+        /// come first, then those with the most slack, and one whose filter would pass this period
+        /// keeps none and is listed. Unset: every listed torch is filtered
+        burn_period: Option<u32> = None,
         /// print the N worst timing endpoints. AGNI_TIMING
         timing_report: Option<usize> = None,
         /// after routing, slow the repeaters of hold-critical data wires (1 ->
@@ -495,6 +552,9 @@ section!(Period {
     margin: f64 = 1.10,
     period_rt: Option<u32> = None,
     high_rt: Option<u32> = None,
+    /// hold slack the clock high time and the input delay are planned for. A pin behind a
+    /// slowed repeater (a glitch filter, hold padding) gets that repeater's delay at least,
+    /// and `signoff.hold_pad` does nothing below 4 rt (docs/hold_pad.md section 2.2)
     hold_margin_rt: i32 = 16,
     in_lead_rt: Option<u32> = None,
     apply_delay_rt: Option<u32> = None,
@@ -514,14 +574,17 @@ section!(Lockstep {
     settle_watch: bool = false,
 });
 
-/// Torch-burnout sign-off policy (VAN.BURN.2). The fast lockstep (redpiler)
-/// checks function; burnout is measured on MCHPRS's interpreted engine,
-/// which sees every torch turn-off, on the published-period (first) sign-off run:
-/// `window` measures `window` cycles: from reset (reset and the start of the
-/// program) and, with `hot`, half of them at the stretch where the VAN.BURN.1
-/// workload estimate is highest; the rest runs on redpiler;
-/// `full` runs that whole run on the interpreted engine (release); `off` does
-/// not measure (experiments: torch burnout is then UNVERIFIED).
+/// Torch-burnout sign-off policy (VAN.BURN.2): the vanilla rule applied to
+/// every torch turn-off of the published-period (first) sign-off run.
+/// `engine` says where the turn-offs come from: `redpiler` (default), the
+/// compiled engine's own turn-off log, on the run the lockstep checks, every
+/// cycle of it; or `interp`, MCHPRS's interpreted engine, which is slow, so
+/// `mode` rations it: `window` interprets `window` cycles, from reset (reset
+/// and the start of the program) and, with `hot`, half of them at the stretch
+/// where the VAN.BURN.1 workload estimate is highest, the rest on redpiler;
+/// `full` interprets that whole run. A backend that cannot log every torch
+/// falls back to `interp` on its own. `off` does not measure (experiments:
+/// torch burnout is then UNVERIFIED).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(from = "BurnoutRepr")]
 pub struct Burnout {
@@ -539,11 +602,16 @@ pub struct Burnout {
     /// turn-offs of one torch within 30 rt that count as a burnout: 8 is
     /// vanilla's rule; 7 or less keeps a reserve (and repairs down to it)
     pub limit: u32,
+    /// where the turn-offs are counted: `redpiler` (its turn-off log, every
+    /// cycle, at redpiler speed; `interp` when the backend cannot log) or
+    /// `interp` (the interpreted engine over the `mode` windows, the only
+    /// way before 2026-12-23)
+    pub engine: BurnEngine,
 }
 
 impl Default for Burnout {
     fn default() -> Self {
-        Self { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 }
+        Self { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8, engine: BurnEngine::Redpiler }
     }
 }
 
@@ -555,12 +623,13 @@ struct BurnoutKeys {
     hot: bool,
     repair: u32,
     limit: u32,
+    engine: BurnEngine,
 }
 
 impl Default for BurnoutKeys {
     fn default() -> Self {
         let d = Burnout::default();
-        Self { mode: d.mode, window: d.window, hot: d.hot, repair: d.repair, limit: d.limit }
+        Self { mode: d.mode, window: d.window, hot: d.hot, repair: d.repair, limit: d.limit, engine: d.engine }
     }
 }
 
@@ -575,7 +644,9 @@ impl From<BurnoutRepr> for Burnout {
     fn from(r: BurnoutRepr) -> Self {
         match r {
             BurnoutRepr::Mode(mode) => Self { mode, ..Self::default() },
-            BurnoutRepr::Keys(k) => Self { mode: k.mode, window: k.window, hot: k.hot, repair: k.repair, limit: k.limit },
+            BurnoutRepr::Keys(k) => {
+                Self { mode: k.mode, window: k.window, hot: k.hot, repair: k.repair, limit: k.limit, engine: k.engine }
+            }
         }
     }
 }
@@ -639,12 +710,17 @@ section!(
     /// it is written when the tiers end with failed sinks (same fingerprint as `ckpt_save`)
     repair_ckpt: Option<String> = None,
     /// VAN.BURN.2 windows given explicitly, in cycles: "a-b,c-d" = [a, b) and [c, d)
-        /// on the interpreted engine instead of the `signoff.burnout` windows
+        /// measured (on either engine) instead of what `signoff.burnout` selects
         burn_cycles: Option<String> = None,
         /// "x,y,z[;x,y,z...]" (route coordinates): every redstone component of the
         /// cells holding these blocks is traced through the interpreted windows and
-        /// printed around the hottest torch windows (VAN.BURN.2 diagnosis)
+        /// printed around the hottest torch windows (VAN.BURN.2 diagnosis; the
+        /// measurement then runs on the interpreted engine)
         burn_probe: Option<String> = None,
+        /// run the torch-burnout run twice, on redpiler with its turn-off log and on
+        /// the interpreted engine, over the same cycles (the `signoff.burnout` windows),
+        /// and fail unless both saw the same turn-offs (VAN.BURN.2 engine check)
+        burn_compare: bool = false,
         /// stop the process right after the clock/reset trees are built (route.clock_tree
         /// experiments: drop statistics without the rest of the flow)
         tree_only: bool = false,
@@ -687,11 +763,13 @@ macro_rules! enum_kebab {
 
 enum_kebab!(DffMode { Auto = "auto", Fall = "fall", Classic = "classic", Pulse = "pulse" });
 enum_kebab!(CellVariant { Std = "std", Cmp = "cmp" });
+enum_kebab!(TapeOut { Late = "late", Early = "early" });
 enum_kebab!(RegfileMap { None = "none", Macro = "macro" });
 enum_kebab!(PlaceEngine { Gpl = "gpl", Anneal = "anneal", Rows = "rows" });
 enum_kebab!(MacroPlace { Tier = "tier", Edge = "edge" });
 enum_kebab!(MacroStack { Auto = "auto", Off = "off", All = "all" });
-enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa" });
+enum_kebab!(GplMacroPlace { Push = "push", Sa = "sa", Pack = "pack" });
+enum_kebab!(MacroLegal { Slots = "slots", Pack = "pack", Auto = "auto" });
 enum_kebab!(ClockTree { Off = "off", Htree = "htree", Fishbone = "fishbone" });
 enum_kebab!(ClockPort { Row = "row", Mid = "mid" });
 enum_kebab!(PortClock { Pad = "pad", Tree = "tree" });
@@ -700,10 +778,11 @@ enum_kebab!(Auto3 { Auto = "auto", On = "on", Off = "off" });
 enum_kebab!(PeriodPolicy { Sta = "sta", Fixed = "fixed" });
 enum_kebab!(Contract { TwoSpeed = "two-speed", Lockstep = "lockstep" });
 enum_kebab!(BurnMode { Window = "window", Full = "full", Off = "off" });
+enum_kebab!(BurnEngine { Redpiler = "redpiler", Interp = "interp" });
 enum_kebab!(TestKind { None = "none", Settle = "settle", Vectors = "vectors", Cpu = "cpu", Wishbone = "wishbone" });
 enum_kebab!(
-    /// `mchprs-redpiler` / `mchprs-interp`: the agni-parity MCHPRS fork
-    /// (f5cd320; c682eec before 2026-12-04) in legacy mode = upstream MCHPRS behaviour, in process.
+    /// `mchprs-redpiler` / `mchprs-interp`: the MCHPRS fork (f6a82d6; f5cd320
+    /// before 2026-12-23) in legacy mode = upstream MCHPRS behaviour, in process.
     /// `mchprs-fork-vanilla`: the same fork in vanilla parity mode (redpiler).
     /// `vanilla`: a vanilla Minecraft server (not built).
     Engine {
@@ -952,6 +1031,11 @@ fn merge(dst: &mut Value, src: Value, at: &str) -> Result<()> {
             for (k, v) in m {
                 let path = if at.is_empty() { k.clone() } else { format!("{}.{}", at, k) };
                 if OPAQUE.contains(&path.as_str()) {
+                    if k.contains('.') {
+                        // flattened (`place.pads: {...}` at the top level): the value still goes in whole
+                        set_path(dst, &path, v)?;
+                        continue;
+                    }
                     let d = dst
                         .as_object_mut()
                         .with_context(|| format!("config key '{}': parent is not a section", path))?;
@@ -1023,8 +1107,11 @@ impl Config {
         if self.place.restarts > 16 {
             bail!("place.restarts = {}: 0 to 16", self.place.restarts);
         }
-        if (self.place.starts > 1 || self.place.restarts > 0) && self.place.macro_place == GplMacroPlace::Sa {
-            bail!("place.macro_place: sa places one placement: not with place.starts > 1 or place.restarts > 0");
+        if (self.place.starts > 1 || self.place.restarts > 0) && self.place.macro_place != GplMacroPlace::Push {
+            bail!(
+                "place.macro_place: {} places one placement: not with place.starts > 1 or place.restarts > 0",
+                self.place.macro_place.as_str()
+            );
         }
         self.signoff.engine.backend()?;
         if self.place.target_util < 0.0 || self.place.target_util > 1.0 {
@@ -1039,10 +1126,18 @@ impl Config {
         if !(self.place.wall_weight >= 0.0) {
             bail!("place.wall_weight = {}: expected 0 (off) or a positive weight", self.place.wall_weight);
         }
+        if let Some(s) = self.macros.tape_slots {
+            if s != 16 && s != 32 {
+                bail!("macros.tape_slots = {}: 16 or 32 words per plane", s);
+            }
+        }
         for (k, v) in [("stack_step_gain", self.macros.stack_step_gain), ("stack_min_gain", self.macros.stack_min_gain)] {
             if !(0.0..1.0).contains(&v) {
                 bail!("macros.{} = {}: expected a fraction in [0, 1)", k, v);
             }
+        }
+        if self.diag.burn_compare && (self.signoff.burnout.mode == BurnMode::Off || self.signoff.engine.backend()? != "redpiler") {
+            bail!("diag.burn_compare compares redpiler's turn-off log with the interpreted engine: it needs signoff.burnout: window or full, and a redpiler signoff.engine");
         }
         if self.signoff.burnout.mode == BurnMode::Window && self.signoff.burnout.window == 0 {
             bail!("signoff.burnout.window = 0: use signoff.burnout: off to skip the measurement");
@@ -1098,6 +1193,9 @@ impl Config {
         }
         if self.diag.burn_cycles.is_some() {
             w.push("diag.burn_cycles: torch burnout (VAN.BURN.2) is measured over the given cycles only".into());
+        }
+        if self.diag.burn_compare {
+            w.push("diag.burn_compare: the torch-burnout run is repeated on the interpreted engine".into());
         }
         if self.place.init.is_some() && self.place.seed != Place::default().seed {
             w.push("place.init is set: place.seed is ignored".into());
@@ -1265,7 +1363,10 @@ mod tests {
         let fv = resolve(&[], &["signoff.engine=mchprs-fork-vanilla".into()], &env_of(&[])).unwrap().cfg;
         assert!(fv.signoff.vanilla_parity() && fv.signoff.engine.backend().unwrap() == "redpiler");
         // torch burnout: window of 200 cycles by default; the scalar form sets the mode
-        assert_eq!(d0().signoff.burnout, Burnout { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8 });
+        assert_eq!(
+            d0().signoff.burnout,
+            Burnout { mode: BurnMode::Window, window: 200, hot: true, repair: 2, limit: 8, engine: BurnEngine::Redpiler }
+        );
         let b = |sets: &[&str]| {
             let s: Vec<String> = sets.iter().map(|x| x.to_string()).collect();
             resolve(&[], &s, &env_of(&[])).map(|r| r.cfg.signoff.burnout)
@@ -1278,6 +1379,13 @@ mod tests {
         assert_eq!(b(&["signoff.burnout.limit=7"]).unwrap().limit, 7);
         assert!(b(&["signoff.burnout.limit=9"]).is_err() && b(&["signoff.burnout.limit=1"]).is_err());
         assert!(b(&["signoff.burnout=sometimes"]).is_err());
+        assert_eq!(b(&["signoff.burnout.engine=interp"]).unwrap().engine, BurnEngine::Interp);
+        assert_eq!(b(&["signoff.burnout=full"]).unwrap().engine, BurnEngine::Redpiler);
+        assert!(b(&["signoff.burnout.engine=fast"]).is_err());
+        // the engine check needs two engines and a measurement
+        assert!(b(&["diag.burn_compare=true"]).is_ok());
+        assert!(b(&["diag.burn_compare=true", "signoff.burnout=off"]).is_err());
+        assert!(b(&["diag.burn_compare=true", "signoff.engine=mchprs-interp"]).is_err());
         assert!(b(&["signoff.burnout.window=0"]).is_err());
         let y = std::env::temp_dir().join("agni_cfg_burn.yaml");
         std::fs::write(&y, "signoff:
@@ -1308,10 +1416,16 @@ mod tests {
         let m = r.place.pads.as_ref().unwrap().load().unwrap();
         assert_eq!(m.len(), 2);
         assert_eq!(m["seg[0]"], (4, -12));
-        let r = resolve(&[a, b], &[], &env_of(&[])).unwrap().cfg;
+        let r = resolve(&[a, b.clone()], &[], &env_of(&[])).unwrap().cfg;
         let m = r.place.pads.as_ref().unwrap().load().unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m["seg[1]"], (0, -20));
+        // a flattened key at the top level takes the map whole as well
+        let c = dir.join("agni_cfg_pads_c.yaml");
+        std::fs::write(&c, "place.pads: {\"seg[2]\": [6, -30]}\nplace.pad_clearance: 2\n").unwrap();
+        let r = resolve(&[b.clone(), c], &[], &env_of(&[])).unwrap().cfg;
+        let m = r.place.pads.as_ref().unwrap().load().unwrap();
+        assert_eq!((m.len(), m["seg[2]"], r.place.pad_clearance), (1, (6, -30), 2));
         // a JSON file by path; a missing or malformed file is an error at resolve time
         let j = dir.join("agni_cfg_pads.json");
         std::fs::write(&j, "{\"a[3]\": [0, -9], \"b\": [2, -9]}").unwrap();

@@ -15,6 +15,9 @@ mod sim;
 mod vec_lockstep;
 #[cfg(test)]
 mod pads_tests;
+#[cfg(test)]
+mod tape_tests;
+mod serve_cmd;
 mod world_cmd;
 mod capacity;
 
@@ -226,6 +229,9 @@ enum Commands {
     /// Write a ROM macro on its own as a raw schematic with levers on its
     /// pins (capacity bench, docs/capacity.md)
     RomSchem(capacity::RomSchemArgs),
+    /// An MCHPRS world behind a line protocol on stdin / stdout, for the
+    /// data-pack command interpreter (tools/mc/mcfn.py, docs/mc_selftest.md)
+    WorldServe(serve_cmd::ServeArgs),
     /// Route-only benchmark: parse + place + route, print routing stats, no
     /// export/sim. Fast experiment loop for capacity work. Honors the
     /// AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
@@ -314,7 +320,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     config::install(&cli.config, &cli.sets)?;
     let cmd = command_name(&cli);
-    if matches!(cli.command, Some(Commands::Config { .. }) | Some(Commands::Farm(_))) {
+    if matches!(cli.command, Some(Commands::Config { .. }) | Some(Commands::Farm(_)) | Some(Commands::WorldServe(_))) {
         return dispatch(cli);
     }
     run::install_panic_hook();
@@ -346,6 +352,7 @@ fn command_name(cli: &Cli) -> String {
         Some(Commands::SimCpuMc(_)) => "sim-cpu-mc",
         Some(Commands::SimWorld(_)) => "sim-world",
         Some(Commands::RomSchem(_)) => "rom-schem",
+        Some(Commands::WorldServe(_)) => "world-serve",
         Some(Commands::RouteBench { .. }) => "route-bench",
         Some(Commands::Drc { .. }) => "drc",
         Some(Commands::Lvs { .. }) => "lvs",
@@ -442,6 +449,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
         }
         Some(Commands::SimWorld(a)) => world_cmd::run(&a),
         Some(Commands::RomSchem(a)) => capacity::rom_schem(&a),
+        Some(Commands::WorldServe(a)) => serve_cmd::run(&a),
         Some(Commands::Test {
             verilog,
             testbench_v,
@@ -477,7 +485,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             run_route_bench(&netlist, &cli)
         }
         Some(Commands::PlaceExport { netlist, out }) => {
-            let nl = netlist::parse_yosys_json(&std::fs::read_to_string(&netlist)?)?;
+            let nl = netlist::load(&netlist)?;
             let lib = celllib::CellLibrary::for_netlist(&nl);
             lib.check_netlist(&nl)?;
             let mut config = placer::PlacerConfig {
@@ -654,6 +662,8 @@ pub(crate) fn do_pnr(
     cli: &Cli,
 ) -> Result<(placer::Placement, router::RoutingResult)> {
     let celllib = celllib::CellLibrary::for_netlist(netlist);
+    // a lamp key with an output no lamp can show: say so before the route, not at the export
+    export::check_lamp_constants(netlist, export::ExportOpts::from_config())?;
     // Diagnostic overrides for the capacity fast loop (never set in normal
     // runs). AGNI_VIA_PENALTY tunes the A* staircase cost — lowering it lets
     // routes spread into the empty upper layers instead of jamming y=0.
@@ -716,7 +726,7 @@ pub(crate) fn lattice_pnr(
 fn run_route_bench(netlist_path: &std::path::Path, cli: &Cli) -> Result<()> {
     let t0 = std::time::Instant::now();
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     println!(
         "netlist '{}': {} cells, {} nets (parse+load {:.1}s)",
         nl.top_module,
@@ -798,7 +808,7 @@ fn run_lvs(
     extract_out: Option<&std::path::Path>,
     edit: &[String],
 ) -> Result<()> {
-    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let nl = netlist::load(netlist_path)?;
     let lib = celllib::CellLibrary::for_netlist(&nl);
     let mut edits = Vec::new();
     for e in edit {
@@ -807,7 +817,12 @@ fn run_lvs(
         anyhow::ensure!(v.len() == 3, "--edit position wants x,y,z");
         edits.push((celllib::Pos3::new(v[0], v[1], v[2]), b.to_string()));
     }
-    let opts = lvs::Opts { max_examples: config::get().signoff.drc_examples, extract: extract_out.is_some(), edits };
+    let opts = lvs::Opts {
+        max_examples: config::get().signoff.drc_examples,
+        extract: extract_out.is_some(),
+        edits,
+        lamps: export::ExportOpts::from_config(),
+    };
     let rep = lvs::check_file(&nl, &lib, schem, &opts)?;
     print!("{}", rep.summary());
     if let Some(p) = extract_out {
@@ -830,7 +845,7 @@ fn run_lvs(
 
 fn run_build(netlist_path: &std::path::Path, output: &std::path::Path, cli: &Cli) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     log::info!(
         "parsed netlist '{}': {} cells, {} nets, {} ports",
         nl.top_module,
@@ -876,7 +891,7 @@ fn run_post_pnr_sim(
     cli: &Cli,
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
 
     // negotiation stays enabled unless the caller crippled the iteration
@@ -963,7 +978,7 @@ fn run_cpu_programs(
     faults: Option<(usize, bool, Option<&std::path::Path>)>,
     cli: &Cli,
 ) -> Result<()> {
-    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let nl = netlist::load(netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     let progs = prog.load()?;
     let mut g = if ideal || faults.is_some() {
@@ -1009,7 +1024,7 @@ fn run_sim_cpu(
     cli: &Cli,
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     println!(
         "netlist '{}': {} cells, {} nets",
@@ -1088,7 +1103,7 @@ pub(crate) fn write_settled(
 
 /// `export-vanilla`: see the subcommand doc. All inputs are levers at 0.
 fn run_export_vanilla(netlist_path: &std::path::Path, out: &std::path::Path, settle_ticks: u32, cli: &Cli) -> Result<()> {
-    let nl = netlist::parse_yosys_json(&std::fs::read_to_string(netlist_path)?)?;
+    let nl = netlist::load(netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     let (placement, routing) = do_pnr(&nl, cli)?;
     let rep = drc::run_flow(&nl, &celllib, &placement, &routing);
@@ -1100,18 +1115,20 @@ fn run_export_vanilla(netlist_path: &std::path::Path, out: &std::path::Path, set
     }
     let (size, nblocks, ncmp) = write_settled(&nl, &celllib, &placement, &routing, out, settle_ticks)?;
     lvs::signoff(&nl, &celllib, out)?;
-    // forceload: tiles of at most 16x16 chunks (vanilla's per-command limit
-    // is 256), relative to the paste point (schem min corner = ~ ~)
+    // forceload: rectangles of 240 blocks a side, relative to the paste point (schem min
+    // corner = ~ ~). Vanilla's per-command limit is 256 chunks, and 240 blocks are at most
+    // 16 chunks wherever the paste point lies in its chunk (256 blocks from a point that is
+    // not on a chunk border are 17, and the command fails)
     let mut f = String::from("# agni-pnr: force-load every chunk of the build. Run positioned at the paste
 # point (the schematic's minimum corner): execute positioned X Y Z run function <ns>:<this>
 ");
     // index of the last chunk column on each axis (paste corner = chunk-aligned or not, +1 margin)
     let (cx, cz) = (size.0 / 16 + 1, size.2 / 16 + 1);
     let mut n = 0;
-    for tz in (0..=cz).step_by(16) {
-        for tx in (0..=cx).step_by(16) {
+    for tz in (0..=cz).step_by(15) {
+        for tx in (0..=cx).step_by(15) {
             let (x1, z1) = (tx * 16, tz * 16);
-            let (x2, z2) = (((tx + 15).min(cx)) * 16 + 15, ((tz + 15).min(cz)) * 16 + 15);
+            let (x2, z2) = (((tx + 14).min(cx)) * 16 + 15, ((tz + 14).min(cz)) * 16 + 15);
             f += &format!("forceload add ~{} ~{} ~{} ~{}
 ", x1, z1, x2, z2);
             n += 1;
@@ -1135,7 +1152,7 @@ fn run_sim_mc(
     cli: &Cli,
 ) -> Result<()> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     let celllib = celllib::CellLibrary::for_netlist(&nl);
     let schem_path = std::env::temp_dir().join(format!(
         "{}_{}_simmc.schem",
@@ -1184,10 +1201,6 @@ fn run_sim_mc(
     let tb = sim::parse_test_vectors(testbench_path)?;
     let mut total = 0;
     let mut passed = 0;
-    // pad lamps (export.output_lamps / input_lamps): wrong states, and which
-    // lamps the vectors showed lit and dark
-    let mut lamp_wrong = 0usize;
-    let mut lamp_seen: std::collections::BTreeMap<String, (bool, bool)> = Default::default();
 
     for (i, tv) in tb.vectors.iter().enumerate() {
         let inputs: Vec<(&str, bool)> = tv.inputs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
@@ -1199,12 +1212,6 @@ fn run_sim_mc(
         total += 1;
         if pass {
             passed += 1;
-        }
-        for (name, on, lit) in mc.lamp_states() {
-            lamp_wrong += (on != lit) as usize;
-            let e = lamp_seen.entry(name).or_insert((false, false));
-            e.0 |= lit;
-            e.1 |= !lit;
         }
 
         let status = if pass { "PASS" } else { "FAIL" };
@@ -1234,23 +1241,20 @@ fn run_sim_mc(
 
     println!("{}", mc.burn.line("sim-mc run, interpreted engine"));
     println!("{}/{} passed (in MCHPRS)", passed, total);
-    if !lamp_seen.is_empty() {
-        let both = lamp_seen.values().filter(|v| v.0 && v.1).count();
-        println!(
-            "pad lamps: {} lamps, {} wrong states over {} vectors (a wrong lamp fails its vector); {} seen both lit and dark",
-            lamp_seen.len(),
-            lamp_wrong,
-            total,
-            both
-        );
-        run::metric("lamps", lamp_seen.len());
-        run::metric("lamp_errors", lamp_wrong);
-        run::metric("lamps_toggled", both);
+    // pad lamps (export.output_lamps / input_lamps): judged against their pads
+    // after every vector (`McSim::run_test_vector`); a wrong lamp fails its vector
+    if let Some(line) = mc.lamps.line("vectors") {
+        println!("{}", line);
+        mc.lamps.metrics();
     }
     run::metric("vectors", format!("{}/{}", passed, total));
     run::metric("burnouts", mc.burn.burnouts);
     if mc.burn.burnouts > 0 {
         println!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mc.burn.burnouts);
+        run::exit(1);
+    }
+    if let Err(e) = mc.burn.sched.verdict("sim-mc run, interpreted engine") {
+        println!("{}", e);
         run::exit(1);
     }
     if sim::mc::vanilla_parity() {
@@ -1396,7 +1400,7 @@ fn run_full_test(
     // 4. PNR
     println!("\n=== Stage 4: Place and Route ===");
     let json_str = std::fs::read_to_string(&synth_json)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, &synth_json)?;
     println!("netlist: {} cells, {} nets", nl.cells.len(), nl.nets.len());
 
     let celllib = celllib::CellLibrary::for_netlist(&nl);

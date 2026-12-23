@@ -38,6 +38,11 @@ pub struct WorldArgs {
     /// Lever event `T:name=0|1`: at redstone tick T (repeatable, or comma separated)
     #[arg(long, value_delimiter = ',')]
     at: Vec<String>,
+    /// A clock on a lever, `NAME:PERIOD:HIGH:FIRST`: it rises at tick FIRST and every
+    /// PERIOD after it and falls HIGH ticks later, to the end of the run (what a sign-off
+    /// drives: FIRST = PERIOD; thousands of `--at` events do not fit a command line)
+    #[arg(long)]
+    clock: Option<String>,
     /// Ports recorded at every tick their level changes (the world is read
     /// each tick: for small worlds, or short runs)
     #[arg(long, value_delimiter = ',')]
@@ -49,14 +54,27 @@ pub struct WorldArgs {
     /// Redstone ticks to run
     #[arg(long, default_value_t = 0)]
     ticks: u64,
-    /// Ticks on the interpreted engine, which measures torch burnout
-    /// (VAN.BURN.2): `all`, or ranges `A-B` (comma separated); the rest runs on redpiler
+    /// Ticks on the interpreted engine: `all`, or ranges `A-B` (comma separated); the
+    /// rest runs on redpiler, and torch burnout (VAN.BURN.2) is then measured over these
+    /// ticks only. Without it the whole run is on redpiler and every tick is measured,
+    /// through redpiler's torch turn-off log
     #[arg(long)]
     interp: Option<String>,
+    /// Tick ranges `A-B` (comma separated) the turn-off log measures torch burnout over,
+    /// instead of every tick (to compare with a measurement of these ticks)
+    #[arg(long, conflicts_with = "interp")]
+    measure: Option<String>,
+    /// Write every torch that reached 5 or more turn-offs in 30 rt here (JSON: `torches`, a list
+    /// of [x, y, z, most turn-offs], positions counted from the schematic's minimum corner):
+    /// what `signoff.burn_torches` reads
+    #[arg(long)]
+    hot_out: Option<PathBuf>,
     /// Trace file: `ports <names>`, then `e T name level` per watched change,
     /// `l T name level` per lever event and `s T <levels>` per sample (one
     /// 0/1 per port, in `ports` order; `x` = not readable, see --optimize). A
-    /// line at T shows the state after T ticks, before the levers of tick T move
+    /// line at T shows the state after T ticks, before the levers of tick T
+    /// move. Pad lamps of the sidecar (`lamps`) are sampled too, as ports
+    /// named `lamp(<port>)`: 1 = lit
     #[arg(long)]
     out: Option<PathBuf>,
     /// Paste SCHEM `NXxNZ` times into one world, --tile-gap blocks apart
@@ -177,6 +195,7 @@ fn load_tiled(schem_path: &Path, nx: i32, nz: i32, gap: i32, tight: bool, mem: &
             Block::Lever { face: mchprs_blocks::blocks::LeverFace::Floor, facing: mchprs_blocks::BlockDirection::North, powered: false },
         );
     }
+    let lamps = crate::sim::mc::PadLamps { at: lamps.into_iter().collect(), ..Default::default() };
     Ok(McSim { world, inputs, outputs, clock_pins, consts, lamps, now: 0, burn: Default::default() })
 }
 
@@ -238,6 +257,7 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         return Ok(());
     }
     ensure!(!(a.optimize && a.interp.is_some()), "--optimize: the interpreted engine needs every wire's state (no --interp)");
+    ensure!(!(a.optimize && (a.measure.is_some() || a.hot_out.is_some())), "--optimize: torch turn-offs are not measured on the optimised graph (no --measure, --hot-out)");
     ensure!(a.optimize || !a.io_only, "--io-only needs --optimize");
 
     if let Some(gb) = a.mem_limit_gb {
@@ -311,14 +331,14 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             let block = mc.world.get_block(pos);
             if a.io_only {
                 // only levers and lamps keep their state in the world
-                match (mc.lamps.get(&name), block) {
+                match (mc.lamps.at.get(&name), block) {
                     (Some(&l), _) => Src::At(l),
                     (None, Block::RedstoneLamp { .. }) => Src::At(pos),
                     _ => Src::Stale,
                 }
             } else if a.optimize && matches!(block, Block::RedstoneWire(_)) {
                 // dust is not a node of the optimised graph: its lamp is
-                mc.lamps.get(&name).map_or(Src::Stale, |&l| Src::At(l))
+                mc.lamps.at.get(&name).map_or(Src::Stale, |&l| Src::At(l))
             } else {
                 Src::At(pos)
             }
@@ -338,6 +358,12 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         ensure!(src.is_some(), "--watch {}: not an output of the sidecar ({})", w, port_names.join(" "));
         watch.push((w.clone(), src.unwrap()));
     }
+    // pad lamps (export.output_lamps): what a player sees
+    let mut lamps: Vec<(String, BlockPos)> = match &prefix {
+        Some(p) => mc.lamps.at.iter().filter_map(|(n, &at)| n.strip_prefix(p.as_str()).map(|n| (n.to_string(), at))).collect(),
+        None => mc.lamps.at.iter().map(|(n, &at)| (n.clone(), at)).collect(),
+    };
+    lamps.sort_by(|a, b| a.0.cmp(&b.0));
 
     // lever events, by time
     let mut raw: Vec<(String, String, String)> = Vec::new(); // (T, name, level), as written
@@ -378,6 +404,19 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             }
         }
     }
+    if let Some(c) = &a.clock {
+        let p: Vec<&str> = c.split(':').collect();
+        ensure!(p.len() == 4, "--clock {}: want NAME:PERIOD:HIGH:FIRST", c);
+        ensure!(inputs.iter().any(|n| n == p[0]), "--clock {}: no lever of that name ({})", c, inputs.join(" "));
+        let (period, high, first) = (num(p[1], "--clock")?, num(p[2], "--clock")?, num(p[3], "--clock")?);
+        ensure!(high > 0 && high < period, "--clock {}: HIGH must be in 1..PERIOD", c);
+        for t in (first..a.ticks).step_by(period as usize) {
+            events.push((t, p[0].to_string(), true));
+            if t + high < a.ticks {
+                events.push((t + high, p[0].to_string(), false));
+            }
+        }
+    }
     events.sort_by_key(|e| e.0);
 
     // sample times
@@ -395,23 +434,45 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     laps.sort_unstable();
     laps.dedup();
 
+    let ranges = |s: &str, what: &str| -> Result<Vec<(u64, u64)>> {
+        let mut w = Vec::new();
+        for r in s.split(',') {
+            let (lo, hi) = r.split_once('-').with_context(|| format!("{} {}: want A-B", what, r))?;
+            w.push((num(lo, what)?, num(hi, what)?));
+        }
+        w.sort_unstable();
+        Ok(w)
+    };
     let windows: Vec<(u64, u64)> = match a.interp.as_deref() {
         None => Vec::new(),
         Some("all") => vec![(0, u64::MAX)],
-        Some(s) => {
-            let mut w = Vec::new();
-            for r in s.split(',') {
-                let (lo, hi) = r.split_once('-').with_context(|| format!("--interp {}: want A-B", r))?;
-                w.push((num(lo, "--interp")?, num(hi, "--interp")?));
-            }
-            w.sort_unstable();
-            w
-        }
+        Some(s) => ranges(s, "--interp")?,
     };
+    let measure = match a.measure.as_deref() {
+        None => vec![(0, u64::MAX)],
+        Some(s) => ranges(s, "--measure")?,
+    };
+    // no --interp: redpiler throughout, its turn-off log measures every tick (a world it
+    // cannot log, one with pistons, runs unmeasured as before)
+    if a.interp.is_none() && !a.optimize {
+        let n = mc.stale_ticks();
+        if n > 0 {
+            println!(
+                "WARNING: {} components of {} do not agree with their inputs before the first tick: redpiler and the interpreted engine can differ on this world; settle it (--settle-out) or measure with --interp all",
+                n,
+                schem.display()
+            );
+        }
+    }
     mem.mark("before compile");
-    let mut eng = if windows.is_empty() {
-        let opts = CompilerOptions { optimize: a.optimize, io_only: a.io_only, ..Default::default() };
+    let mut eng = if a.optimize {
+        // passes merge torches: a turn-off log of the optimised graph would not be one per torch
+        let opts = CompilerOptions { optimize: true, io_only: a.io_only, ..Default::default() };
         Engine::with_compiler(mc, Backend::Redpiler, opts)?
+    } else if a.interp.is_none() {
+        Engine::with_torch_log(mc, measure, Vec::new())?
+    } else if windows.is_empty() {
+        Engine::new(mc, Backend::Redpiler)?
     } else {
         Engine::with_interp_windows(mc, windows)?
     };
@@ -435,7 +496,8 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         None => Box::new(std::io::sink()),
     };
     writeln!(out, "# sim-world {} ({} rt)", schem.display(), a.ticks)?;
-    writeln!(out, "ports {}", port_names.join(" "))?;
+    let lamp_names: Vec<String> = lamps.iter().map(|(n, _)| format!("lamp({})", n)).collect();
+    writeln!(out, "ports {}", port_names.iter().chain(lamp_names.iter()).cloned().collect::<Vec<_>>().join(" "))?;
 
     let read = |eng: &mut Engine, src: Src| -> Option<bool> {
         match src {
@@ -476,6 +538,10 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             let mut line = String::with_capacity(ports.len());
             for (_, src) in &ports {
                 line.push(read(&mut eng, *src).map_or('x', |b| if b { '1' } else { '0' }));
+            }
+            eng.sync();
+            for (_, pos) in &lamps {
+                line.push(if level(&eng.mc.world, *pos) { '1' } else { '0' });
             }
             writeln!(out, "s {} {}", t, line)?;
         }
@@ -518,13 +584,14 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     ensure!(ei == events.len(), "{} lever events lie after the last tick ({})", events.len() - ei, a.ticks);
     ensure!(si == samples.len(), "{} sample times lie after the last tick ({})", samples.len() - si, a.ticks);
     println!(
-        "sim-world: {} rt in {:.1} s ({} interpreted), {} lever events, {} samples of {} ports, {} watched changes{}",
+        "sim-world: {} rt in {:.1} s ({} interpreted), {} lever events, {} samples of {} ports{}, {} watched changes{}",
         a.ticks,
         t0.elapsed().as_secs_f64(),
         eng.interp_rt,
         n_events,
         samples.len(),
         ports.len(),
+        if lamps.is_empty() { String::new() } else { format!(" and {} lamps", lamps.len()) },
         n_changes,
         a.out.as_ref().map(|p| format!(" -> {}", p.display())).unwrap_or_default()
     );
@@ -548,13 +615,40 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     crate::run::metric("compile_peak_commit_mb", compile_peak.round());
     crate::run::metric("run_peak_commit_mb", run_peak.round());
     crate::run::metric("engine_rt_per_s", (a.ticks as f64 / tick_secs.max(1e-9)).round());
-    if eng.interp_rt > 0 {
+    if eng.interp_rt > 0 || eng.torch_log_on() {
         let b = &eng.mc.burn;
-        println!("{}", b.line(&format!("{} rt interpreted", eng.interp_rt)));
+        let how = if eng.torch_log_on() {
+            format!("redpiler turn-off log, {} rt", eng.logged_rt)
+        } else {
+            format!("{} rt interpreted", eng.interp_rt)
+        };
+        println!("{}", b.line(&how));
+        if let Some(l) = b.hot_line() {
+            println!("{}", l);
+            // the hottest, by position in the schematic
+            let mut hot: Vec<_> = b.hot.iter().collect();
+            hot.sort_by_key(|(p, (n, t))| (std::cmp::Reverse(*n), t[0], **p));
+            let o = crate::sim::mc::PASTE_ORIGIN;
+            for (p, (n, t)) in hot.iter().take(8) {
+                println!("  {} turn-offs at rt {:?}: torch at ({}, {}, {})", n, t, p.0 - o.0, p.1 - o.1, p.2 - o.2);
+            }
+        }
+        if let Some(f) = &a.hot_out {
+            crate::sim::burn_repair::write_torches(f, &schem, b)?;
+        }
+        // one script on either engine prints the same digest: the same torches at the same ticks
+        println!("VAN.BURN.2 digest {:016x} (position and tick of each of the {} turn-offs)", b.sig, b.offs);
         crate::run::metric("burnouts", b.burnouts);
+        crate::run::metric("offs_sig", format!("{:016x}", b.sig));
+        b.sched.verdict("sim-world, every tick")?;
         ensure!(b.burnouts == 0, "SIGN-OFF FAIL: VAN.BURN.2: {} torch burnouts", b.burnouts);
     } else {
-        println!("VAN.BURN.2 not measured (no --interp ticks)");
+        if a.optimize {
+            println!("VAN.BURN.2 not measured (--optimize merges torches)");
+        } else {
+            println!("VAN.BURN.2 not measured (no interpreted ticks, and redpiler cannot log this world's torches)");
+        }
+        eng.mc.burn.sched.verdict("sim-world, every tick")?;
     }
     Ok(())
 }
@@ -565,8 +659,9 @@ mod tests {
     use crate::celllib::Pos3;
     use std::collections::HashMap;
 
-    /// lever -> dust -> repeater (delay 3) -> dust: the trace shows the lever
-    /// events at their tick and the output 3 ticks later, on both engines.
+    /// lever -> dust -> repeater (delay 3) -> dust on a lamp: the trace shows
+    /// the lever events at their tick, the output 3 ticks later and the lamp
+    /// under the output pad lit with it, on both engines.
     #[test]
     fn sim_world_follows_a_lever_script() {
         let dir = std::env::temp_dir().join(format!("agni_sim_world_{}", std::process::id()));
@@ -581,19 +676,28 @@ mod tests {
         blocks.insert(Pos3::new(1, 1, 0), wire.into());
         blocks.insert(Pos3::new(2, 1, 0), "minecraft:repeater[facing=west,delay=3,locked=false,powered=false]".into());
         blocks.insert(Pos3::new(3, 1, 0), wire.into());
+        blocks.insert(Pos3::new(3, 0, 0), "minecraft:redstone_lamp[lit=false]".into());
         crate::export::write_schem_full(&raw, &blocks, &[]).unwrap();
-        std::fs::write(raw.with_extension("ports.json"), r#"{"inputs":{"a":[0,1,0]},"outputs":{"y":[3,1,0]},"clock_pins":[]}"#).unwrap();
+        std::fs::write(
+            raw.with_extension("ports.json"),
+            r#"{"inputs":{"a":[0,1,0]},"outputs":{"y":[3,1,0]},"clock_pins":[],"lamps":{"y":[3,0,0]}}"#,
+        )
+        .unwrap();
         let mut traces = Vec::new();
-        for interp in [Some("all".to_string()), None] {
-            let out = dir.join(format!("line_{}.trace", interp.is_some()));
+        // the levers by hand on both engines, then the same edges from `--clock`
+        for (k, (interp, clock)) in [(Some("all"), None), (None, None), (None, Some("a:40:15:5"))].into_iter().enumerate() {
+            let out = dir.join(format!("line_{k}.trace"));
             let a = WorldArgs {
                 schem: raw.clone(),
                 settle_out: Some(dir.join("line.schem")),
-                at: vec!["5:a=1".into(), "20:a=0".into()],
+                at: if clock.is_none() { vec!["5:a=1".into(), "20:a=0".into()] } else { Vec::new() },
+                clock: clock.map(String::from),
                 watch: vec!["y".into()],
-                sample: vec!["10:10:2".into()],
+                sample: vec!["4:6:2".into(), "20:6:2".into()],
                 ticks: 40,
-                interp,
+                interp: interp.map(String::from),
+                measure: None,
+                hot_out: None,
                 out: Some(out.clone()),
                 tile: None,
                 tile_gap: 16,
@@ -610,9 +714,13 @@ mod tests {
             traces.push(t);
         }
         assert_eq!(traces[0], traces[1], "interpreted and redpiler traces differ");
+        assert_eq!(traces[0], traces[2], "--clock and --at traces differ");
         assert_eq!(
             traces[0],
-            vec!["ports y", "e 0 y 0", "l 5 a 1", "e 8 y 1", "s 10 1", "s 20 1", "l 20 a 0", "e 23 y 0"],
+            // samples: output then lamp; the lamp goes dark 2 rt after its pad (t 25)
+            vec![
+                "ports y lamp(y)", "e 0 y 0", "s 4 00", "l 5 a 1", "e 8 y 1", "s 10 11", "s 20 11", "l 20 a 0", "e 23 y 0", "s 26 00",
+            ],
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -650,7 +758,10 @@ mod tests {
             watch: vec!["y".into(), "r".into()],
             sample: vec!["10:10:2".into()],
             ticks: 40,
+            clock: None,
             interp: None,
+            measure: None,
+            hot_out: None,
             out: Some(out.clone()),
             tile: None,
             tile_gap: 16,
@@ -666,7 +777,7 @@ mod tests {
         let one = dir.join("one.trace");
         run(&args(&raw, true, &one)).unwrap();
         let want = lines(&one);
-        assert_eq!(want, vec!["ports r y", "e 0 y 0", "e 0 r 0", "l 5 a 1", "e 8 y 1", "e 8 r 1", "s 10 11", "s 20 11", "l 20 a 0", "e 23 y 0", "e 23 r 0"]);
+        assert_eq!(want, vec!["ports r y lamp(y)", "e 0 y 0", "e 0 r 0", "l 5 a 1", "e 8 y 1", "e 8 r 1", "s 10 111", "s 20 111", "l 20 a 0", "e 23 y 0", "e 23 r 0"]);
 
         // copy 5 of 3 x 2, every wire a node: the same trace; the other copies' levers stay off
         let events = dir.join("ev.txt");
@@ -680,7 +791,7 @@ mod tests {
         a.trace_copy = Some(0);
         a.out = Some(other.clone());
         run(&a).unwrap();
-        assert_eq!(lines(&other), vec!["ports r y", "e 0 y 0", "e 0 r 0", "s 10 00", "s 20 00"]);
+        assert_eq!(lines(&other), vec!["ports r y lamp(y)", "e 0 y 0", "e 0 r 0", "s 10 000", "s 20 000"]);
 
         // `*.a`, optimised, no margin: y is read at its lamp, which goes off 2 rt after its dust
         for (tight, io_only) in [(false, false), (true, false), (true, true)] {
@@ -692,12 +803,83 @@ mod tests {
             run(&a).unwrap();
             let want: Vec<&str> = if io_only {
                 // only levers and lamps keep their state in the world: the repeater reads `x`
-                vec!["ports r y", "e 0 y 0", "l 5 a 1", "e 8 y 1", "s 10 x1", "s 20 x1", "l 20 a 0", "e 25 y 0"]
+                vec!["ports r y lamp(y)", "e 0 y 0", "l 5 a 1", "e 8 y 1", "s 10 x11", "s 20 x11", "l 20 a 0", "e 25 y 0"]
             } else {
-                vec!["ports r y", "e 0 y 0", "e 0 r 0", "l 5 a 1", "e 8 y 1", "e 8 r 1", "s 10 11", "s 20 11", "l 20 a 0", "e 23 r 0", "e 25 y 0"]
+                vec!["ports r y lamp(y)", "e 0 y 0", "e 0 r 0", "l 5 a 1", "e 8 y 1", "e 8 r 1", "s 10 111", "s 20 111", "l 20 a 0", "e 23 r 0", "e 25 y 0"]
             };
             assert_eq!(lines(&opt), want, "tight {} io_only {}", tight, io_only);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program in a signed-off chip without routing it again: the blocks of its ROM
+    /// macros are replaced by those of a netlist that differs in the ROMs' contents only (a ROM
+    /// macro's size and pins follow from its shape) and the world is settled again. For
+    /// experiments on a signed-off world (docs/llm_chip.md section 4.4); what the result does is
+    /// for the caller to check, by its outputs. `ROM_SWAP` names a JSON file: `set` (config
+    /// keys of the run), `old` and `new` (netlists), `init` (positions.json of the run), `world`
+    /// (its raw .schem), `origin` (route position of the schematic's corner), `out`.
+    #[test]
+    #[ignore]
+    fn rom_swap() {
+        use crate::{celllib::CellLibrary, netlist::parse_yosys_json, placer};
+        let job: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("ROM_SWAP").unwrap()).unwrap()).unwrap();
+        let txt = |k: &str| job[k].as_str().unwrap_or_else(|| panic!("{k}")).to_string();
+        let sets: Vec<String> = job["set"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        crate::config::install(&[], &sets).unwrap();
+        let nl = |k: &str| parse_yosys_json(&std::fs::read_to_string(txt(k)).unwrap()).unwrap();
+        let (old, new) = (nl("old"), nl("new"));
+        let (lo, ln) = (CellLibrary::for_netlist(&old), CellLibrary::for_netlist(&new));
+        let cfg = placer::PlacerConfig { cell_spacing_x: 8, cell_spacing_z: 8, ..Default::default() };
+        let pl = placer::place_from_init(&old, &lo, &cfg, std::path::Path::new(&txt("init")), 0.0, &Default::default()).unwrap();
+        let o: Vec<i32> = job["origin"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap() as i32).collect();
+        let raw = PathBuf::from(txt("world"));
+        let mc = McSim::load_unprimed(&raw).unwrap();
+        let w = &mc.world;
+        let (mut map, _) = mc.dump_settled((w.x_size * 16 - 8, w.y_size * 16 - 16, w.z_size * 16 - 8));
+        let kind = |b: &str| b.split('[').next().unwrap().to_string();
+        assert_eq!(old.cells.len(), new.cells.len());
+        for (a, b) in old.cells.iter().zip(&new.cells) {
+            assert_eq!((a.id, &a.name, &a.connections), (b.id, &b.name, &b.connections));
+            let (da, db) = (lo.get(&a.cell_type).unwrap(), ln.get(&b.cell_type).unwrap());
+            let blocks = |d: &crate::celllib::CellDef| d.blocks.iter().map(|x| (x.pos, x.block.clone())).collect::<HashMap<_, _>>();
+            if a.cell_type == b.cell_type && blocks(da) == blocks(db) {
+                continue;
+            }
+            assert_eq!((da.width, da.height, da.depth), (db.width, db.height, db.depth), "{}: the macro's size changed", a.name);
+            let pin = |d: &crate::celllib::CellDef| d.ports.iter().map(|p| (p.name.clone(), (p.position.x, p.position.y, p.position.z))).collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(pin(da), pin(db), "{}: a pin moved", a.name);
+            let at = pl.cell_positions[&a.id];
+            let (ba, bb) = (blocks(da), blocks(db));
+            let here = |p: &Pos3| Pos3::new(at.x + p.x - o[0], at.y + p.y - o[1], at.z + p.z - o[2]);
+            for (p, x) in &ba {
+                let have = map.get(&here(p)).map(|b| kind(b));
+                assert_eq!(have, Some(kind(x)), "{} block {:?}: the world does not hold the old macro here", a.name, p);
+            }
+            let (mut gone, mut put, mut changed) = (0, 0, 0);
+            for p in ba.keys().filter(|p| !bb.contains_key(p)) {
+                map.remove(&here(p));
+                gone += 1;
+            }
+            for (p, x) in &bb {
+                match ba.get(p) {
+                    Some(y) if y == x => continue,
+                    Some(_) => changed += 1,
+                    None => {
+                        assert!(!map.contains_key(&here(p)), "{} block {:?}: a wire of the route is in the way", a.name, p);
+                        put += 1;
+                    }
+                }
+                map.insert(here(p), x.clone());
+            }
+            println!("ROMSWAP| {} at {:?}: {} blocks, {} removed, {} added, {} changed", a.name, at, ba.len(), gone, put, changed);
+        }
+        let out = PathBuf::from(txt("out"));
+        let tmp = out.with_extension("raw.schem");
+        crate::export::write_schem_full(&tmp, &map, &[]).unwrap();
+        std::fs::copy(raw.with_extension("ports.json"), tmp.with_extension("ports.json")).unwrap();
+        let (size, n, _) = settle_to_vanilla(&tmp, &out, 100_000).unwrap();
+        println!("ROMSWAP| {} -> {}: {:?}, {} blocks", raw.display(), out.display(), size, n);
+        assert_eq!(McSim::load_unprimed(&out).unwrap().stale_ticks(), 0);
     }
 }

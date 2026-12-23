@@ -6,13 +6,35 @@ mod complex;
 pub mod comparator;
 pub mod mem;
 pub mod rom;
+pub mod bank;
+pub mod wave;
+pub mod ram;
+pub mod shift;
 pub mod macro_sta;
 #[cfg(test)]
 mod mem_tests;
 #[cfg(test)]
 mod rom_tests;
 #[cfg(test)]
+mod wave_tests;
+#[cfg(test)]
+mod bank_tests;
+#[cfg(test)]
+mod ram_tests;
+#[cfg(test)]
+mod shift_tests;
+#[cfg(test)]
 mod primitives_tests;
+
+/// Cell type prefixes of the generated hard macros.
+pub const SHIFT_PREFIX: &str = "$__AGNI_SHIFT_";
+const MACRO_PREFIXES: [&str; 5] = ["$__AGNI_RF_", "$__AGNI_ROM_", "$__AGNI_RAM_", SHIFT_PREFIX, crate::netlist::tape::PREFIX];
+
+/// Flop or generated macro: the outputs are registers. By name only, for code
+/// that has no library at hand (`CellLibrary::is_seq` otherwise).
+pub fn is_seq_type(t: &str) -> bool {
+    t.contains("DFF") || MACRO_PREFIXES.iter().any(|p| t.starts_with(p))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos3 {
@@ -163,9 +185,24 @@ impl CellLibrary {
         }
         // ROM macros register their address in falling-launch flops, so the
         // design's flops must launch on the fall too
-        if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_ROM_")) && !lib.dff_fall {
+        let tape = crate::netlist::tape::PREFIX;
+        if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_ROM_") || c.cell_type.starts_with(tape)) && !lib.dff_fall {
             if matches!(dff, DffMode::Classic | DffMode::Pulse) {
-                panic!("ROM macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
+                panic!("ROM and tape macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
+            }
+            lib.use_dff_fall();
+        }
+        // the same for RAM macros (their inputs are held 30 rt or more after C)
+        if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_RAM_")) && !lib.dff_fall {
+            if matches!(dff, DffMode::Classic | DffMode::Pulse) {
+                panic!("RAM macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
+            }
+            lib.use_dff_fall();
+        }
+        // and for shift loops (D is held while the clock crosses the word)
+        if nl.cells.iter().any(|c| c.cell_type.starts_with(SHIFT_PREFIX)) && !lib.dff_fall {
+            if matches!(dff, DffMode::Classic | DffMode::Pulse) {
+                panic!("shift loop macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
             }
             lib.use_dff_fall();
         }
@@ -177,8 +214,195 @@ impl CellLibrary {
                 let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
                 lib.add_rom(&c.cell_type, init);
             }
+            if c.cell_type.starts_with(tape) && !lib.cells.contains_key(&c.cell_type) {
+                let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
+                lib.add_tape(&c.cell_type, init);
+            }
+            if c.cell_type.starts_with("$__AGNI_RAM_") && !lib.cells.contains_key(&c.cell_type) {
+                lib.add_ram(&c.cell_type);
+            }
+            if c.cell_type.starts_with(SHIFT_PREFIX) && !lib.cells.contains_key(&c.cell_type) {
+                lib.add_shift(&c.cell_type);
+            }
+        }
+        // per shape: the static bound of one loop's scheduled ticks (sign-off
+        // counts the design's own, VAN.TICK.1)
+        let loops: serde_json::Map<String, serde_json::Value> = lib
+            .macros
+            .iter()
+            .filter_map(|(t, m)| match &m.kind {
+                mem::MacroKind::Shift(meta) => {
+                    let spec = shift::ShiftSpec::new(meta.bits as i32, meta.len as i32, meta.layers as i32, meta.seg as i32);
+                    Some((
+                        t.clone(),
+                        serde_json::json!({
+                            "layers": meta.layers, "seg": meta.seg, "ticks_peak": meta.timing.as_ref().map(|s| s.peak),
+                            "ticks_per_advance": shift::activity(&spec).total(),
+                        }),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        if !loops.is_empty() {
+            crate::run::metric("shift_loops", loops);
         }
         lib
+    }
+
+    /// The shape of a tape bank of `depth` words: `macros.tape_slots` if
+    /// set. Else, with an output row (LATENCY 2), the densest of 32 and 16
+    /// words per plane whose estimated period floor x the sign-off margin
+    /// is at or below the target period (`signoff.period.period_rt`; no
+    /// target: 32, and the floor enters the STA like any other path).
+    /// Without the output row the access is on the design's own paths: 16.
+    pub fn tape_shape(depth: usize, bits: i32, latency: i32, tier: i32) -> Result<bank::BankSpec, String> {
+        let cfg = crate::config::get();
+        Self::tape_shape_for(depth, bits, latency, tier, cfg.macros.tape_out == crate::config::TapeOut::Early, cfg.macros.tape_slots, cfg.signoff.period.period_rt, cfg.signoff.period.margin)
+    }
+
+    /// `tape_shape` with the settings it reads given: `early` =
+    /// `macros.tape_out: early`, `forced` = `macros.tape_slots`, `target` = the target period, `margin`.
+    pub fn tape_shape_for(
+        depth: usize,
+        bits: i32,
+        latency: i32,
+        tier: i32,
+        early: bool,
+        forced: Option<i32>,
+        target: Option<u32>,
+        margin: f64,
+    ) -> Result<bank::BankSpec, String> {
+        let shape = |slots: i32| {
+            bank::shape(depth, bits, slots, latency, tier, early)
+                .ok_or_else(|| format!("no tape bank of {} words x {} bits with {} words per plane (latency {})", depth, bits, slots, latency))
+        };
+        if let Some(s) = forced {
+            return shape(s);
+        }
+        if latency < 2 {
+            return shape(16);
+        }
+        let dense = shape(32);
+        let (Ok(d), Some(target)) = (&dense, target) else { return dense.or_else(|_| shape(16)) };
+        let fits = |s: &bank::BankSpec| (bank::floor_of(s) as f64 * margin).ceil() <= target as f64;
+        if fits(d) {
+            return dense;
+        }
+        match shape(16) {
+            // 16 words per plane meet the target, or at least come closer
+            Ok(s) if fits(&s) || bank::floor_of(&s) < bank::floor_of(d) => Ok(s),
+            _ => dense,
+        }
+    }
+
+    /// Test library for a netlist whose only macros are tape banks: each
+    /// bank is a stand-in without blocks (pins in two rows, the first row's
+    /// bits under the D pins) with the given timing. For everything that
+    /// does not need the built macro: gate model, lockstep plan, STA.
+    #[cfg(test)]
+    pub(crate) fn with_fake_tapes(nl: &crate::netlist::Netlist, bt: bank::BankTiming) -> Self {
+        let mut lib = Self::new();
+        lib.use_dff_fall();
+        for c in nl.cells.iter().filter(|c| c.cell_type.starts_with(crate::netlist::tape::PREFIX)) {
+            if lib.cells.contains_key(&c.cell_type) {
+                continue;
+            }
+            let t = &c.cell_type;
+            let name = crate::netlist::tape::parse_name(t).unwrap();
+            let tier = rom::ROM_TIER_D;
+            let spec = Self::tape_shape(name.depth, name.bits, name.latency, tier).unwrap();
+            assert_eq!(spec.abits() as usize, crate::netlist::tape::addr_bits(name.depth));
+            let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
+            let mut data = rom::contents_from_init(init, name.depth, name.bits as usize);
+            data.resize(spec.words(), 0);
+            let mut ports = vec![mem::in_port_at("C", 0, 0), mem::in_port_at("EN", 2, 0)];
+            for i in 0..spec.abits() {
+                ports.push(mem::in_port_at(&format!("A[{}]", i), 4 + 2 * i, 0));
+            }
+            for b in 0..spec.bits {
+                ports.push(mem::out_port_at(&format!("D[{}]", b), 2 * b, 8));
+            }
+            let width = (4 + 2 * spec.abits()).max(2 * spec.bits);
+            let def = CellDef { name: t.clone(), width, height: 4, depth: 9, delay_ticks: bt.rf.access as u32, ports, blocks: Vec::new() };
+            let meta = bank::BankMeta {
+                spec: spec.clone(),
+                data,
+                flop_c: Vec::new(),
+                flop_q: Vec::new(),
+                flop_d: Vec::new(),
+                row1: (0..spec.bits).map(|b| Pos3::new(2 * b, -3, 6)).collect(),
+                cell0: Pos3::new(0, -4, 4),
+            };
+            lib.cells.insert(t.clone(), def);
+            lib.macros.insert(
+                t.clone(),
+                mem::MacroInfo { timing: bt.rf, kind: mem::MacroKind::Tape(std::sync::Arc::new(meta), bt), tier, keepout: Vec::new() },
+            );
+        }
+        lib
+    }
+
+    /// Generate a tape bank macro (`bank::bank`) from the words the
+    /// lowering read from the image (`netlist::tape`), its timing proven in
+    /// MCHPRS with these contents.
+    fn add_tape(&mut self, t: &str, init: &str) {
+        let name = crate::netlist::tape::parse_name(t).unwrap_or_else(|| panic!("bad tape macro name {}", t));
+        if mem::macro_tier() == 0 {
+            panic!("{}: tape macros are tier-only (macros.placement = edge is not supported)", t);
+        }
+        let tier = rom::ROM_TIER_D;
+        let spec = Self::tape_shape(name.depth, name.bits, name.latency, tier).unwrap_or_else(|e| panic!("{}: {}", t, e));
+        let pins = crate::netlist::tape::addr_bits(name.depth);
+        if spec.abits() as usize != pins {
+            panic!("{}: the shape has {} address pins, the netlist cell {}", t, spec.abits(), pins);
+        }
+        let mut data = rom::contents_from_init(init, name.depth, name.bits as usize);
+        data.resize(spec.words(), 0);
+        let (mut def, meta, bt) = bank::bank(&spec, &data).unwrap_or_else(|e| panic!("{}: tape bank proof failed: {:#}", t, e));
+        def.name = t.to_string();
+        def.delay_ticks = bt.rf.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        let keepout = mem::logic_keepout(&def);
+        log::info!(
+            "macro {}: tape bank {} words x {} bits ({} planes x {} stacks x {} words, latency {}{}), {}x{}x{} blocks ({} placed), D final {} rt and first moves {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, period floor {} rt raw, at most {} scheduled ticks per game tick, tier {} below the logic",
+            t, name.depth, name.bits, spec.planes, spec.stacks, spec.slots, spec.latency, if spec.early { ", D early" } else { "" }, def.width, def.height, def.depth,
+            def.blocks.len(), bt.rf.access, bt.d_min, bt.rf.setup, bt.rf.hold, bt.rf.min_high, bt.period_floor, bt.tick_peak, tier
+        );
+        // `tier` carries the body's depth: more than 3 planes do not fit a
+        // layer of the stack
+        let depth = bank::body_depth(&def);
+        self.cells.insert(t.to_string(), def);
+        self.macros.insert(
+            t.to_string(),
+            mem::MacroInfo { timing: bt.rf, kind: mem::MacroKind::Tape(std::sync::Arc::new(meta), bt), tier: depth, keepout },
+        );
+    }
+
+    /// Earliest change of a macro's outputs after C falls at its pin: what
+    /// the macro states (`MacroInfo::out_min`), else the clock-to-Q of the
+    /// falling-launch flop its inputs are registered in.
+    pub fn macro_out_min(&self, t: &str) -> i32 {
+        let c2q = self.get("$_DFF_P_").map_or(1, |d| d.delay_ticks as i32);
+        self.macros.get(t).and_then(|m| m.out_min()).map_or(c2q, |d| d.max(c2q))
+    }
+
+    /// Raw least period of the library's macros by themselves
+    /// (`MacroInfo::period_floor`); 0 without tape banks.
+    pub fn macro_period_floor(&self) -> i32 {
+        self.macros.values().map(|m| m.period_floor()).max().unwrap_or(0)
+    }
+
+    /// Bound on the scheduled block ticks of one cell of type `t` in one
+    /// game tick, where its generator states one (tape banks); a design
+    /// rule adds them over the cells that can fire in the same clock.
+    pub fn macro_tick_peak(&self, t: &str) -> u32 {
+        self.macros.get(t).map_or(0, |m| m.tick_peak())
     }
 
     /// Generate a ROM macro from its `$mem_v2` INIT bits. Timing: static
@@ -192,9 +416,24 @@ impl CellLibrary {
         let tier = rom::ROM_TIER_D;
         let words = 1usize << abits;
         let data = rom::contents_from_init(init, words, bits as usize);
-        let mux = rom::pick_mux(abits, bits);
-        let timing = rom::timing(abits, bits, tier, mux).unwrap_or_else(|e| panic!("{}: ROM timing failed: {:#}", t, e));
-        let (mut def, meta) = rom::rom(&rom::RomSpec { abits, bits, tier, mux }, &data);
+        // opt-in dense body (`macros.rom_wave`, docs/dense_rom.md); the pins
+        // and the read protocol are the classic ROM's
+        let wave_planes = crate::config::get().macros.rom_wave.filter(|&p| wave::fits(abits, bits, p));
+        let mux = if wave_planes.is_some() { 0 } else { rom::pick_mux(abits, bits) };
+        let (timing, mut def, meta) = match wave_planes {
+            Some(planes) => {
+                let spec = wave::WaveSpec { abits, bits, planes, tier };
+                let timing = wave::timing(&spec, &data).unwrap_or_else(|e| panic!("{}: wave ROM proof failed: {:#}", t, e));
+                let (def, meta, _) = wave::rom(&spec, &data);
+                log::info!("macro {}: wave ROM body, {} planes", t, planes);
+                (timing, def, meta)
+            }
+            None => {
+                let timing = rom::timing(abits, bits, tier, mux).unwrap_or_else(|e| panic!("{}: ROM timing failed: {:#}", t, e));
+                let (def, meta) = rom::rom(&rom::RomSpec { abits, bits, tier, mux }, &data);
+                (timing, def, meta)
+            }
+        };
         def.name = t.to_string();
         def.delay_ticks = timing.access as u32;
         for port in def.ports.iter_mut() {
@@ -213,6 +452,80 @@ impl CellLibrary {
         self.macros.insert(
             t.to_string(),
             mem::MacroInfo { timing, kind: mem::MacroKind::Rom(std::sync::Arc::new(meta)), tier, keepout },
+        );
+    }
+
+    /// Generate a RAM macro (`ram::ram`). Timing: static analysis of the
+    /// macro's blocks plus a redpiler spot check, cached by shape
+    /// (`ram::timing`). RAMs are always placed on the macro tier.
+    fn add_ram(&mut self, t: &str) {
+        let (abits, bits) = ram::parse_name(t).unwrap_or_else(|| panic!("bad RAM macro name {}", t));
+        if mem::macro_tier() == 0 {
+            panic!("{}: RAM macros are tier-only (macros.placement: edge is not supported)", t);
+        }
+        let tier = ram::RAM_TIER_D;
+        let planes = ram::pick_planes(abits, bits);
+        let timing = ram::timing(abits, bits, planes, tier).unwrap_or_else(|e| panic!("{}: RAM timing failed: {:#}", t, e));
+        let (mut def, meta) = ram::ram(&ram::RamSpec { abits, bits, planes, tier });
+        assert_eq!(def.name, t);
+        def.delay_ticks = timing.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        let keepout = mem::logic_keepout(&def);
+        log::info!(
+            "macro {}: RAM {}x{} in {} planes, {}x{}x{} blocks ({} placed), access {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, lowest plane {} below the logic, keep-out {:?}",
+            t, 1 << abits, bits, 1 << planes, def.width, def.height, def.depth, def.blocks.len(), timing.access, timing.setup,
+            timing.hold, timing.min_high, ram::body_depth(planes), keepout
+        );
+        self.cells.insert(t.to_string(), def);
+        // `tier` carries the depth of the lowest plane: a body deeper than
+        // the register file's does not fit a layer of the stack
+        self.macros.insert(
+            t.to_string(),
+            mem::MacroInfo { timing, kind: mem::MacroKind::Ram(std::sync::Arc::new(meta)), tier: ram::body_depth(planes), keepout },
+        );
+    }
+
+    /// Generate a shift loop macro (`shift::shift`), on the macro tier like
+    /// the RAM. Timing: static analysis of its blocks plus a redpiler spot
+    /// check, cached by shape (`shift::timed`).
+    fn add_shift(&mut self, t: &str) {
+        let (len, bits) = shift::parse_name(t).unwrap_or_else(|| panic!("bad shift loop macro name {}", t));
+        if mem::macro_tier() == 0 {
+            panic!("{}: shift loops are tier-only (macros.placement: edge is not supported)", t);
+        }
+        let spec = shift::configured(bits, len);
+        let (mut def, mut meta, st) = shift::timed(&spec).unwrap_or_else(|e| panic!("{}: shift loop timing failed: {:#}", t, e));
+        assert_eq!(def.name, t);
+        let timing = st.flow();
+        def.delay_ticks = timing.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        let keepout = mem::logic_keepout(&def);
+        let act = shift::activity(&spec);
+        log::info!(
+            "macro {}: shift loop of {} words x {} bits in {} layers, a rail repeater every {} stages, {}x{}x{} blocks ({} placed, {:.1} per bit), access {} rt after the fall, D setup {} / hold {} rt, ADV setup {} / hold {} rt, high >= {} rt, body {} below the logic, keep-out {:?}",
+            t, len, bits, spec.layers, spec.seg, def.width, def.height, def.depth, def.blocks.len(),
+            def.blocks.len() as f64 / (len as f64 * bits as f64), timing.access, st.rf.setup, st.rf.hold, st.adv.0, st.adv.1,
+            timing.min_high, shift::body_depth(spec.layers), keepout
+        );
+        log::info!(
+            "macro {}: an advancing clock runs at most {} scheduled ticks in one game tick, {} in all (static; Java Edition runs 65,536 per game tick in the whole world)",
+            t, st.peak, act.total()
+        );
+        meta.timing = Some(st);
+        self.cells.insert(t.to_string(), def);
+        self.macros.insert(
+            t.to_string(),
+            mem::MacroInfo { timing, kind: mem::MacroKind::Shift(std::sync::Arc::new(meta)), tier: shift::body_depth(spec.layers), keepout },
         );
     }
 
@@ -260,6 +573,21 @@ impl CellLibrary {
     pub fn capture_pins(&self, t: &str) -> Option<Vec<(String, i32, i32)>> {
         if let Some(m) = self.macros.get(t) {
             let d = self.cells.get(t)?;
+            // a shift loop's ADV is needed earlier and held shorter than its D
+            let adv = match &m.kind {
+                mem::MacroKind::Shift(meta) => meta.timing.as_ref().map(|s| (s.adv, (s.rf.setup, s.rf.hold))),
+                _ => None,
+            };
+            if let Some((adv, data)) = adv {
+                let of = |n: &str| if n == "ADV" { adv } else { data };
+                return Some(
+                    d.ports
+                        .iter()
+                        .filter(|p| p.direction == PortDirection::Input && p.name != "C")
+                        .map(|p| (p.name.clone(), of(&p.name).0, of(&p.name).1))
+                        .collect(),
+                );
+            }
             return Some(
                 d.ports
                     .iter()
@@ -291,6 +619,13 @@ impl CellLibrary {
         self.dff_fall = false;
         self.dff_pulse = true;
         self.compute_port_models();
+    }
+
+    /// The same library with the falling-edge-launch flops (tests of the hold analysis).
+    #[cfg(test)]
+    pub(crate) fn with_dff_fall(mut self) -> Self {
+        self.use_dff_fall();
+        self
     }
 
     fn use_dff_fall(&mut self) {
@@ -336,8 +671,12 @@ impl CellLibrary {
             return Ok(());
         }
         let list: Vec<String> = missing.iter().map(|(t, n)| format!("{} x{}", t, n)).collect();
-        let hint = if missing.contains_key("$mem_v2") {
-            "; a $mem_v2 register file needs synthesis.memories.regfile: macro (was AGNI_MEM_MACRO=1), or synthesize memories to flops"
+        let hint = if missing.keys().any(|t| crate::netlist::tape::is_module(t)) {
+            "; the banks of a weight tape need synthesis.memories.tape: macro"
+        } else if missing.keys().any(|t| shift::is_module(t)) {
+            "; the shift loop module agni_shift needs synthesis.memories.shift: macro (or read examples/shift/agni_shift.v in synthesis to build it from flops)"
+        } else if missing.contains_key("$mem_v2") {
+            "; a $mem_v2 register file needs synthesis.memories.regfile: macro (was AGNI_MEM_MACRO=1), any other memory with one write port synthesis.memories.ram: macro, or synthesize memories to flops"
         } else {
             ""
         };
@@ -990,5 +1329,48 @@ mod strength_tests {
         assert_eq!(port("$_MUX_", "A").min_strength, 1);
         assert_eq!(port("$_MUX_", "S").min_strength, 2);
         assert_eq!(port("$_MUX_", "B").min_strength, 4);
+    }
+}
+
+#[cfg(test)]
+mod genlib_tests {
+    use super::*;
+
+    /// Wire charged per gate in `examples/synth/agni.genlib` (`tools/synth/genlib.py --hop`).
+    const GENLIB_HOP: f64 = 2.0;
+
+    /// `examples/synth/agni.genlib` is the gate library abc maps on in the depth-aware
+    /// synthesis recipe (docs/synth_depth.md). It must describe this library: per gate,
+    /// delay = `delay_ticks` + the hop and area = the padded mass the die is sized from,
+    /// (width + place.spacing_x) x row pitch. A change of a cell's delay or footprint, or of
+    /// the default XOR / MUX variant, must regenerate it (`python tools/synth/genlib.py`).
+    #[test]
+    fn genlib_matches_library() {
+        let text = std::fs::read_to_string("examples/synth/agni.genlib").unwrap();
+        let lib = CellLibrary::new();
+        let pc = crate::placer::PlacerConfig::default();
+        let gates = ["NOT", "AND", "NAND", "OR", "NOR", "XOR", "MUX"];
+        let pitch = gates.iter().map(|g| lib.cells[&format!("$_{}_", g)].depth).max().unwrap() + pc.cell_spacing_z;
+        let mut seen = 0;
+        for line in text.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.first() != Some(&"GATE") || !gates.contains(&f[1]) {
+                continue;
+            }
+            let def = &lib.cells[&format!("$_{}_", f[1])];
+            let area: i32 = f[2].parse().unwrap();
+            assert_eq!(area, (def.width + pc.cell_spacing_x) * pitch, "{} area", f[1]);
+            // PIN * <phase> <load> <max load> <rise delay> <rise fanout delay> <fall delay> <fall fanout delay>
+            let pin = f.iter().position(|x| *x == "PIN").unwrap();
+            for k in [pin + 5, pin + 7] {
+                let d: f64 = f[k].parse().unwrap();
+                assert_eq!(d, def.delay_ticks as f64 + GENLIB_HOP, "{} delay", f[1]);
+            }
+            for k in [pin + 6, pin + 8] {
+                assert_eq!(f[k], "0", "{}: no load-dependent delay", f[1]);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, gates.len(), "every mapped gate is in the genlib");
     }
 }

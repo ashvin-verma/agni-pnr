@@ -1,0 +1,18 @@
+# picorv32_macro.yaml with the depth-aware netlist (docs/synth_depth.md) on 4 layers: 250 / 261 / 268 rt on
+# gpl seeds 1-3, against 364 / 361 / 382 rt with today's netlist on 4 layers. Netlist:
+# examples/picorv32/synth_macro_depth.ys (not tracked; in the corpus dir).
+design:
+  top: picorv32
+  netlist: C:/Users/ashvi/agni-pnr/tmp/corpus/picorv32_macro_depth.json
+synthesis:
+  memories:
+    regfile: macro          # was AGNI_MEM_MACRO=1; without it the netlist is rejected
+place:
+  layers: 4
+  engine: gpl
+test:
+  kind: cpu
+  cycles: 1100
+signoff:
+  lockstep:
+    dump: 0

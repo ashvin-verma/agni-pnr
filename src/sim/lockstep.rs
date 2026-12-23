@@ -39,6 +39,9 @@ pub struct PinMap {
     /// register-file macros: (cell id, per plane per word per bit the
     /// world position of the storage repeater)
     pub mems: Vec<(u32, [Vec<Vec<BlockPos>>; 2])>,
+    /// tape banks with an output row: (cell id, the world position of every
+    /// bit of the first row). The output row is the cell's D pins.
+    pub tapes: Vec<(u32, Vec<BlockPos>)>,
 }
 
 fn to_world(p: Pos3, origin: Pos3) -> BlockPos {
@@ -61,6 +64,7 @@ impl PinMap {
             inputs: HashMap::new(),
             outputs: HashMap::new(),
             mems: Vec::new(),
+            tapes: Vec::new(),
             cells: HashMap::new(),
             net_names: HashMap::new(),
             ports: Vec::new(),
@@ -99,6 +103,24 @@ impl PinMap {
                 };
                 m.mems.push((c.id, [plane(0), plane(1)]));
             }
+            if let Some(crate::celllib::mem::MacroKind::Tape(meta, _)) = lib.macros.get(&c.cell_type).map(|i| &i.kind) {
+                if meta.spec.latency >= 2 {
+                    m.tapes.push((c.id, meta.row1.iter().map(|q| to_world(*at + *q, origin)).collect()));
+                }
+            }
+            if let Some(crate::celllib::mem::MacroKind::Ram(meta)) = lib.macros.get(&c.cell_type).map(|i| &i.kind) {
+                // one copy of every word (the second "plane" stays empty)
+                let store: Vec<Vec<BlockPos>> =
+                    meta.store.iter().map(|w| w.iter().map(|q| to_world(*at + *q, origin)).collect()).collect();
+                m.mems.push((c.id, [store, Vec::new()]));
+            }
+            if let Some(crate::celllib::mem::MacroKind::Shift(meta)) = lib.macros.get(&c.cell_type).map(|i| &i.kind) {
+                // word i is what stage i holds: the gate model moves its
+                // words along with the loop, so the map stays the same
+                let store: Vec<Vec<BlockPos>> =
+                    meta.store.iter().map(|w| w.iter().map(|q| to_world(*at + *q, origin)).collect()).collect();
+                m.mems.push((c.id, [store, Vec::new()]));
+            }
             m.cells.insert(c.id, (c.name.clone(), c.cell_type.clone()));
             for p in &d.ports {
                 let Some(&net) = c.connections.get(&p.name).and_then(|v| v.first()) else { continue };
@@ -114,9 +136,23 @@ impl PinMap {
         }
         m
     }
+    /// Every first-row bit of the tape banks: (cell, bit, world position, the
+    /// gate model's value).
+    pub fn tape_bits(&self, gate: &PostPnrSim) -> Vec<(u32, usize, BlockPos, bool)> {
+        if self.tapes.is_empty() {
+            return Vec::new();
+        }
+        let rows: HashMap<u32, u64> = gate.tape_rows().into_iter().map(|(c, r1, _)| (c, r1)).collect();
+        self.tapes
+            .iter()
+            .flat_map(|(cid, row)| {
+                let want = rows.get(cid).copied().unwrap_or(0);
+                row.iter().enumerate().map(move |(b, pos)| (*cid, b, *pos, want >> b & 1 == 1))
+            })
+            .collect()
+    }
     fn is_dff(&self, id: u32) -> bool {
-        let t = &self.cells[&id].1;
-        t.contains("DFF") || t.starts_with("$__AGNI_RF_") || t.starts_with("$__AGNI_ROM_")
+        crate::celllib::is_seq_type(&self.cells[&id].1)
     }
     fn name(&self, net: NetId) -> &str {
         self.net_names.get(&net).map(|s| s.as_str()).unwrap_or("")
@@ -158,6 +194,7 @@ pub struct LockstepPort<'a> {
     /// samples at which a macro's stored contents differed from the gate model
     pub mem_wrong_cycles: usize,
     mem_checks: usize,
+    tape_checks: usize,
     /// the current sample's content check failed
     mem_bad: bool,
     prev_pin: HashMap<(u32, String), bool>,
@@ -253,6 +290,7 @@ impl<'a> LockstepPort<'a> {
             wrong_cycles: 0,
             mem_wrong_cycles: 0,
             mem_checks: 0,
+            tape_checks: 0,
             mem_bad: false,
             prev_pin: HashMap::new(),
             prev_gate: HashMap::new(),
@@ -312,6 +350,8 @@ impl<'a> LockstepPort<'a> {
     /// (both planes) against the gate model's memory. A mismatch counts as
     /// a wrong cycle.
     fn check_mems(&mut self) {
+        self.mem_bad = false;
+        self.check_tapes();
         if self.pins.mems.is_empty() {
             return;
         }
@@ -349,7 +389,37 @@ impl<'a> LockstepPort<'a> {
                 );
             }
         }
-        self.mem_bad = !bad.is_empty();
+        self.mem_bad |= !bad.is_empty();
+    }
+
+    /// The first row of every tape bank with an output row against the gate
+    /// model's (the output row is the bank's D pins, compared as pins). A
+    /// mismatch counts as a wrong cycle.
+    fn check_tapes(&mut self) {
+        if self.pins.tapes.is_empty() {
+            return;
+        }
+        let row_bits = self.pins.tape_bits(&self.gate);
+        let bits = row_bits.len();
+        let eng = &mut *self.mc.eng;
+        let bad: Vec<(u32, usize, bool)> =
+            row_bits.into_iter().filter(|&(_, _, pos, want)| eng.level_at(pos) != want).map(|(c, b, _, want)| (c, b, want)).collect();
+        if self.tape_checks == 0 {
+            println!("lockstep: tape bank first-row check on {} bits per sample", bits);
+        }
+        self.tape_checks += 1;
+        if !bad.is_empty() {
+            self.mem_wrong_cycles += 1;
+            if self.mem_wrong_cycles <= 3 {
+                println!(
+                    "lockstep cycle {}: {} tape first-row bits differ from the gate model, first (cell, bit, want) {:?}",
+                    self.abs_cycle,
+                    bad.len(),
+                    &bad[..bad.len().min(8)]
+                );
+            }
+        }
+        self.mem_bad |= !bad.is_empty();
     }
 
     /// Same check as the verbose path, without the diagnosis.
@@ -807,6 +877,8 @@ enum StateItem {
     /// one storage bit of a register-file macro: (index into `PinMap::mems`,
     /// plane, word, bit)
     Mem { m: usize, plane: usize, word: usize, bit: usize, cell: u32 },
+    /// one bit of a tape bank's first row: (index into `PinMap::tapes`, bit)
+    Row { t: usize, bit: usize, cell: u32 },
 }
 
 /// At-speed state sign-off: every sequential cell output and every
@@ -856,11 +928,14 @@ impl StatePlan {
         let launch_of = |ty: &str| -> i64 {
             if lib.dff_pulse && !lib.macros.contains_key(ty) { 0 } else { launch as i64 }
         };
-        let window = |cell: u32, d: i64, empty: &mut usize| -> (i64, i64) {
+        // `keep`: rt after the next launch for which the state is still
+        // there (0: it may move at once; a tape bank states its earliest
+        // change, `BankTiming::d_min` / `row1_min`)
+        let window = |cell: u32, d: i64, keep: i64, empty: &mut usize| -> (i64, i64) {
             let ca = clk_arr.get(&cell).copied().unwrap_or(0) as i64;
             let launch = launch_of(&pins.cells[&cell].1);
             let lo = ca + launch + d + g;
-            let hi = p + ca + launch - 1 - g;
+            let hi = p + ca + launch + keep - 1 - g;
             if lo > hi {
                 *empty += 1;
                 let m = (lo + hi) / 2;
@@ -875,7 +950,8 @@ impl StatePlan {
                 Some(m) => m.timing.access as i64,
                 None => lib.get(ty).map_or(1, |c| c.delay_ticks as i64),
             };
-            let (lo, hi) = window(*id, d, &mut empty);
+            let keep = lib.macros.get(ty).and_then(|m| m.out_min()).map_or(0, |k| k.max(0) as i64);
+            let (lo, hi) = window(*id, d, keep, &mut empty);
             for o in pins.outputs.get(id).map(|v| v.as_slice()).unwrap_or(&[]) {
                 w.push((lo, hi, StateItem::Pin { pos: o.pos, dense: gate.dense_net(o.net), cell: *id }));
             }
@@ -885,13 +961,40 @@ impl StatePlan {
                 .macros
                 .get(&pins.cells[cid].1)
                 .map_or(0, |m| m.timing.access as i64);
-            let (lo, hi) = window(*cid, d, &mut empty);
+            // a shift loop's words move after the RISE: stable from `settle`
+            // after it to the next one
+            let settle = match lib.macros.get(&pins.cells[cid].1).map(|m| &m.kind) {
+                Some(crate::celllib::mem::MacroKind::Shift(meta)) => meta.timing.as_ref().map(|t| t.settle as i64),
+                _ => None,
+            };
+            let (lo, hi) = match settle {
+                Some(s) => {
+                    let ca = clk_arr.get(cid).copied().unwrap_or(0) as i64;
+                    let (lo, hi) = (ca + s + g, p + ca - 1 - g);
+                    if lo > hi {
+                        empty += 1;
+                    }
+                    (lo.min((lo + hi) / 2), hi.max((lo + hi) / 2))
+                }
+                None => window(*cid, d, 0, &mut empty),
+            };
             for (pl, plane) in planes.iter().enumerate() {
                 for (wd, word) in plane.iter().enumerate() {
                     for b in 0..word.len() {
                         w.push((lo, hi, StateItem::Mem { m: mi, plane: pl, word: wd, bit: b, cell: *cid }));
                     }
                 }
+            }
+        }
+        // a tape bank's first row holds the word read at edge k from
+        // `row1_ready` after that fall until `row1_min` after the next one
+        // (its own window: with an output row it may end after the next
+        // edge, and the row is ready only just before the next fall)
+        for (ti, (cid, row)) in pins.tapes.iter().enumerate() {
+            let Some(t) = lib.macros.get(&pins.cells[cid].1).and_then(|m| m.tape()) else { continue };
+            let (lo, hi) = window(*cid, t.row1_ready as i64, t.row1_min.max(0) as i64, &mut empty);
+            for b in 0..row.len() {
+                w.push((lo, hi, StateItem::Row { t: ti, bit: b, cell: *cid }));
             }
         }
         // interval stabbing, sorted by window start
@@ -927,6 +1030,11 @@ impl StatePlan {
         } else {
             gate.mem_contents().into_iter().map(|(c, d)| (c, d.to_vec())).collect()
         };
+        let rows: HashMap<u32, u64> = if pins.tapes.is_empty() {
+            HashMap::new()
+        } else {
+            gate.tape_rows().into_iter().map(|(c, r1, _)| (c, r1)).collect()
+        };
         for (off, items) in &self.groups {
             let t = edge + off;
             for it in items {
@@ -938,9 +1046,18 @@ impl StatePlan {
                         let want = mems.get(cell).map_or(false, |d| d[*word] >> *bit & 1 == 1);
                         eng.probes.add(t, pins.mems[*m].1[*plane][*word][*bit], want, *cell)
                     }
+                    StateItem::Row { t: ti, bit, cell } => {
+                        let want = rows.get(cell).map_or(false, |r| r >> *bit & 1 == 1);
+                        eng.probes.add(t, pins.tapes[*ti].1[*bit], want, *cell)
+                    }
                 }
             }
         }
+    }
+
+    /// (offset after the edge, state bits read there) of every sample.
+    pub fn samples(&self) -> Vec<(u64, usize)> {
+        self.groups.iter().map(|g| (g.0, g.1.len())).collect()
     }
 
     /// Print the plan once.

@@ -354,7 +354,7 @@ fn build_model(
                 node,
                 m,
                 c2q: def.delay_ticks as i32,
-                c2q_min: if mac { c2q_dff } else { def.delay_ticks as i32 },
+                c2q_min: if mac { c2q_dff.max(lib.macro_out_min(&c.cell_type)) } else { def.delay_ticks as i32 },
                 fall,
             });
             for (port, setup, hold) in cps {
@@ -559,7 +559,7 @@ fn build_model(
         fixed,
         var: var.into_iter().map(|((u, v, kt, kh), c)| (u, v, c, kt, kh)).collect(),
         floor_h: if fall_any { MIN_LOW.max(macro_access) } else { NEG },
-        floor: 6.max(pulse_half),
+        floor: 6.max(pulse_half).max(lib.macro_period_floor()),
         h_min: MIN_HIGH.max(lib.macro_min_high()),
     };
     let mut var_sorted = model.var.clone();
