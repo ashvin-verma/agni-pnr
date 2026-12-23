@@ -1159,3 +1159,24 @@ chain of repeater latches per bit, one stage per word, moved one place per advan
   bounds the pick; a rail repeater at every stage is what spreads the wave. Never let two loops
   advance in one clock without adding their peaks.
 - **Geometry change = bump `shift::GEOMETRY_VERSION`** (the timing cache is keyed by it).
+
+## Depth-aware synthesis (2026-12-23, branch synth-depth)
+
+Note, tables and the proposal: `docs/synth_depth.md`. **Opt-in** (`SYNTH=depth`): no netlist, baseline or
+default changed; the only Rust change is a unit test.
+
+- **Recipe**: `abc -g AND,NAND,OR,NOR,XOR,MUX -script ../synth/depth.abc t:$_DFF* %n` (`examples/synth/depth.abc`,
+  `agni.genlib`). Select with `SYNTH=depth` in `examples/{rom,tpu,llm}/run.sh`, the `synth_*_depth.ys` scripts of
+  picorv32 / serv / sha256, or `python tools/synth/synth.py DESIGN OUT`.
+- **Causes, all in the abc call**: the default `-g` script runs `dc2`, which has no level control and
+  re-ripples the Brent-Kung carries (picorv32: 34 levels before abc, 66 after); Yosys runs one abc per (clock,
+  enable) domain (SERV 598 runs, SHA-256 24; the selection makes it one); the `-g` library is unit delay
+  (`agni.genlib` has `delay_ticks` + 2 rt per hop; test `celllib::genlib_tests`).
+- **Routed at 4 layers, medians, all on the full bar**: picorv32+macro 364 -> 261 rt, pico_soc_rf 340 -> 286,
+  SERV 219 -> 196 (31% fewer cells), SHA-256 458 -> 394. 2D: 405 -> 402, 349 -> 301, 336 -> 322, SHA-256 602 -> 647.
+- **Not for** SHA-256 (torches at 7 of 8 turn-offs, 8-19% more of them), pico_lm_rf (4%, noise), tpu16 (+9.8%
+  cells, no gain), pico_tdma8n_rf at 4 layers (no change).
+- **gpl `--in-rt`** (input arrival, 115 rt) is 40-150 rt late. `place.gpl_args: ["--in-rt", "0"]` at 4 layers: placement
+  period -3 to -12% on 4 of 7 designs, no loss on the others. Not in 2D on picorv32+macro (+5 to 10%; use 60).
+- Tools: `tools/synth/depth.py` (static depth), `equiv.sh` (formal equivalence), `verify.sh` (vectors against the
+  RTL), `runs_table.py` (tables from run directories), `genlib.py` (regenerate the library).
