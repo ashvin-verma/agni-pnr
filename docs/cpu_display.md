@@ -232,11 +232,13 @@ count goes on where it stopped.
 **The pack.** `tools/mc/schem2pack.py` turns `OUT/pico_disp.schem` + `.ports.json` +
 `.labels.json` into a data pack: 132 structure tiles and ten labels (the title, the two levers,
 `clock`, `trap` and one label per digit: the labels file groups the 84 pads into four `areas`).
-`tools/mc/loader.py PACK pico_disp --corner X Y Z --name cpu --forceload ... --ports ...
---view-lamps` adds `/function agni:cpu`: it force-loads the 1,190 chunks, moves the player to
-the viewpoint, and 15 s later places the tiles 12 at a time (the generator's tiles in the first
-batch, so the generator lands in one tick), then the labels and a message with the lever
-positions. The levers are on the west face, on the tiers of their pads: at 8 layers `run` at
+`tools/mc/loader.py PACK pico_disp --corner X Y Z --name cpu --ports ... --view-lamps` adds
+`/function agni:cpu`: it force-loads the 1,122 chunks, moves the player to the viewpoint, waits
+until every chunk is loaded and places the tiles 12 at a time (the generator's tiles in the first
+batch, so the generator lands in one tick), then the labels. The message with the lever positions
+comes only when one block of every tile and the 119 wall torches on tile seams are counted in
+place (23 of them hang on a block of a tile that is placed later; the game removes such a torch,
+so the loader sets those blocks first and the torches again at the end: `tools/mc/README.md`). The levers are on the west face, on the tiers of their pads: at 8 layers `run` at
 y 33 and `resetn` at y 21 of the schematic.
 
 At 20 TPS a clock cycle of 302 rt takes 30 s: `----` shows 90 s after `run` on, 0000 five
