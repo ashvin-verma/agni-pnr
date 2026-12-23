@@ -831,6 +831,8 @@ pub enum MacroKind {
     Rf(std::sync::Arc<RfMeta>),
     /// ROM (`rom::rom`), contents in the metadata
     Rom(std::sync::Arc<super::rom::RomMeta>),
+    /// 1R1W RAM of stacked planes (`ram::ram`)
+    Ram(std::sync::Arc<super::ram::RamMeta>),
 }
 
 /// A generated macro as the flow uses it.
