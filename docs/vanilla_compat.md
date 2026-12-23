@@ -465,6 +465,9 @@ monitor's hash over the position and tick of every turn-off.
 | romseq (93 cells) | all 122 cycles | 15,989 | 10,431 / 10,431 | 5 / 5 | 0 / 0 | `diag.burn_compare`, digest c8251479b7bc6fcf on both |
 | rombank16 (1,600 cells) | all 122 cycles | 28,781 | 252,688 / 252,688 | 7 / 7 | 0 / 0 | the same, digest 82a1a8fd2d30cb89 on both |
 | rombank32b (3,448 cells) | all 122 cycles | 50,306 | 673,122 / 673,122 | 7 / 7 | 0 / 0 | the same, digest 7c917e634f8e55dc on both |
+| ramtest: three RAM macros | all 364 cycles | 79,569 | 83,793 / 83,793 | 4 / 4 | 0 / 0 | `diag.burn_compare`, digest 47da8f71260dfa95 on both |
+| VexRiscv + register-file macro, wishbone harness | cycles 0-99, 275-374 (hot) of 509 | 80,230 | 299,265 / 299,265 | 5 / 5 | 0 / 0 | `diag.burn_compare`, digest f2d1423c4d4a17e2 on both |
+| picorv32 p11, program harness (3 programs) | cycles 0-99, 1956-2055 (hot) of 2,967 | 94,830 | 239,994 / 239,994 | 4 / 4 | 0 / 0 | `diag.burn_compare`, digest cdf0bd669c5dee75 on both |
 | pico_tdma8n SoC (16,169 cells), signed-off world | 60 cycles on its own clock | 28,810 | 213,294 / 213,294 | 3 / 3 | 0 / 0 | `sim-world` with and without `--interp all`, digest a1257062ea0b8849 on both |
 | vx_soc2 GPU SoC (36,255 cells, 115,556 torches), signed-off world | 30 cycles on its own clock | 15,400 | 458,847 / 458,847 | 2 / 2 | 0 / 0 | the same, digest c3a85fd1ae1d9944 on both |
 
