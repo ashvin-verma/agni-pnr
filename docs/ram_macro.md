@@ -164,7 +164,7 @@ zeros, and clocks with the write enable low while both addresses and the data wa
 ### 2.3 Tests (`cargo test ram_tests::`)
 
 All on both the interpreted engine and redpiler where the test says "both". Results of
-`cargo test --profile fast ram_tests::` (9 passed, 9 ignored) and of the ignored ones run so far:
+`cargo test --profile fast ram_tests::` (9 passed, 9 ignored) and of the ignored ones that were run:
 
 | test | what | result |
 |---|---|---|
@@ -176,15 +176,18 @@ All on both the interpreted engine and redpiler where the test says "both". Resu
 | `ram_spot_check_rejects_bad_timing` | the negative control: the spot check must fail with half the access, with hold 0 and with a high time of 8 rt; 16 x 4 in 1 and 2 planes | pass (all six are rejected) |
 | `ram_timing_64x32` (ignored, 1 min) | as the timing tests, a shape of the size the tpu uses | pass: static 91, engine 87 |
 | `ram_min_high_sweep` (ignored) | the high time lowered until the spot check fails, three shapes | pass (2.1) |
-| `ram_sweep` (ignored, 4 min) | builds and times the 22 shapes of section 5 | pass |
+| `ram_sweep`, `ram_sweep_1024x64` (ignored, 4 and 1.5 min) | build and time the 23 shapes of section 5 | pass |
+| `ram_timing_1024x32` (ignored, 5 min) | the deepest shape, 16 planes, 3.5 M blocks: static timing, then the spot check at exactly that timing | pass: static 143, engine 139 (268 cycles) |
+| `ram_every_cell_64x8_p8` (ignored) | every cell of 64 x 8 in 8 planes, as above | pass: 512 cycles, 512 storage bits compared per cycle, engine 63 against 67 static |
+| `ram_random_64x32` (ignored) | 400 random cycles on 64 x 32 in 2 planes | pass: engine 87 against 91 static |
 
 **Read during write**: the word being written is read at the same edge in every-cell and in
 the spot check of every shape (the new data must come out, within the static access: it is the
 critical path); a word is read while a blocked write of the opposite data is aimed at it; and
 one corner is read while another is overwritten (2.2).
 
-Not run yet: `ram_timing_128x32`, `ram_timing_1024x32`, `ram_every_cell_64x8_p8`,
-`ram_random_64x32`, `ram_sweep_1024x64`, `ram_sweep_4096` (ignored, minutes each).
+Not run: `ram_timing_128x32` (between two shapes that are), `ram_sweep_4096` (4096 words:
+10 M blocks and more per shape, several GB).
 
 ## 3. Choices
 
@@ -259,7 +262,7 @@ every run, for proving the check (section 6).
 ## 5. Shapes
 
 Every row is a macro built by the generator and timed from its own blocks (`cargo test --profile
-fast ram_sweep -- --ignored`, 216 s for the 22 shapes): the size and the block count are counted
+fast ram_sweep -- --ignored`, 216 s for 22 shapes, and `ram_sweep_1024x64`, 78 s): the size and the block count are counted
 **[M]**, the timing is static **[S]**. x, y, z are the bounding box, tier risers included; "placed
 blocks" is every block the macro places (supports and periphery included); footprint is x * z,
 box is x * y * z, both divided by the bits stored. Setup is 5 rt and the write-through access is
@@ -288,6 +291,7 @@ the read access + 10 in every row, so "access" (the number the flow uses) is "re
 | 512 x 32 | 16 | 412 | 70 | 421 | 1,796,513 | 109.7 | 10.6 | 741 | 125 | 115 | 29 | 61 |
 | 1024 x 32 | 8 | 428 | 38 | 901 | 3,361,099 | 102.6 | 11.8 | 447 | 159 | 149 | 30 | 63 |
 | 1024 x 32 | 16 (auto) | 428 | 70 | 613 | 3,499,883 | 106.8 | 8.0 | 560 | 143 | 133 | 30 | 63 |
+| 1024 x 64 | 16 (auto) | 684 | 70 | 613 | 5,950,731 | 90.8 | 6.4 | 448 | 175 | 165 | 46 | 87 |
 | 256 x 64 | 4 | 652 | 22 | 469 | 1,396,967 | 85.3 | 18.7 | 411 | 147 | 137 | 44 | 83 |
 | 256 x 64 | 8 (auto) | 652 | 38 | 325 | 1,457,239 | 88.9 | 12.9 | 491 | 139 | 129 | 44 | 83 |
 
@@ -305,8 +309,13 @@ What the table says:
 - **Access against depth**: in one plane it grows by 6 blocks of column per word (87, 105,
   139, 205 rt at 32, 64, 128, 256 words of 32 bits). At the best plane count it is 81, 87, 97,
   107, 125, 143 rt from 32 to 1024 words: a doubling of the depth costs 6 to 18 rt.
+- **The deepest shape is also proven in the engine**: 1024 x 32 in 16 planes, 3.5 M blocks,
+  spot check in redpiler at exactly its static timing: worst access 139 rt against 143 static
+  (`ram_timing_1024x32`, 268 cycles, 290 s) **[M]**. 1024 x 64 (5.95 M blocks) has its static
+  timing only.
 - **Hold and the clock high time follow the width**: hold 25 to 30 rt and high 53 to 63 rt at
-  32 bits (1 and 2 rt more per address bit: two more flop slots), 44 and 83 at 256 x 64. The hold is the clock's travel along the flop row
+  32 bits (1 and 2 rt more per address bit: two more flop slots), 44 and 83 at 256 x 64, 46 and
+  87 at 1024 x 64. The hold is the clock's travel along the flop row
   against the pin risers; the high time is the write window closing from the west end of a row
   while the next data enters each column (2.1).
 
@@ -331,70 +340,201 @@ merges master; their results replace this paragraph.
 
 Filled in with the 1024 x 64 measurement and the tpu comparison (next commit).
 
-## 8. A memory that is only read in address order (estimate, not built)
+## 8. Shift loop: a store read and written in address order
 
-Question: a key/value cache is written once per token and scanned from entry 0 to entry t at
-every step. Does giving up random access buy density? Everything in this section is **[E]**:
-geometry worked out by hand from the same redstone rules the generators use, nothing built.
+State: **designed and modelled, not built.** The behavioural model, the bank and their
+testbench exist (`examples/shift`, 8.6); every size, delay and tick count in this section is an
+estimate **[E]** from `D:/agni-ops/ram-macro/jobs/loop_est.py`, a formula-level mirror of the
+planned generator. The block-level generator, its static timing and its engine proof replace
+them (8.9).
 
-**Keeping the RAM cell does not buy much.** Replacing the two decoders by a one-hot token that
-walks down the rows (a shift chain beside the array, one stage per row) removes the literal
-columns: 168 of 684 blocks of width at 1024 x 64, 172 of 428 at 1024 x 32, less about 10 for
-the chain. That is 1.3 to 1.6 times less footprint. The cell (48 blocks^2 on a 4-level pitch,
-192 blocks^3 per bit), the bit lines and the access against depth all stay.
+Question: a key/value cache is written once per token and scanned from entry 0 at every step.
+Does giving up random access buy density? Keeping the RAM cell and replacing the decoders by a
+walking one-hot select does not: it removes the literal columns (168 of 684 blocks of width at
+1024 x 64) and leaves the cell, the bit lines and the access. Moving the data instead of the
+select does: a shift loop, one chain per bit of the word, one stage per word.
 
-**Moving the data instead of the select does.** A read in address order needs no select at
-all if the words come to the reader: a shift loop, one chain per bit of the word, one stage per
-word, shifted one place per clock. The stage is the library flop's master and slave and nothing
-else, and the two lock lines are shared along the chain:
+### 8.1 Stage and rails
 
 ```
 one layer from above; data runs along z, 2 blocks per word; the pattern repeats every 8 in x
 
- x:    0     1     2     3     4     5     6     7     (8 = 0 of the next pair)
-       chain lock  rail  lock  chain lock  rail  lock
-                   A                       B
- z=0   M  <- [<]   ==    [>] -> M    .     ==    .        M: master, locked while rail A is high
- z=1   S     .     ==    .      S <- [<]   ==    [>] ->   S: slave, locked while rail B is high
- z=2   M  <- [<]   ==    [>] -> M    .     ==    .        (the S of the chain at x = 0 is locked
- z=3   S     .     ==    .      S <- [<]   ==    [>] ->    from x = -1, the previous pair's rail B)
+ x:   -2    -1     0     1     2     3     4     5     6
+      rail  lock   chain lock  rail  lock  chain lock  rail
+      B                        A                       B
+ z=0   ==    .     M  <- [<]   ==    [>] -> M    .     ==      M: master, locked while rail A is high
+ z=1   ==    [>] -> S    .     ==    .      S <- [<]   ==      S: slave, locked while rail B is high
+ z=2   ==    .     M  <- [<]   ==    [>] -> M    .     ==
+ z=3   ==    [>] -> S    .     ==    .      S <- [<]   ==
 
- M, S: repeaters facing +z, each fed by the one before it (no dust in the chain)
- [<] [>]: lock repeaters reading the rail, facing into the side of M or S
- ==: rail dust along z (A = clock, B = inverted clock), repeated at a z that has no tap
+ M, S: repeaters in a row, each fed by the one before it (no dust in the chain), delay 2
+ [<] [>]: lock repeaters (delay 1) reading the rail, facing into the side of M or S
+ ==: rail dust along z; A = the gated clock, B = its inverse; a repeater every s stages
 ```
 
-A stage is safe for the same reason the library flop is: a latch whose lock arrives no later
-than its input changes keeps its value, and the latch's own delay is the margin. The two rails
-have their repeaters one block apart, so that margin has to cover 1 rt of skew between them:
-a delay-2 setting on the chain repeaters, which costs no blocks.
+- A stage is the library flop's master and slave and nothing else: 2 x 4 blocks of floor, 6
+  components and their 6 supports. A bit has two chain lanes that share rail A; rail B is
+  shared with the neighbouring bit. Layers are 2 levels apart (components on a floor, the next
+  floor directly above the layer below): **16 blocks^3 and 12 placed blocks per bit** in the array.
+- **Rails are a travelling wave.** Every rail is fed at the north end and has a repeater every
+  s stages (s = 8: the longest dust run; s = 1: a repeater between every two taps). The A
+  repeaters sit at odd z and the B repeaters at even z of the same stage boundary, so both
+  rails step between the same two stages. A stage's clock is the pin's clock delayed by a
+  fixed number of rt; adjacent stages differ by 0 or 1 rt.
+- **Why a stage is safe.** At a rise M(k+1) must be locked before the new output of S(k)
+  reaches it: `TA(k+1) - TB(k) <= d_S - 1`. At a fall S(k) must be locked before M(k) opens
+  onto it: `TB(k) - TA(k) <= d_M - 1`. With delay-2 latches that is 1 rt of lag in the
+  direction of the data; a stage that is clocked earlier than the one before it only gives up
+  setup. A scheduled change of a repeater that is locked when its tick comes does not happen
+  (MCHPRS, and the Minecraft Wiki's description of a locked repeater), which would allow 3 rt;
+  the generator does not use that: where the static lag is 2 (a chain lane whose two rails
+  are separated by a feed repeater, at a rail step) it sets that latch to delay 3.
+- **Passes and turns.** A pass is one lane of one layer, n stages. In a layer lane a runs
+  south and lane b runs back north (a dust U-turn at the south end); at the north end the
+  chain steps down to the next layer in the same lane (a 2-dust stair whose support block
+  feeds the next master, the RAM's trick) and the lane directions swap. The last layer has a
+  single pass, so the chain starts on the north face (D) and ends on the south face (Q), the
+  macro convention. L = n (2 NL - 1) stages, less an even number taken out of one hairpin, so
+  any L is built. With the wave: a pass running south has the downstream stage later by 0 or
+  1 rt, a pass running north has it earlier, a U-turn joins two stages of the same z, a step
+  down goes to a layer that is 1 rt later.
 
-- 4 blocks of x per chain, 2 of z per word, 2 levels per layer (components on a floor, the
-  next layer's floor directly above): **16 blocks^3 and 12 placed blocks per bit** in the
-  array, against 192 and about 60 for the RAM cell. With the turns at the ends of a serpentine,
-  the rail drivers and the head, about **18 blocks^3 and 13 blocks per bit**.
-- The reader sits at one fixed stage (the head), so the access does not depend on the depth:
-  the head's slave changes a few rt after the clock, about 10 to 15 rt to the pin. A write is a
-  2:1 mux per bit at the head (recirculate, or take the new word when its slot passes).
-- 262 kbit (4096 words of 64 bits, or any other split of a fixed scan order): 64 chains of
-  8,192 blocks, folded 16 times: about 256 x 32 x 520 = 4.3 M blocks^3 of array, **about 4.7 M
-  blocks^3 and 3.4 M blocks in all**. Section 7 gives the same memory in RAM macros.
+### 8.2 Head, hold and the clock
 
-What it costs:
+- **Pins** (fixed, as the model of 8.6): C, ADV, `D[W]` on the north face, `Q[W]` on the south
+  face. Recirculation and writing are a 2:1 mux per bit in standard cells outside the macro,
+  with its select from the user's logic (`agni_shift_bank.v`): the macro itself only shifts.
+- **Hold = a gated clock at the root of the rail tree.** ADV goes through a latch that is
+  transparent while C is low (as `dffe_pos` does), and the rails carry `G = C and E`: rail A is
+  G, rail B its inverse. While ADV is low the rails rest in the state of every low phase (A
+  low, masters transparent; B high, slaves locked) and **no block of the loop changes**. The
+  enable has settled before C rises, so an enabled pulse is the pin's pulse, whole: the first
+  shift after a hold has the timing of any other shift, and there is nothing to restart.
+- **The rail tree has a fixed latency by construction** and is inside the macro: pin riser,
+  gate (2 torch levels), a trunk down the layers (1 rt per layer), a feed row per layer along
+  x from the centre (1 rt per 16 blocks), a tap per rail (A: two repeaters; B: a repeater and
+  a torch), then the rail (1 rt per s stages). The static timing reports the earliest and the
+  latest stage clock (T0 = about 7 rt and T_max = T0 + W/4 + NL - 1 + n/s).
+- **To the design's clock tree the loop is one sink**, as the RAM: nothing is added to clock
+  insertion. The loop's latency shows in its own four numbers plus one:
+  D hold = the first master's lock (T0 + W/4 + guard, 19 to 27 rt: the RAM's);
+  Q access = the last stage's clock + its output latch and riser (Q changes after the last
+  stage's own fall, never while C is high);
+  min high = a pass's rail travel, n/s + 6, so that only one wave is on a rail at a time
+  (the tick bound of 8.4 assumes it; the latches themselves need 6);
+  **min low** = T_max + 6: every stage has taken its new value before the next rise. This is
+  new: the RAM's low requirement is below its access. `MacroKind::Shift` carries it and
+  `CellLibrary::macro_min_low()` joins the period floor (additive, as `macro_min_high`).
+  The hold-planned high time of a design is unaffected in practice: 45 rt for 512 x 64,
+  against 83 to 87 for a 64-bit RAM.
 
-- **A step is a full turn of the loop.** The loop has a fixed length L; scanning the t + 1
-  valid entries takes L clocks, not t + 1. Over a generation from an empty context that is
-  twice the clocks of a RAM scan; at full context it is the same. Splitting the loop into
-  segments that are bypassed while empty brings it back to within one segment (a 2:1 mux per
-  bit per segment). No entry can be read twice or out of order without another turn.
-- **A new primitive through the flow.** `$mem_v2` cannot express it. It needs its own cell
-  (lowered from a shift-register module or instantiated as a black box), its own gate model,
-  and a storage map for the lockstep check whose word index advances every clock. The proof
-  recipe carries over: static timing of the rails against the chain, then a spot check.
-- **Every stored bit moves every clock**: up to six repeater changes per bit per clock (two
-  latches, two locks on and off), about 1.5 M component updates per clock at 262 kbit. No torches in the array, so no burnout question, but
-  the at-speed simulation pays for it.
-- A body 32 levels deep stays under the stack, as a RAM of more than two planes does.
+### 8.3 Contents at time zero, reset
+
+All zeros: the generator places every repeater unpowered, and the settled state with C and
+ADV low (A low, B high) is exactly that. It survives the vanilla export, which loads the
+settled world unprimed. An image at time zero is possible the same way (the stored bits as
+powered, locked slaves and their masters in the settled schematic) and is **not built**: the
+weight-tape use is dropped. There is no reset pin; a design's reset does not touch the
+contents. A loop is cleared by one turn of writes, and the bank's position counters may only
+be reset while every loop is at its start (power-up).
+
+### 8.4 Activity and the 65,536 limit
+
+Java Edition runs at most 65,536 scheduled block ticks per game tick (Minecraft Wiki, Tick),
+one budget for the whole world; MCHPRS has no such cap. Every repeater change is one scheduled
+tick. Per stage and clock edge: two lock repeaters, at most one latch, and 1/s rail
+repeaters, so up to 6 + 2/s per bit per advancing clock, 5/8 of it whatever the data.
+
+A rail front reaches s stages per rt in every lane of every layer, so a loop in flight
+schedules about **(6 s + 2) W NL ticks per game tick** for n/s game ticks after each edge: the
+peak depends on the word width, the layers and the rail spacing, not on the length.
+
+- All 262 kbit shifting on one edge with 16-block rails: about 1.7 M ticks per clock in a
+  plateau far over the cap. Not built.
+- **Loops of 32 to 64 kbit, banked in the netlist, one advancing per clock** (8.6): the design
+  sees one loop's profile. The generator picks NL and s for the smallest box with the peak
+  under a budget (4,096, 6% of the cap; a config knob when built).
+- **The macro exports its profile**: scheduled ticks per rt after the C pin's rising and
+  falling edge (`MacroKind::Shift`), so a design-level rule can add the macros and the logic
+  at their clock arrivals. The proof counts it twice: this static profile from the rail
+  arrival times, and the due ticks of the interpreted engine in the macro's own spot check.
+  Sign-off's measurement is VAN.TICK.1 (branch burnfast), not a second one here.
+
+| words x bits | layers | stages per pass | rail segment s | x | y | z | box per bit | blocks per bit | Q access | D hold | min high | min low | ticks per clock | peak per game tick | at rt | of 65,536 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 16 x 8 | 2 | 6 | 8 | 72 | 10 | 54 | 303.8 | 19.2 | 20 | 13 | 8 | 16 | 1,008 | 148 | 10 | 0.2% |
+| 64 x 16 | 3 | 14 | 8 | 136 | 12 | 70 | 111.6 | 14.0 | 24 | 15 | 8 | 20 | 7,328 | 780 | 12 | 1.2% |
+| 256 x 32 | 6 | 24 | 8 | 264 | 18 | 90 | 52.2 | 12.7 | 32 | 19 | 8 | 28 | 53,952 | 3,212 | 16 | 4.9% |
+| 256 x 64 | 6 | 24 | 8 | 520 | 18 | 90 | 51.4 | 12.7 | 40 | 27 | 8 | 36 | 107,904 | 3,372 | 18 | 5.1% |
+| **512 x 64** (32 kbit) | 7 | 40 | 1 | 520 | 20 | 122 | 38.7 | 12.4 | 78 | 27 | 45 | 74 | 268,928 | 3,328 | 32 | 5.1% |
+| 1024 x 32 (32 kbit) | 10 | 54 | 1 | 264 | 26 | 150 | 31.4 | 12.2 | 87 | 19 | 59 | 83 | 264,576 | 2,432 | 27 | 3.7% |
+| 1024 x 64 (64 kbit) | 8 | 70 | 1 | 520 | 22 | 182 | 31.8 | 12.2 | 109 | 27 | 75 | 105 | 540,672 | 3,840 | 33 | 5.9% |
+| 512 x 64, one layer, s = 8 | 1 | 512 | 8 | 520 | 8 | 1066 | 135.3 | 12.2 | 96 | 27 | 69 | 92 | 205,184 | 1,600 | 26 | 2.4% |
+
+x, y, z include the tier risers, as the RAM table of section 5 (the body is 6 levels
+shallower); "ticks per clock" is the worst case of one advancing clock (every bit changing,
+both edges); "at rt" is the rt after the pin's edge with the peak. The box per bit is 31 to
+52 blocks^3 for loops of 8 kbit and more, the placed blocks 12 to 13 per bit.
+
+For the runs: a 32 kbit loop is up to 0.27 M scheduled ticks per advancing clock, in the
+at-speed and the every-pin run alike (redpiler) and in the burnout window (interpreted
+engine, 200 clocks: up to 54 M ticks). The cost of that on both engines is not measured
+yet. The loop's torches are the three of the gate and one per B tap (W + 1 per layer), each
+with one turn-off per advancing clock: no burnout question.
+
+### 8.5 Into the flow
+
+| step | what |
+|---|---|
+| RTL | the named module `agni_shift #(.W, .L)` (C, ADV, D, Q). Not inferred from a shift-register array: a recognised pattern would be fragile, and `$mem_v2` cannot express it |
+| lowering | with `synthesis.memories.shift: macro` the module is a black box for Yosys and becomes the cell `$__AGNI_SHIFT_{L}x{W}_`; with `none` (default) the behavioural model is synthesised to flops, so the same RTL runs either way |
+| library | generator + plane pick (NL, s) + static timing + spot check per shape, cached, as the RAM |
+| gate model | `sim::redstone`: L words kept in **physical order** and rotated on every advancing edge (word i = stage i), Q = word L - 1 |
+| lockstep | `PinMap.mems`: word i = the slave repeaters of stage i. Because the model rotates, the map is fixed and the existing compare (at-speed state probes and the every-pin contents compare of section 4) works unchanged. A stage's slave is stable from T_max + 3 rt after a rising edge to the next rising edge |
+| LVS, DRC, hold, burnout | a macro like the others: a block template and its timing numbers |
+
+### 8.6 Model and bank (built)
+
+`examples/shift/agni_shift.v` (the macro's behaviour and its exact latency),
+`examples/shift/agni_shift_bank.v` (K loops, one ADV each, the Q mux, the recirculate / write
+mux, rewind), `examples/shift/shift_tb.v`: `sh examples/shift/run.sh`, 643 checks, 0 errors
+**[M]**; six deliberate faults in the two models each fail it. This is the interface handed
+to the transformer work; its pins and latency are fixed.
+
+Latency: number the rising edges that sample ADV = 1 as advancing edges 0, 1, 2, ... The word
+on D at advancing edge k is on Q after advancing edge k + L - 1 (in the macro: after the
+falling edge of that cycle) and stays until the next advance; a register on Q that shares ADV
+captures it at advancing edge k + L. Edges with ADV low change nothing and do not count.
+
+### 8.7 What it costs
+
+- **A scan is whole loops.** Reading t words from the start costs t clocks rounded up to a
+  multiple of L, and going back to word 0 costs the rest of the current loop's turn (the
+  bank's `busy`). No word can be read twice or out of order without another turn.
+- **Min low and a longer access than a small RAM's**: 78 rt for 512 x 64 against 43 to 91
+  for RAMs up to 64 x 32, but below every RAM of 512 words and more (125 to 175).
+- **A new primitive through the flow** (8.5), with its own proof.
+- A body of 14 to 20 levels stays under the stack, as a RAM of more than two planes.
+
+### 8.8 Against the RAM, for 262 kbit (4096 x 64)
+
+| | RAM: 4 macros of 1024 x 64, 16 planes **[M]**, **[S]** | loop: 8 macros of 512 x 64 **[E]** |
+|---|---|---|
+| placed blocks | 23.8 M (90.8 per bit) | about 3.3 M (12.4 per bit) |
+| box | 117 M blocks^3 (448 per bit) | about 10 M blocks^3 (39 per bit) |
+| footprint | 1.68 M blocks^2 | about 0.51 M blocks^2 |
+| access, hold, min high | 175, 46, 87 rt | about 78, 27, 45 rt, and min low 74 |
+| read | any word, 1 clock | in order; a scan of t words is t clocks rounded up to 512 |
+| scheduled ticks | a row and a column per access | up to 0.27 M per advancing clock, peak about 3,300 per game tick |
+
+### 8.9 To build (after the RAM macro is merged)
+
+The generator (`src/celllib/shift.rs`, a new file), static timing of the rails against the
+chain (the two inequalities of 8.1 for every adjacent pair, the tick profile), the engine
+proof per shape (write a pattern, turn the loop many times, hold in the middle, read every
+word; a walking pattern for neighbour disturbance; the measured peak of due ticks), lowering,
+gate model, storage map, `macro_min_low`, and a small demonstration design to the full bar.
+Then the measured version of 8.8.
 
 Denser still, and not recommended: one latch per bit with an unlock pulse of exactly 1 rt
 travelling against the data (about 5 blocks^3 per bit), which hangs correctness on a pulse
