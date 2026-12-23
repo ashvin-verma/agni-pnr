@@ -6,6 +6,7 @@ mod complex;
 pub mod comparator;
 pub mod mem;
 pub mod rom;
+pub mod bank;
 pub mod wave;
 pub mod macro_sta;
 #[cfg(test)]
