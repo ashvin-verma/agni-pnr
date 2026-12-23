@@ -522,6 +522,16 @@ chip above, no torch of any of them passes 5:
 Not in the table: `vx_soc` (no signed-off world kept). Each figure holds for the stimulus of that run.
 Logs: `D:/agni-ops/burnfast/logs/every_*.log`.
 
+**What a burnout figure covers.** Every figure here is for the vectors that were run: another program or
+other data makes other glitch trains. Where the reserve is large this matters little: the CPUs, the
+systolic arrays, the GPU and the displays stand at 3 to 5 turn-offs of 8. Where it is one turn-off it
+matters: SHA-256 (at most 7 on its vectors) and the LM chip, whose repaired build is clean on its own
+text and burns another torch with another prompt or seed (docs/llm_chip.md section 4.4). A design like
+that is signed off for its workload. Filters for the torches of several workloads (`sim-world
+--hot-out`, `signoff.burn_torches`, `signoff.burn_period` to bound the cost) lower the risk and do not
+remove it: on the LM chip they took the torches at 7 from about 190 to about 25 for 2 % of the clock,
+and one of four texts still burned one torch.
+
 **Measured: time (2026-12-23).** Wall time of the same measurement on both engines. The machine
 was shared with other jobs all day, so compare within a row; "archived" figures are sign-offs of
 2026-12-09 to 2026-12-23 on the interpreted engine.

@@ -1128,6 +1128,12 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   most 7 turn-offs (l4a, 544 rt) and 6 (l4a_m7, 557 rt, 33 glitch filters). Every cycle measured: one torch at 8
   in each, at cycles 1,609 and 2,120, both outside the windows (docs/vanilla_compat.md 3.3). A verdict from
   `window` mode on the interpreted engine says nothing about the other cycles.
+- **A burnout figure holds for the vectors that were run.** The LM chip `l4a_e8` (signed off 2026-12-23, every
+  cycle measured, at most 7) is good for its own text: three other prompts / seeds each burn a torch
+  (docs/llm_chip.md 4.4). `sim-world --hot-out F` writes a run's hot torches, `signoff.burn_torches: F@7,G@7`
+  filters them before the first round, `signoff.burn_period` caps the period they may cost (the torches at 8
+  first, then by slack; every torch's fate is in the log). `world_cmd::tests::rom_swap` puts another program into
+  a signed-off world without a new route. Limit 7 on that chip costs 16 % of the clock (631 against 544 rt).
 - **The log equals the interpreted engine only on a world that agrees with itself.** Redpiler wakes a
   component when an input changes, the interpreted engine at any block update beside it: a stale component
   (a torch off on an unpowered block) can cost the log turn-offs. Never change a sign-off world with a bare

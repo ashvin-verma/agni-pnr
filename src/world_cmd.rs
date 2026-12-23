@@ -53,6 +53,11 @@ pub struct WorldArgs {
     /// instead of every tick (to compare with a measurement of these ticks)
     #[arg(long, conflicts_with = "interp")]
     measure: Option<String>,
+    /// Write every torch that reached 5 or more turn-offs in 30 rt here (JSON: `torches`, a list
+    /// of [x, y, z, most turn-offs], positions counted from the schematic's minimum corner):
+    /// what `signoff.burn_torches` reads
+    #[arg(long)]
+    hot_out: Option<PathBuf>,
     /// Trace file: `ports <names>`, then `e T name level` per watched change,
     /// `l T name level` per lever event and `s T <levels>` per sample (one
     /// 0/1 per port, in `ports` order). A line at T shows the state after T
@@ -256,6 +261,9 @@ pub fn run(a: &WorldArgs) -> Result<()> {
                 println!("  {} turn-offs at rt {:?}: torch at ({}, {}, {})", n, t, p.0 - o.0, p.1 - o.1, p.2 - o.2);
             }
         }
+        if let Some(f) = &a.hot_out {
+            crate::sim::burn_repair::write_torches(f, &schem, b)?;
+        }
         // one script on either engine prints the same digest: the same torches at the same ticks
         println!("VAN.BURN.2 digest {:016x} (position and tick of each of the {} turn-offs)", b.sig, b.offs);
         crate::run::metric("burnouts", b.burnouts);
@@ -313,6 +321,7 @@ mod tests {
                 ticks: 40,
                 interp: interp.map(String::from),
                 measure: None,
+                hot_out: None,
                 out: Some(out.clone()),
             };
             run(&a).unwrap();
@@ -329,5 +338,76 @@ mod tests {
             ],
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Another program in a signed-off chip without routing it again: the blocks of its ROM
+    /// macros are replaced by those of a netlist that differs in the ROMs' contents only (a ROM
+    /// macro's size and pins follow from its shape) and the world is settled again. For
+    /// experiments on a signed-off world (docs/llm_chip.md section 4.3); what the result does is
+    /// for the caller to check, by its outputs. `ROM_SWAP` names a JSON file: `set` (config
+    /// keys of the run), `old` and `new` (netlists), `init` (positions.json of the run), `world`
+    /// (its raw .schem), `origin` (route position of the schematic's corner), `out`.
+    #[test]
+    #[ignore]
+    fn rom_swap() {
+        use crate::{celllib::CellLibrary, netlist::parse_yosys_json, placer};
+        let job: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("ROM_SWAP").unwrap()).unwrap()).unwrap();
+        let txt = |k: &str| job[k].as_str().unwrap_or_else(|| panic!("{k}")).to_string();
+        let sets: Vec<String> = job["set"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        crate::config::install(&[], &sets).unwrap();
+        let nl = |k: &str| parse_yosys_json(&std::fs::read_to_string(txt(k)).unwrap()).unwrap();
+        let (old, new) = (nl("old"), nl("new"));
+        let (lo, ln) = (CellLibrary::for_netlist(&old), CellLibrary::for_netlist(&new));
+        let cfg = placer::PlacerConfig { cell_spacing_x: 8, cell_spacing_z: 8, ..Default::default() };
+        let pl = placer::place_from_init(&old, &lo, &cfg, std::path::Path::new(&txt("init")), 0.0, &Default::default()).unwrap();
+        let o: Vec<i32> = job["origin"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap() as i32).collect();
+        let raw = PathBuf::from(txt("world"));
+        let mc = McSim::load_unprimed(&raw).unwrap();
+        let w = &mc.world;
+        let (mut map, _) = mc.dump_settled((w.x_size * 16 - 8, w.y_size * 16 - 16, w.z_size * 16 - 8));
+        let kind = |b: &str| b.split('[').next().unwrap().to_string();
+        assert_eq!(old.cells.len(), new.cells.len());
+        for (a, b) in old.cells.iter().zip(&new.cells) {
+            assert_eq!((a.id, &a.name, &a.connections), (b.id, &b.name, &b.connections));
+            let (da, db) = (lo.get(&a.cell_type).unwrap(), ln.get(&b.cell_type).unwrap());
+            let blocks = |d: &crate::celllib::CellDef| d.blocks.iter().map(|x| (x.pos, x.block.clone())).collect::<HashMap<_, _>>();
+            if a.cell_type == b.cell_type && blocks(da) == blocks(db) {
+                continue;
+            }
+            assert_eq!((da.width, da.height, da.depth), (db.width, db.height, db.depth), "{}: the macro's size changed", a.name);
+            let pin = |d: &crate::celllib::CellDef| d.ports.iter().map(|p| (p.name.clone(), (p.position.x, p.position.y, p.position.z))).collect::<std::collections::BTreeMap<_, _>>();
+            assert_eq!(pin(da), pin(db), "{}: a pin moved", a.name);
+            let at = pl.cell_positions[&a.id];
+            let (ba, bb) = (blocks(da), blocks(db));
+            let here = |p: &Pos3| Pos3::new(at.x + p.x - o[0], at.y + p.y - o[1], at.z + p.z - o[2]);
+            for (p, x) in &ba {
+                let have = map.get(&here(p)).map(|b| kind(b));
+                assert_eq!(have, Some(kind(x)), "{} block {:?}: the world does not hold the old macro here", a.name, p);
+            }
+            let (mut gone, mut put, mut changed) = (0, 0, 0);
+            for p in ba.keys().filter(|p| !bb.contains_key(p)) {
+                map.remove(&here(p));
+                gone += 1;
+            }
+            for (p, x) in &bb {
+                match ba.get(p) {
+                    Some(y) if y == x => continue,
+                    Some(_) => changed += 1,
+                    None => {
+                        assert!(!map.contains_key(&here(p)), "{} block {:?}: a wire of the route is in the way", a.name, p);
+                        put += 1;
+                    }
+                }
+                map.insert(here(p), x.clone());
+            }
+            println!("ROMSWAP| {} at {:?}: {} blocks, {} removed, {} added, {} changed", a.name, at, ba.len(), gone, put, changed);
+        }
+        let out = PathBuf::from(txt("out"));
+        let tmp = out.with_extension("raw.schem");
+        crate::export::write_schem_full(&tmp, &map, &[]).unwrap();
+        std::fs::copy(raw.with_extension("ports.json"), tmp.with_extension("ports.json")).unwrap();
+        let (size, n, _) = settle_to_vanilla(&tmp, &out, 100_000).unwrap();
+        println!("ROMSWAP| {} -> {}: {:?}, {} blocks", raw.display(), out.display(), size, n);
+        assert_eq!(McSim::load_unprimed(&out).unwrap().stale_ticks(), 0);
     }
 }

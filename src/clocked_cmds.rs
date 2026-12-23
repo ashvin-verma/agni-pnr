@@ -287,6 +287,15 @@ pub(crate) fn signoff_rounds(
     let mut rounds = BurnRounds::default();
     let (mut filters, mut added, mut first) = (0usize, 0usize, 0u64);
     let mut prep = Some(prep);
+    if let Some(spec) = crate::config::get().signoff.burn_torches.as_deref() {
+        // torches measured on other runs of this route (other programs): filtered before the first
+        // round; the rounds then measure, and repair, the edited design
+        let origin = prep.take().expect("the prepared design").origin;
+        let list = burn_repair::read_torches(spec, origin)?;
+        let rtm = Rc::get_mut(&mut rt).context("signoff.burn_torches: the routing is still in use")?;
+        let cap = crate::config::get().signoff.burn_period;
+        prep = Some(pre_filter(&nl, &lib, &pl, rtm, &list, cap, &schem, cli)?.done(&nl, &lib, &pl, &rt, &schem));
+    }
     loop {
         let err = match signoff(prep.take().expect("a prepared design per round"), &rounds) {
             Ok(()) => return Ok(()),
@@ -361,6 +370,140 @@ pub(crate) fn signoff_rounds(
             schem: schem.clone(),
         });
     }
+}
+
+/// A design whose routing was edited, exported, checked and loaded again (`mc_stage`).
+struct Reloaded(celllib::Pos3, sim::mc::McSim);
+
+impl Reloaded {
+    fn done(
+        self,
+        nl: &Rc<netlist::Netlist>,
+        lib: &Rc<celllib::CellLibrary>,
+        pl: &Rc<placer::Placement>,
+        rt: &Rc<router::RoutingResult>,
+        schem: &Path,
+    ) -> McPrep {
+        McPrep {
+            nl: nl.clone(),
+            celllib: lib.clone(),
+            placement: pl.clone(),
+            routing: rt.clone(),
+            origin: self.0,
+            mc: self.1,
+            schem: schem.to_path_buf(),
+        }
+    }
+}
+
+/// The period sign-off will publish for a routing, and what it rests on: the clock high time and the
+/// input delay of its hold plan (`hold_plan`, without the report).
+fn planned_period(nl: &netlist::Netlist, lib: &celllib::CellLibrary, pl: &placer::Placement, rt: &router::RoutingResult) -> (u32, u32, u32) {
+    let p = &crate::config::get().signoff.period;
+    let zero = sim::hold::analyze(nl, lib, pl, rt, Some(1), 0);
+    let high = (lib.dff_fall || (lib.dff_pulse && !lib.macros.is_empty()))
+        .then(|| p.high_rt.unwrap_or(zero.high_for(p.hold_margin_rt).max(lib.macro_min_high()) as u32))
+        .unwrap_or(0);
+    let apply = p.apply_delay_rt.unwrap_or(zero.apply_for(p.hold_margin_rt) as u32);
+    (period_with(nl, lib, pl, rt, high, apply), high, apply)
+}
+
+/// The published period of a routing at a given clock high time and input delay.
+fn period_with(nl: &netlist::Netlist, lib: &celllib::CellLibrary, pl: &placer::Placement, rt: &router::RoutingResult, high: u32, apply: u32) -> u32 {
+    let cfg = crate::config::get();
+    let mut st = clocked::sta(nl, lib, pl, rt, Some(cfg.design.clock.as_str()));
+    st.launch = high;
+    let apply = io_apply(&st, apply);
+    (st.suggested_cpu_period(apply) as f64 * cfg.signoff.period.margin).ceil() as u32
+}
+
+/// `signoff.burn_torches` under `signoff.burn_period`: the filters the period has room for, and a
+/// line for every listed torch.
+fn filter_within(
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    rt: &mut router::RoutingResult,
+    torches: &[(celllib::Pos3, usize)],
+    cap: u32,
+) -> Result<Vec<sim::burn_repair::Filter>> {
+    use sim::burn_repair::Fate;
+    let t0 = std::time::Instant::now();
+    let (before, high, apply) = planned_period(nl, lib, pl, rt);
+    anyhow::ensure!(before <= cap, "signoff.burn_period {}: the design needs {} rt before any filter", cap, before);
+    let (fixes, judged) = sim::burn_repair::apply_within(nl, lib, pl, rt, torches, |r| period_with(nl, lib, pl, r, high, apply) <= cap)?;
+    let (after, high1, _) = planned_period(nl, lib, pl, rt);
+    let n = |f: Fate| judged.iter().filter(|j| j.fate == f).count();
+    let at8 = |f: Fate| judged.iter().filter(|j| j.fate == f && j.offs >= sim::burnout::BURN_OFFS).count();
+    println!(
+        "VAN.BURN.2 repair within {} rt (signoff.burn_period): {} torches: {} filtered, {} behind a filter already, {} without room, {} without a place for one ({} / {} / {} / {} of them at {} turn-offs); period {} -> {} rt, clock high {} -> {} rt, {:.1}s",
+        cap,
+        judged.len(),
+        n(Fate::Filtered),
+        n(Fate::Already),
+        n(Fate::NoRoom),
+        n(Fate::NoFilter),
+        at8(Fate::Filtered),
+        at8(Fate::Already),
+        at8(Fate::NoRoom),
+        at8(Fate::NoFilter),
+        sim::burnout::BURN_OFFS,
+        before,
+        after,
+        high,
+        high1,
+        t0.elapsed().as_secs_f64()
+    );
+    for j in &judged {
+        println!(
+            "  burn torch {:?}: {} turn-offs, slack {} rt against the slowest path, {} listed pins in series, route ({},{},{}), {}",
+            j.fate,
+            j.offs,
+            j.slack.map_or("-".to_string(), |s| s.to_string()),
+            j.series,
+            j.torch.x,
+            j.torch.y,
+            j.torch.z,
+            j.pins
+        );
+    }
+    anyhow::ensure!(after <= cap, "signoff.burn_period {}: the filtered design needs {} rt (clock high {} -> {})", cap, after, high, high1);
+    crate::run::metric(
+        "burn_within",
+        serde_json::json!({"torches": judged.len(), "filtered": n(Fate::Filtered), "already": n(Fate::Already), "no_room": n(Fate::NoRoom), "no_filter": n(Fate::NoFilter), "period": [before, after]}),
+    );
+    Ok(fixes)
+}
+
+/// `signoff.burn_torches`: glitch filters on the pins into the listed torches, then the checks and
+/// the world of the edited design. `cap`: `signoff.burn_period`.
+#[allow(clippy::too_many_arguments)]
+fn pre_filter(
+    nl: &netlist::Netlist,
+    lib: &celllib::CellLibrary,
+    pl: &placer::Placement,
+    rt: &mut router::RoutingResult,
+    torches: &[(celllib::Pos3, usize)],
+    cap: Option<u32>,
+    schem: &Path,
+    cli: &Cli,
+) -> Result<Reloaded> {
+    anyhow::ensure!(!torches.is_empty(), "signoff.burn_torches: the lists name no torch");
+    let fixes = match cap {
+        Some(cap) => filter_within(nl, lib, pl, rt, torches, cap)?,
+        None => sim::burn_repair::apply(nl, lib, pl, rt, torches)?,
+    };
+    let new = fixes.iter().filter(|f| f.was == 0).count();
+    println!(
+        "VAN.BURN.2 repair before the first round (signoff.burn_torches): {} torches; {} glitch filters (repeater delay {} rt) on the pins into their cells, {} of them new repeaters",
+        torches.len(),
+        fixes.len(),
+        sim::burn_repair::FILTER_RT,
+        new
+    );
+    crate::run::metric("burn_torches", serde_json::json!({"torches": torches.len(), "filters": fixes.len(), "new_repeaters": new}));
+    let (origin, mc) = mc_stage(nl, lib, pl, rt, schem, cli)?;
+    Ok(Reloaded(origin, mc))
 }
 
 /// Clock high time and input delay from the min-delay (hold) analysis, plus
@@ -2183,6 +2326,99 @@ mod tests {
         let (r, _) = go(4, 3, 5);
         let e = r.unwrap_err().to_string();
         assert!(e.contains("engine check") && e.contains("disagree"), "{e}");
+    }
+
+    /// `signoff.burn_torches`: a run of the world writes its hot torches (`write_torches`), the lists
+    /// are read back as route positions (union, `@N`), and `pre_filter` filters the pins into those
+    /// cells and loads a design that passes the checks again and toggles those torches less.
+    #[test]
+    fn torches_of_another_run_are_filtered_before_the_first_round() {
+        let d = Routed::new("adder4", "extra"); // no flops: every torch has a data pin to filter
+        let schem = d.dir.join("c.schem");
+        let measure = |mc: sim::mc::McSim, seed: u64| {
+            let all = vec![(0, u64::MAX)];
+            let mut e = Engine::with_torch_log(mc, all.clone(), all).unwrap();
+            drive(&mut e, 10, 0, seed);
+            e.mc.burn.clone()
+        };
+        let (a, b) = (measure(d.world(), 3), measure(d.world(), 5));
+        let (fa, fb) = (d.dir.join("a.json"), d.dir.join("b.json"));
+        sim::burn_repair::write_torches(&fa, &schem, &a).unwrap();
+        sim::burn_repair::write_torches(&fb, &schem, &b).unwrap();
+        let read = |s: String| sim::burn_repair::read_torches(&s, d.origin);
+        let union = read(format!("{},{}", fa.display(), fb.display())).unwrap();
+        let mut want: std::collections::BTreeMap<(i32, i32, i32), usize> = Default::default();
+        for (p, h) in a.hot.iter().chain(b.hot.iter()) {
+            let r = world_to_route(*p, d.origin);
+            let e = want.entry((r.x, r.y, r.z)).or_insert(0);
+            *e = (*e).max(h.0);
+        }
+        assert_eq!(union.iter().map(|(p, n)| ((p.x, p.y, p.z), *n)).collect::<std::collections::BTreeMap<_, _>>(), want);
+        let top = a.hot.values().map(|h| h.0).max().unwrap();
+        let hottest = read(format!("{}@{}", fa.display(), top)).unwrap();
+        assert!(!hottest.is_empty() && hottest.iter().all(|t| t.1 == top) && read(format!("{}@99", fa.display())).unwrap().is_empty());
+        assert!(read("nothing_here.json".into()).is_err() && read(format!("{}@x", fa.display())).is_err());
+        // filter them: the checks of `mc_stage` run on the edited design, and the torches quieten
+        let mut rt = d.rt.clone();
+        let cli = {
+            use clap::Parser;
+            Cli::try_parse_from(["agni-pnr", "sim-cpu-mc", "--netlist", "n.json", "--sta"]).unwrap()
+        };
+        assert!(pre_filter(&d.nl, &d.lib, &d.pl, &mut rt, &[], None, &schem, &cli).is_err());
+        let re = pre_filter(&d.nl, &d.lib, &d.pl, &mut rt, &union, None, &schem, &cli).unwrap();
+        assert_eq!((re.0.x, re.0.y, re.0.z), (d.origin.x, d.origin.y, d.origin.z));
+        let slow = |r: &router::RoutingResult| r.repeaters.iter().filter(|x| x.delay == sim::burn_repair::FILTER_RT).count();
+        assert!(slow(&rt) > slow(&d.rt), "filters are repeaters at delay 4");
+        let after = measure(re.1, 3);
+        let offs = |m: &sim::burnout::TorchMonitor| union.iter().map(|(p, _)| m.hot.get(&route_to_world(*p, d.origin)).map_or(0, |h| h.0)).sum::<usize>();
+        println!("BURNTORCHES| {} torches, turn-offs summed over them: {} before, {} after", union.len(), offs(&a), offs(&after));
+        assert!(offs(&after) < offs(&a));
+    }
+
+    /// `burn_repair::apply_within` (`signoff.burn_period`): with room for all it is `apply`; without
+    /// room it leaves the routing as it was; in between the torches at the limit go first, every
+    /// filter kept respects the budget, and a refused one leaves no trace.
+    #[test]
+    fn filters_within_a_budget() {
+        use sim::burn_repair::{apply, apply_within, Fate};
+        let d = Routed::new("alu4", "within");
+        let mut torches: Vec<(celllib::Pos3, usize)> = Vec::new();
+        for c in &d.nl.cells {
+            let (def, o) = (d.lib.get(&c.cell_type).unwrap(), d.pl.cell_positions[&c.id]);
+            for b in def.blocks.iter().filter(|b| b.block.contains("torch")) {
+                torches.push((o + b.pos, 5 + torches.len() % 4));
+            }
+        }
+        // a torch behind another torch of its cell has data pins as well; keep those `apply` takes
+        torches.retain(|t| apply(&d.nl, &d.lib, &d.pl, &mut d.rt.clone(), &[*t]).is_ok());
+        assert!(torches.len() > 40);
+        let state = |r: &router::RoutingResult| {
+            let mut v: Vec<_> = r.repeaters.iter().map(|x| (x.pos.x, x.pos.y, x.pos.z, x.delay)).collect();
+            v.sort();
+            let mut f: Vec<_> = r.filters.iter().map(|p| (p.x, p.y, p.z)).collect();
+            f.sort();
+            (v, f, r.stats.total_repeaters)
+        };
+        let (mut all, mut whole) = (d.rt.clone(), d.rt.clone());
+        apply(&d.nl, &d.lib, &d.pl, &mut all, &torches).unwrap();
+        let (f, j) = apply_within(&d.nl, &d.lib, &d.pl, &mut whole, &torches, |_| true).unwrap();
+        assert_eq!(state(&whole).1.len(), f.len());
+        assert!(j.len() == torches.len() && j.iter().all(|t| matches!(t.fate, Fate::Filtered | Fate::Already)));
+        assert_eq!(state(&whole).1.len(), state(&all).1.len(), "the same number of filters as without a budget");
+        let mut none = d.rt.clone();
+        let (f, j) = apply_within(&d.nl, &d.lib, &d.pl, &mut none, &torches, |_| false).unwrap();
+        assert!(f.is_empty() && j.iter().all(|t| t.fate == Fate::NoRoom) && state(&none) == state(&d.rt));
+        // the budget of the STA: a tenth above the unfiltered design
+        let base = period_with(&d.nl, &d.lib, &d.pl, &d.rt, 0, 0);
+        let (full, cap) = (period_with(&d.nl, &d.lib, &d.pl, &all, 0, 0), base + (base / 10).max(1));
+        let mut part = d.rt.clone();
+        let (f, j) = apply_within(&d.nl, &d.lib, &d.pl, &mut part, &torches, |r| period_with(&d.nl, &d.lib, &d.pl, r, 0, 0) <= cap).unwrap();
+        let got = period_with(&d.nl, &d.lib, &d.pl, &part, 0, 0);
+        println!("WITHIN| {} torches: {} filters within {} rt ({} without, {} with all {})", torches.len(), f.len(), cap, base, full, state(&all).1.len());
+        assert!(full > cap && got <= cap && !f.is_empty() && f.len() < state(&all).1.len());
+        assert_eq!(state(&part).1.len(), f.len());
+        let first_other = j.iter().position(|t| t.offs < 8).unwrap();
+        assert!(j[..first_other].iter().all(|t| t.offs >= 8) && j[first_other..].iter().all(|t| t.offs < 8));
     }
 
     /// Fault injection (`Worlds::next`) leaves a world both engines run alike. A lit torch feeds,
