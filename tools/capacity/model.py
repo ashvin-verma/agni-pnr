@@ -20,9 +20,9 @@ CLIP_PEAK_B = 3.56               # schematic loader: transient bytes per block o
 NODE_LIMIT = 1 << 27             # redpiler: nodes (ForwardLink keeps a node id in 27 bits)
 RAM_GB = 31
 
-# redpiler, bytes per node: after the compile, and at the compile's peak (above the world)
-UNOPT_NODE_B = (139, 379)        # every wire a node; per node of the graph            (lm1)
-OPT_IDENT_B = (160, 368)         # optimised; per node before the Coalesce pass        (lm1o)
+# redpiler, MB above the world: (after the compile, at the compile's peak)
+LM_MB = dict(unopt=(530, 1439), opt=(61, 140))       # the LM chip                       (lm1, lm1o)
+ROM_MB = dict(unopt=(90, 248), opt=(13, 32))         # one ROM macro                     (rom1, rom1o)
 
 LM = dict(                       # the LM chip, pico_lm.schem (65,536 weights)
     placed=7_664_506, box=(1521, 57, 1732),
@@ -50,7 +50,7 @@ def chip(weights, placed_per_bit, logic=1.0):
     lm_foot = LM["box"][0] * LM["box"][2] * logic
     lm_high = math.ceil(LM["box"][1] / 16)
     return dict(
-        macros=n,
+        macros=n, k=k, logic=logic,
         placed=rom_placed + LM["placed"] * logic,
         nodes_unopt=n * ROM["nodes_unopt"] * k + LM["nodes_unopt"] * logic,
         # the optimised graph has no wire: its nodes follow the bits, not the blocks
@@ -63,9 +63,10 @@ def chip(weights, placed_per_bit, logic=1.0):
 
 def ram(c, mode, layout):
     """(GB after the compile, GB at the compile's peak)."""
-    world = c["sections_" + layout] * SECTION_B
-    nodes, per = (c["nodes_unopt"], UNOPT_NODE_B) if mode == "unopt" else (c["nodes_ident"], OPT_IDENT_B)
-    return (world + nodes * per[0]) / GB, (world + nodes * per[1]) / GB
+    world = c["sections_" + layout] * SECTION_B / MB
+    # wire-level nodes follow the placed blocks; the optimised graph has no wire: it follows the bits
+    k = c["k"] if mode == "unopt" else 1.0
+    return tuple((world + c["macros"] * ROM_MB[mode][i] * k + c["logic"] * LM_MB[mode][i]) * MB / GB for i in (0, 1))
 
 
 def fmt_t(s):
