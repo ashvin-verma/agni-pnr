@@ -255,7 +255,7 @@ pub(crate) const ZF: i32 = 5;
 /// band column (direct path; the delayed path is at XB + 2)
 pub(crate) const XB: i32 = 10;
 pub(crate) const XC: i32 = 11;
-pub(crate) const W0: i32 = 16;
+const W0: i32 = 16;
 /// fewest delay-3 repeaters between the edge detector and X1
 pub(crate) const TW_MIN: i32 = 6;
 /// repeater spacing of the launch line down the west strip: sparser than
@@ -266,7 +266,7 @@ const NSEL_EVERY: i32 = 11;
 /// rt an address-decoded level is in place before the pulse it gates
 pub(crate) const LEVEL_LEAD: i32 = 2;
 
-pub(crate) fn slot_x(s: i32) -> i32 {
+fn slot_x(s: i32) -> i32 {
     W0 + 8 * s
 }
 
@@ -344,7 +344,7 @@ fn line_south(b: &mut Builder, x: i32, y: i32, z_a: i32, z_b: i32, every: i32) -
 
 /// Row at y 2 flowing west from `x_from` down to `x_to`, with a repeater
 /// over every slot's true literal column.
-pub(crate) fn row_west(b: &mut Builder, x_from: i32, x_to: i32, z: i32, net: &str) {
+fn row_west(b: &mut Builder, x_from: i32, x_to: i32, z: i32, net: &str) {
     for x in x_to..=x_from {
         if x >= W0 && (x - W0) % 8 == 0 && x < x_from {
             b.rep(x, 2, z, "east", 1);

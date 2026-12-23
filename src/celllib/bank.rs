@@ -59,7 +59,7 @@
 //! second edge detector on C's fall, not gated by EN, makes the lock pulse
 //! of the output row.
 use super::mem::{self, Builder, RfTiming, GUARD};
-use super::wave::{row_west, slot_x, stage_plan, GLASS, LEVEL_LEAD, LOCK_LEAD, LOCK_LOW, TOKEN, TW_MIN, W0, XB, XC, ZF};
+use super::wave::{stage_plan, GLASS, LEVEL_LEAD, LOCK_LEAD, LOCK_LOW, TOKEN, TW_MIN, XB, XC, ZF};
 use super::{CellDef, Pos3};
 use crate::sim::clocked::{Backend, Engine};
 use anyhow::{ensure, Result};
@@ -79,6 +79,35 @@ const KC: i32 = 9;
 const LINE_EVERY: i32 = 14;
 /// more stacks need more rail levels than a dust ladder can climb
 const MAX_STACKS: i32 = 32;
+/// first flop column and flop pitch: 13 flops (EN and 12 address bits) are
+/// as wide as 32 bits of array
+const W0: i32 = 13;
+const SLOT_X: i32 = 7;
+/// the head's rows (y 2) follow each other at this pitch: the row and the
+/// two rows of its taps, one free
+const ROW_Z: i32 = 4;
+
+fn slot_x(s: i32) -> i32 {
+    W0 + SLOT_X * s
+}
+
+/// Does a y 2 row of the head carry a repeater at column x? Over the true
+/// literal of every address bit, and once before the delay band's columns
+/// (at XB + 3 the band needs the row's dust).
+fn row_rep(x: i32) -> bool {
+    x == W0 + 2 || (x > W0 && (x - W0) % SLOT_X == 0)
+}
+
+/// Row at y 2 flowing west from `x_from` down to `x_to`.
+fn row_west(b: &mut Builder, x_from: i32, x_to: i32, z: i32, net: &str) {
+    for x in x_to..=x_from {
+        if row_rep(x) && x < x_from {
+            b.rep(x, 2, z, "east", 1);
+        } else {
+            b.wn(x, 2, z, net);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BankSpec {
@@ -559,19 +588,32 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
     // ---- rows
     let z_lk2 = 12;
     let zr0 = (xr + 2).max(z_lk2 + 3);
-    let rail_row = |i: i32| zr0 + 4 * (sb - 1 - i);
-    let zd = zr0 + 4 * sb;
-    let dec_row = |p: i32| zd + 5 * p;
-    let zs0 = if planes > 1 { dec_row(planes - 1) + 3 } else { zd } + 1;
-    let zlt = zs0 - 1; // the launch line's crossing to column 0
+    let rail_row = |i: i32| zr0 + ROW_Z * (sb - 1 - i);
+    let zd = zr0 + ROW_Z * sb;
+    // the band's stages, and the rows free over their repeater chains (after
+    // a stage's own row), counted from the band's first row
     let plans: Vec<(Vec<bool>, Vec<u32>)> = (0..nsb).map(stage_plan).collect();
     let mut stage_z = Vec::new();
-    let mut zs = zs0;
-    for (direct, _) in &plans {
+    let mut free = Vec::new();
+    let mut zs = 0;
+    for (k, (direct, _)) in plans.iter().enumerate() {
         stage_z.push(zs);
-        zs += 2 + direct.len() as i32;
+        let next = zs + 2 + direct.len() as i32;
+        let end = if k + 1 < plans.len() { next + 2 - ROW_Z } else { next + 1 };
+        free.extend(((zs + 2 + ROW_Z)..=end).step_by(ROW_Z as usize));
+        zs = next;
     }
-    let zm = zs; // the band's last row
+    // plane decoder rows: the deepest plane first (its line passes under the
+    // others), the last ones over the band
+    let n_dec = if planes > 1 { planes } else { 0 };
+    let late = n_dec.min(free.len() as i32);
+    let zlt = zd + ROW_Z * (n_dec - late) - 1; // the launch line's crossing to column 0
+    let zs0 = zlt + 1;
+    for z in stage_z.iter_mut() {
+        *z += zs0;
+    }
+    let dec_row = |p: i32| if p < n_dec - late { zd + ROW_Z * p } else { zs0 + free[(p - (n_dec - late)) as usize] };
+    let zm = zs0 + zs; // the band's last row
     let np = (pad + 3) / 4;
     let ze = if np > 0 { zm + np + 1 } else { zm };
     let zlk = ze + 5; // the lock line's crossing to column 0
@@ -602,7 +644,7 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
     flop_q.rotate_left(1);
     flop_d.rotate_left(1);
     for x in XC..=(slot_x(ab) + 5) {
-        if x == XC + 1 || (x >= W0 && (x - W0) % 8 == 3) {
+        if x == XC + 1 || (x >= W0 && (x - W0) % SLOT_X == 3) {
             b.rep(x, 2, 2, "west", 1);
         } else {
             b.wn(x, 2, 2, "clk");
@@ -733,7 +775,7 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
         }
     }
     // repeaters of a y 2 row west of a tap that enters it at x_e
-    let reps_west = |x_e: i32| (0..=ab).filter(|&s| slot_x(s) < x_e).count() as i32;
+    let reps_west = |x_e: i32| (0..x_e).filter(|&x| row_rep(x)).count() as i32;
 
     // ---- X1 -> the band, and the branch to the launch line (column 0)
     let mut pre = 0;
@@ -791,14 +833,13 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
         for p in 0..planes {
             let zb = dec_row(p);
             let cols: Vec<i32> = (0..spec.plane_bits()).map(|j| lit(slot(nsb + sb + j), p >> j & 1 == 1)).collect();
-            let net = format!("na{}", p);
-            row_west(&mut b, cols.iter().max().unwrap() + 2, 6, zb, &net);
-            b.wn(5, 1, zb, &net);
-            b.wn(4, 0, zb, &net);
-            b.rep(4, 0, zb + 1, "north", 1);
+            row_west(&mut b, cols.iter().max().unwrap() + 2, 7, zb, &format!("na{}", p));
+            b.rep(6, 2, zb, "east", 1);
             let net = format!("nb{}", p);
-            b.wn(4, 0, zb + 2, &net);
-            let z_next = descend(&mut b, 4, zb + 2, spec.f(p), &net);
+            b.wn(5, 2, zb, &net);
+            b.wn(4, 1, zb, &net);
+            b.wn(4, 0, zb + 1, &net);
+            let z_next = descend(&mut b, 4, zb + 1, spec.f(p), &net);
             lines.lay(&mut b, 4, spec.f(p), z_next, rows.zl(last) - 3, &format!("ns{}", p));
             let t_row = cols.iter().map(|&xl| lit_at[&(xl, zb)] + 1 + reps_west(xl + 2)).max().unwrap();
             nsel_at.push((t_row + 2, z_next));
@@ -904,10 +945,12 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
     for k in 0..spec.stacks {
         assert_eq!(t_din(k), t_din(0), "tape bank: launch plus exit transport differs between stacks");
         for &(t0, z0) in &rail_at {
+            assert!(z0 < rows.zg(k) - 2, "tape bank: a rail is not down yet at stack {}", k);
             // at most 3 more: the tap repeater, a torch, the gate's side repeater
             lead = lead.min(t_lt(k) + 1 - (t0 + lines.between(z0, rows.zg(k) + 1) + 3));
         }
         for &(t0, z0) in &nsel_at {
+            assert!(z0 < rows.zl(k) - 3, "tape bank: a plane line is not down yet at stack {}", k);
             lead = lead.min(t_lt(k) + 4 - (t0 + lines.between(z0, rows.zl(k) - 2) + 1));
         }
     }

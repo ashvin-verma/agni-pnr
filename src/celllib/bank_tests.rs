@@ -79,24 +79,38 @@ fn prove(s: &BankSpec, kind: &str, backend: Backend) -> Run {
 
 const KINDS: [&str; 7] = ["random", "ternary", "ones", "zeros", "lone1", "lone0", "checker"];
 
-/// Small shapes of every kind, all contents, both engines, every rt.
-#[test]
-fn bank_small() {
-    let mut bad = 0;
-    for s in [
-        spec(3, 16, 2, 3, 2, 0),
+fn small() -> Vec<BankSpec> {
+    vec![
         spec(4, 16, 1, 1, 2, 0),
+        spec(4, 16, 2, 2, 1, 0),
+        spec(3, 16, 2, 3, 2, 0),
         spec(5, 16, 4, 2, 2, 0),
         spec(4, 32, 2, 2, 2, 0),
         spec(3, 16, 2, 7, 2, 0),
-        spec(4, 16, 2, 2, 1, 0),
-    ] {
+        spec(3, 32, 1, 7, 2, 0),
+    ]
+}
+
+/// Small shapes of every kind, all contents, every rt; the interpreted
+/// engine on the first three with the busiest contents.
+#[test]
+fn bank_small() {
+    let mut bad = 0;
+    for (i, s) in small().iter().enumerate() {
         for kind in KINDS {
-            for backend in [Backend::Interp, Backend::Redpiler] {
-                bad += prove(&s, kind, backend).wrong;
-            }
+            bad += prove(s, kind, Backend::Redpiler).wrong;
+        }
+        if i < 3 {
+            bad += prove(s, "checker", Backend::Interp).wrong;
         }
     }
+    assert_eq!(bad, 0, "see the BANK|proof lines");
+}
+
+#[test]
+#[ignore = "every small shape and content on the interpreted engine: 5 minutes"]
+fn bank_small_interp() {
+    let bad: usize = small().iter().flat_map(|s| KINDS.iter().map(move |k| prove(s, k, Backend::Interp).wrong)).sum();
     assert_eq!(bad, 0, "see the BANK|proof lines");
 }
 
