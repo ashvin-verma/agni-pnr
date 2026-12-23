@@ -36,8 +36,8 @@ ROM = dict(                      # one 1024 x 64 ROM macro (mux 2, tier 8) with 
 )
 # host milliseconds per 544 rt clock, (optimised, wire-level)
 MS_LOGIC = (9.6, 86.0)           # the LM chip running, its 4 ROMs included (lm1o, lm1)
-MS_ROM_ONE = (1.0, 9.0)          # one macro reads a new word, the others hold  (rom16ot, rom8t: "one")
-MS_ROM_ALL = (6.1, 13.6)         # each macro when 32 (8) read at once          (rom32ot, rom8t: "read")
+MS_ROM_ONE = (1.6, 9.0)          # one macro reads a new word, 31 to 47 (7 to 11) others hold
+MS_ROM_ALL = (6.0, 17.0)         # each macro when 32 to 48 (8 to 12) read at once
 # compile seconds per million placed blocks (the LM chip; the ROM is 20% lower)
 COMPILE_S_M = dict(unopt=2.9, opt=0.94)
 # --------------------------------------------------------------------------------------------
