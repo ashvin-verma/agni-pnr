@@ -856,19 +856,25 @@ pub fn net_cell_arrivals(rt: &RoutingResult) -> HashMap<NetId, HashMap<Pos3, i32
 /// The same at the latest (setup, settling). A glitch filter
 /// (`RoutingResult::filters`, `sim::burn_repair`) at delay D answers the last
 /// edge of a glitch train up to 2D - 1 rt after it: a glitch that rose 1 rt
-/// before the final fall is first stretched to D rt. Without filters this is
-/// `net_cell_arrivals`.
+/// before the final fall is first stretched to D rt. Repeaters slowed for hold
+/// (`RoutingResult::pads`, `sim::pad`) stretch the same way, but only once per
+/// wire: a pulse that left a D-repeater is D wide and passes any repeater of
+/// delay <= D as it is, so a wire pays its delays plus (its largest slowed
+/// delay - 1). Without filters and pads this is `net_cell_arrivals`.
 pub fn net_cell_arrivals_late(rt: &RoutingResult) -> HashMap<NetId, HashMap<Pos3, i32>> {
     arrivals(rt, true)
 }
 
 fn arrivals(rt: &RoutingResult, late: bool) -> HashMap<NetId, HashMap<Pos3, i32>> {
-    let rep: HashMap<Pos3, i32> = rt
+    // delay, and the stretch a slowed repeater may add at the latest (delay - 1)
+    let rep: HashMap<Pos3, (i32, i32)> = rt
         .repeaters
         .iter()
         .map(|r| {
             let d = r.delay as i32;
-            (r.pos, if late && rt.filters.contains(&r.pos) { 2 * d - 1 } else { d })
+            let filter = late && rt.filters.contains(&r.pos);
+            let stretch = if late && !filter && rt.pads.contains(&r.pos) { d - 1 } else { 0 };
+            (r.pos, (if filter { 2 * d - 1 } else { d }, stretch))
         })
         .collect();
     let mut by_net: HashMap<NetId, Vec<&crate::router::Wire>> = HashMap::new();
@@ -877,19 +883,22 @@ fn arrivals(rt: &RoutingResult, late: bool) -> HashMap<NetId, HashMap<Pos3, i32>
     }
     let mut cell_arr: HashMap<NetId, HashMap<Pos3, i32>> = HashMap::new();
     for (net, wires) in &by_net {
-        let mut m: HashMap<Pos3, i32> = HashMap::new();
+        // cell -> (sum of the delays, largest stretch on the way); its arrival is their sum
+        let mut m: HashMap<Pos3, (i32, i32)> = HashMap::new();
         // branches may precede their parents: repeat to a fixpoint
         for _ in 0..=wires.len() {
             let mut changed = false;
             for w in wires {
-                let mut t = w.path.first().and_then(|p| m.get(p)).copied().unwrap_or(0);
+                let (mut t, mut s) = w.path.first().and_then(|p| m.get(p)).copied().unwrap_or((0, 0));
                 for (i, c) in w.path.iter().enumerate() {
                     if i > 0 {
-                        t += rep.get(c).copied().unwrap_or(0);
+                        let (d, st) = rep.get(c).copied().unwrap_or((0, 0));
+                        t += d;
+                        s = s.max(st);
                     }
-                    let e = m.entry(*c).or_insert(-1);
-                    if *e < t {
-                        *e = t;
+                    let e = m.entry(*c).or_insert((-1, 0));
+                    if e.0 + e.1 < t + s {
+                        *e = (t, s);
                         changed = true;
                     }
                 }
@@ -898,7 +907,7 @@ fn arrivals(rt: &RoutingResult, late: bool) -> HashMap<NetId, HashMap<Pos3, i32>
                 break;
             }
         }
-        cell_arr.insert(*net, m);
+        cell_arr.insert(*net, m.into_iter().map(|(p, (t, s))| (p, t + s)).collect());
     }
     cell_arr
 }

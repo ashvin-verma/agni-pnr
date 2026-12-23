@@ -548,6 +548,10 @@ routed twice counts once):
   pico_soc_rf, -0.05 on SERV and -0.51 on SHA-256: not a predictor. The clock high comes from the
   routed clock net's arrivals, which the distance model does not give (the same gap as open issue
   2 of `docs/macro_placement.md`).
+- Followed up in `docs/hold_pad.md`: routing only the clock net of each candidate (4-51 s)
+  predicts the clock high on four of the five designs (+0.8 to +0.9; SERV -0.2) but changes the
+  pick on one, so it is not wired into `place.starts`. `signoff.hold_pad` (opt-in) takes the
+  clock high out of the period instead, on the routed design.
 
 ## 7. Proposed defaults
 
