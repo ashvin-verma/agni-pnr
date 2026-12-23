@@ -17,6 +17,17 @@ use std::path::{Path, PathBuf};
 
 /// Module name of the black box in the netlist.
 pub const MODULE: &str = "agni_tape_bank";
+/// Is this cell type the black box? Yosys keeps its name, or (`read_verilog
+/// -defer`) derives a `$paramod` module per set of parameters.
+pub fn is_module(t: &str) -> bool {
+    t == MODULE || is_derived(t)
+}
+
+/// The derived form: its parameters are the module's, not the cell's.
+pub fn is_derived(t: &str) -> bool {
+    t.starts_with("$paramod\\agni_tape_bank\\") || (t.starts_with("$paramod$") && t.ends_with("\\agni_tape_bank"))
+}
+
 /// Cell type prefix of the lowered macro.
 pub const PREFIX: &str = "$__AGNI_TAPE_";
 /// Shortest bank: below this the address pins of the netlist (clog2 DEPTH)

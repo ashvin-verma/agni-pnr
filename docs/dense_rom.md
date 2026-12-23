@@ -774,6 +774,9 @@ setting off is an error that names it.
 - **Lowering** (`netlist/tape.rs`, `yosys_json::lower_tape`): one `$__AGNI_TAPE_{depth}x{bits}_L{n}_{hash}`
   per bank, with the words of the image file in INIT. The path is relative to the netlist; the
   file's hash goes into the run manifest's `inputs`. The image must have exactly the declared lines.
+  Both forms Yosys gives the black box are taken: the plain cell, and the `$paramod...` module that
+  `read_verilog -defer` derives (its parameters are then the module's). Leave `agni_tape` itself out
+  of `blackbox` commands.
 - **Shape**: 7 planes, the densest slot count whose floor x margin meets
   `signoff.period.period_rt`; `macros.tape_slots` forces it, `macros.tape_out` picks the row.
 - **STA**: `macro_floor` is a path of the raw period and stands in the CLOCK line; a period given by

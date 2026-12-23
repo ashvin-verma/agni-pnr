@@ -88,6 +88,32 @@ fn tape_lowering_reads_the_image() {
     assert_eq!(key(&a), key(&b));
 }
 
+/// `read_verilog -defer` (as the transformer's scripts do): every bank is a
+/// module of its own, `$paramod$...\\agni_tape_bank`, and the parameters are
+/// the module's.
+#[test]
+fn tape_lowering_takes_derived_modules() {
+    let text = std::fs::read_to_string(DESIGN).unwrap();
+    let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mut derived = Vec::new();
+    for (i, c) in v["modules"]["tapesum"]["cells"].as_object_mut().unwrap().values_mut().enumerate() {
+        if c["type"] == tape::MODULE {
+            let name = format!("$paramod$28f63c32eb1e1be5{:04}\\agni_tape_bank", i);
+            derived.push((name.clone(), c["parameters"].take()));
+            c["type"] = name.into();
+            c["parameters"] = serde_json::json!({});
+        }
+    }
+    assert_eq!(derived.len(), 4);
+    for (name, p) in derived {
+        v["modules"][name] = serde_json::json!({ "parameter_default_values": p, "ports": {}, "cells": {}, "netnames": {} });
+    }
+    let key = |n: &netlist::Netlist| n.cells.iter().map(|c| (c.name.clone(), c.cell_type.clone(), c.parameters.get("INIT").cloned())).collect::<Vec<_>>();
+    let (a, b) = (netlist::load(DESIGN).unwrap(), netlist::parse_yosys_json_at(&v.to_string(), DESIGN).unwrap());
+    assert_eq!(key(&a), key(&b));
+    assert!(tape::is_module("$paramod\\agni_tape_bank\\WIDTH=s32'00000100") && !tape::is_module("agni_tape") && !tape::is_module("$paramod$12\\agni_tape"));
+}
+
 #[test]
 fn tape_lowering_rejects_what_the_macro_cannot_do() {
     let text = std::fs::read_to_string(DESIGN).unwrap();

@@ -671,7 +671,7 @@ impl CellLibrary {
             return Ok(());
         }
         let list: Vec<String> = missing.iter().map(|(t, n)| format!("{} x{}", t, n)).collect();
-        let hint = if missing.contains_key(crate::netlist::tape::MODULE) {
+        let hint = if missing.keys().any(|t| crate::netlist::tape::is_module(t)) {
             "; the banks of a weight tape need synthesis.memories.tape: macro"
         } else if missing.keys().any(|t| shift::is_module(t)) {
             "; the shift loop module agni_shift needs synthesis.memories.shift: macro (or read examples/shift/agni_shift.v in synthesis to build it from flops)"

@@ -16,6 +16,9 @@ struct YosysModule {
     cells: HashMap<String, YosysCell>,
     #[serde(default)]
     netnames: HashMap<String, YosysNetname>,
+    /// of a derived module (`$paramod...`): the values it was derived with
+    #[serde(default)]
+    parameter_default_values: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -97,6 +100,15 @@ fn parse_at(json_str: &str, file: Option<&std::path::Path>, shift: bool) -> Resu
         bail!("no modules in Yosys JSON");
     }
 
+    // parameters of the derived tape bank modules (`read_verilog -defer` moves
+    // them from the cell to the module)
+    let tape_params: HashMap<String, HashMap<String, serde_json::Value>> = yosys
+        .modules
+        .iter()
+        .filter(|(n, _)| super::tape::is_derived(n))
+        .map(|(n, m)| (n.clone(), m.parameter_default_values.clone()))
+        .collect();
+
     let (top_name, module) = if yosys.modules.len() == 1 {
         yosys.modules.into_iter().next().unwrap()
     } else {
@@ -121,7 +133,7 @@ fn parse_at(json_str: &str, file: Option<&std::path::Path>, shift: bool) -> Resu
     // otherwise randomize cell ids -> placement -> the entire routing
     // result run-to-run. Sort by cell name for a stable, reproducible flow.
     // `$scopeinfo` is yosys bookkeeping left by `flatten`, not hardware.
-    let lowered = lower_memories(&module.cells, file, shift)?;
+    let lowered = lower_memories(&module.cells, file, &tape_params, shift)?;
     let mut ordered_cells: Vec<(&String, &YosysCell)> =
         lowered.iter().filter(|(_, c)| c.cell_type != "$scopeinfo").collect();
     ordered_cells.sort_by(|a, b| a.0.cmp(b.0));
@@ -280,6 +292,7 @@ fn parse_at(json_str: &str, file: Option<&std::path::Path>, shift: bool) -> Resu
 fn lower_memories(
     cells: &HashMap<String, YosysCell>,
     file: Option<&std::path::Path>,
+    tape_params: &HashMap<String, HashMap<String, serde_json::Value>>,
     shift: bool,
 ) -> Result<HashMap<String, YosysCell>> {
     let on = crate::config::get().synthesis.memories.regfile == crate::config::RegfileMap::Macro;
@@ -292,8 +305,12 @@ fn lower_memories(
     for (name, c) in cells {
         // `synthesis.memories.tape: macro`; without it the black box is passed through and
         // `CellLibrary::check_netlist` rejects it
-        if c.cell_type == super::tape::MODULE && tape {
-            out.insert(name.clone(), lower_tape(name, c, file, &mut images)?);
+        if super::tape::is_module(&c.cell_type) && tape {
+            let mut c = c.clone();
+            if let Some(p) = tape_params.get(&c.cell_type) {
+                c.parameters = p.clone();
+            }
+            out.insert(name.clone(), lower_tape(name, &c, file, &mut images)?);
             continue;
         }
         // `synthesis.memories.shift: macro`: the black-box module agni_shift
