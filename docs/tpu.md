@@ -8,8 +8,9 @@ tiles of a unified buffer by them, accumulates, applies bias + ReLU + shift + cl
 activations back to the unified buffer and puts the argmax of the last layer on a host port.
 
 `tpu16` (16x16 array, 19,357 cells, 18 macros) classifies a batch of 32 MNIST test images from
-reset in 247 clocks with only clk and resetn driven. The 16x16 route is pending (§5); the 8x8 build of the same RTL is
-routed and signed off at 219 rt.
+reset in 247 clocks with only clk and resetn driven. Routed on four layers and signed off in MCHPRS at **263 rt**
+(§5): 7.7 clocks and **2,030 rt per image**, against 316,160 for the fast MNIST demo (156x) and
+540,960 for its baseline (266x), at 9137 / 10000 test accuracy against their 8501.
 
 Files: `examples/tpu/` (`tpu.v` the RTL, `tpu16.v` / `tpu8.v` the two builds, `tpu_prog.py` the
 integer reference + assembler + scheduler, `tpu_tb.v`, `train.py`, `run.sh`),
@@ -238,7 +239,7 @@ also need an argmax over two rows.
 
 **Period.** No path is longer than an 8-bit adder or a macro access and one mux, whatever N is:
 the netlist's logic depth is 14 cells for both builds. Only the die grows with N (clock spread,
-hence the high time and some register-path skew): 219 rt at N = 8, pending at N = 16 (§5).
+hence the high time and some register-path skew): 219 rt at N = 8, 263 rt at N = 16 (§5).
 
 What this says:
 
@@ -277,7 +278,7 @@ RAM macro.
 
 ## 5. Results
 
-Binary: built from this branch (no Rust changes against master 4078b1f;
+Binary: built from this branch at 86f2718 (no Rust changes against master 4078b1f;
 `CARGO_TARGET_DIR=D:/agni-ops/target-tpu`, binary hash a387e131aa671ba9). Flow:
 `agni-pnr flow --config farm/designs/<design>.yaml --set place.seed=S` through `tmp/heavy.sh`, on
 a machine shared with other jobs. Run directories and logs: `D:/agni-ops/tpu/` (not in the repo).
@@ -285,7 +286,36 @@ a machine shared with other jobs. Run directories and logs: `D:/agni-ops/tpu/` (
 | run | cells (flops) | macros | die per layer | box | blocks | hard-pass failed -> repaired | reg2reg / high | period | sign-off | wall / peak |
 |---|---|---|---|---|---|---|---|---|---|---|
 | tpu8 s1 (4 layers) | 5,636 (1,690) | 3 RF + 5 ROM | 768 x 768 | 774 x 57 x 772 | 2,031,053 | 27 -> 0 | 142 / 57 | **219 rt** (raw STA 199) | 0 failed nets, 0 HARD, 0 router / hold violations, 228 / 228 vectors, at-speed state 0 wrong, every-pin lockstep 0 of 229 cycles (17,808 pins, 268 rt), 0 burnouts (max 3 turn-offs per torch in 30 rt), LVS PASS, CHECK PASS | 536 s / 0.65 GB |
-| tpu16 s1 | 19,357 (5,269) | 6 RF + 12 ROM | pending | | | | | | | |
+| **tpu16 s1** (4 layers) | 19,357 (5,269) | 6 RF + 12 ROM | 1360 x 1360 | 1366 x 57 x 1363 | 6,211,166 (2.17M wire, 135k repeaters) | 117 -> 0 | 167 / 72 | **263 rt** (raw STA 239) | 0 failed nets, 0 HARD, 0 router / hold violations, 255 / 255 vectors, at-speed state 0 wrong of 4.7M reads, every-pin lockstep 0 of 256 cycles (60,286 pins, 385 rt), 0 burnouts (max 4), LVS PASS (39,950 connections), CHECK PASS | 2,097 s / 1.54 GB |
+
+Everything in this table is measured. tpu16 s1 is 86 x 86 = 7,396 chunks; its wall time is 28 s
+of gpl, 773 s of place and route and 1,003 s of burnout measurement on the interpreted engine.
+The period is register paths (167 rt: the clock arrives over 2..229 rt across the die) plus the
+clock high time that hold needs (72 rt); no input path and no controller path is near it.
+
+### 5.1 Throughput
+
+| | model, test accuracy | clocks per image | period | rt per image | against the fast demo | useful MAC per rt |
+|---|---|---|---|---|---|---|
+| MNIST demo, baseline (picorv32 schedules the 8x8 array) | 64-8-10, 8501 | 1127 | 480 rt | 540,960 | 0.58x | 0.0011 |
+| MNIST demo, fast (on-chip layer sequencer) | 64-8-10, 8501 | 380 | 832 rt | 316,160 | 1x | 0.0019 |
+| **tpu16** s1 | 64-16-16-10, **9137** | **7.72** (247 for 32 images) | **263 rt** | **2,030** | **156x** | **0.71** (peak 0.97) |
+
+- Measured: 247 clocks from reset release to `done` for the batch of 32 (RTL, gate level and the
+  MCHPRS vectors agree with the cycle the reference predicts), the period, and so the rt per
+  image; the accuracy is the integer reference over the 10,000 test images, and the 32 images
+  of the routed run (30 of them classified as labelled) match it bit for bit, scores included.
+  The RTL also matches the reference on seven more batches (256 images in all).
+- The target was 10x the fast demo per image at equal or better accuracy; this is 156x with 6.4
+  points more accuracy, on 0.33x the footprint of the baseline (1366 x 1363 against 2390 x 2375)
+  and 0.78x its blocks.
+- Where it comes from: 49x fewer clocks per image than the fast demo (the batch shares every
+  weight load and every wait; the array takes a new row in 78 % of the clocks) and a 3.2x shorter
+  period (no CPU on the die, no controller path).
+- Throughput, not latency: one image alone would take 213 clocks (scheduler estimate, not run),
+  56,000 rt, 5.6x less than the fast demo.
+- 1,440 useful MACs per image: 46,080 in 247 x 263 rt. Stage 2's best streaming rate was
+  0.069-0.074 MAC per rt (pico_tdma8n, 64 MACs per clock at 860-928 rt, docs/sa_dma.md).
 
 ## 6. Open
 
@@ -308,10 +338,84 @@ a machine shared with other jobs. Run directories and logs: `D:/agni-ops/tpu/` (
    and address-generation work on the same data path.
 7. **Clock.** The runs use the default routed clock. The H-tree with useful skew
    (docs/clock_tree.md: 6-37 % off the period of six designs, experimental) is not tried here; a
-   design that is all short register paths and whose period is half clock high time is its best
-   case.
+   design that is all short register paths, with 30 % of its period spent on clock high time and
+   a 227 rt spread of clock arrival, is its best case.
 
-## 7. Commands
+## 7. Streaming weights for a transformer (0.5-1M ternary weights)
+
+The question for stage 4: what does this datapath need so that many ROMs feed it weights in
+parallel, with a fixed read order per token. Everything in this section is an estimate [E] except
+the numbers quoted from §5 and from docs/mem_rom.md.
+
+**Why today's weight path does not carry over.** Here a tile is loaded once and used for 32
+vectors, so the weight ROMs deliver 512 bits every 32 clocks (16 bits per clock) and the ROM word
+only has to hold for 2N - 1 = 31 clocks while the token walks the array. A transformer generating
+one sequence uses every weight exactly once per token: batch 1. Loaded tile by tile, the array
+would do 256 MACs per 31 clocks, 8 MAC per clock instead of 256, and 1M weights would cost about
+121,000 clocks per token. At batch 1 the weights have to arrive at the rate they are used:
+**2 bits per clock for every MAC per clock**.
+
+**What changes in the datapath** (small, and all on the weight side of the PE):
+
+1. **A weight tape instead of a tile select.** Each PE latches a new 2-bit weight every clock;
+   the load token and its mux go (the PE gets a few cells smaller). The skew is baked into the ROM
+   layout: PE (i, j) meets the row issued in clock t at clock t + i + j + const, so the compiler
+   writes each PE's weights into its two bit columns in the order that PE consumes them. Nothing
+   in the array has to wait for a word to hold, and the 2N - 1 spacing between tiles disappears.
+2. **One counter addresses every weight ROM.** No tile field in the instruction; `advance` when
+   the MM unit issues a row, `rewind` at the start of a token.
+3. **A loop instruction**: an MM with an outer and an inner count and a source / destination
+   stride, so a d x d matrix ((d / 16)² tiles) is one instruction and the program stays a
+   few dozen instructions per transformer block.
+4. **Accumulate in place.** Consecutive tiles of one output slice add into the same accumulator
+   row; the three-stage read-add-write loop needs a forwarding path (or the compiler orders the
+   tiles so a row recurs at least 3 clocks apart, which it can whenever a matrix has 3 or more
+   output slices).
+5. **Signed activations and wider sums**: the residual stream is signed (sign extension in the PE,
+   no cost) and a fan-in of 128-256 needs 12 or more accumulator bits unless the model is trained
+   into 8 as here (9 cells per PE per bit; 2 accumulator columns per RF word instead of 4).
+
+The array, the buffer, the accumulators, the activation unit and the static schedule stay. The
+LM chip's neuron-serial engine (docs/llm_chip.md, a ROM row into an adder tree) consumes the same
+stream; the interface below does not depend on which engine sits behind it.
+
+**The interface I want from the weight store:**
+
+| | ask | why |
+|---|---|---|
+| bits per clock | **512** (8 lanes x 64 bits, or 16 x 32), one word per array clock | 2 bits x 256 PEs. It scales linearly: 128 bits per clock feeds an 8x8 array, 2,048 a 32x32 one |
+| word format | 2 bits per weight (nonzero, negative), one fixed bit pair per PE in every word | each store output bit drives exactly one PE flop: no bus, no decode in the array. A packed code (5 trits per byte, 1.6 bits per weight) is welcome if the store decodes it at its own outputs |
+| depth | 0.5-1M weights = 1,953-3,906 words per lane (1-2 Mbit in all), plus a few percent of padding | 12 address bits, the depth the ROM lowering already takes |
+| access pattern | **sequential only**: `rewind` to word 0 at the start of a token, `advance` = next word, hold while `advance` is low | the order is fixed when the model is compiled. No random access, no write, one read port. A walking select or a counter is enough; no address has to be routed to the datapath |
+| hold | wanted | the array waits 2N + 5 clocks between dependent matrices and during attention; without a hold those clocks become zero padding in the ROM (about 20 % more bits) |
+| latency | **any fixed number of clocks**, different per lane if that helps, 32 or more is fine | the schedule is static, so `advance` is simply issued that many clocks early. It has to be exact: nothing in the datapath handshakes |
+| clock | must not set the period: outputs registered at the store's edge, the read pipelined or interleaved inside | the array's longest path is an 8-bit adder or a macro access + one mux (the register file's 85 rt today). A 4096 x 32 ROM as one cycle is 265 rt of access (docs/mem_rom.md); with the latency allowance it can take K clocks, or be K banks read in turn |
+| placement | lanes along the array's edge, one 64-bit lane per two array rows, or under it in the stack | the 512 wires are the same ones the eight weight ROMs drive today |
+
+One exception to the fixed order: the token embedding is a row picked by the symbol, a small
+random-access ROM (64-256 symbols x d x 2 bits = 16-64 kbit at d = 128) outside the stream.
+
+**What it would buy** (0.82M weights: d = 128, 4 blocks of attention + MLP, a 256-symbol
+unembedding):
+
+| weight bandwidth | engine | clocks per token | rt per token at 263 rt |
+|---|---|---|---|
+| 16 bits per clock (today's tile loads) | this array | about 100,000 | 26M (30 days at 20 TPS) |
+| **512 bits per clock** | this array with a weight tape | about 3,200 + 600 of waits + attention: **about 4,000** | **1.05M (29 hours at 20 TPS)** |
+| 2,048 bits per clock | four of these arrays (one 32x32 array waits twice as long) | about 800 + 600 of waits: about 1,500 | 0.39M (11 hours at 20 TPS) |
+
+At today's ROM density (14 blocks² per bit for the 2-D 4096-word shape, docs/mem_rom.md) 1.64
+Mbit is 23M blocks² of footprint, 12 times this whole die: the weights, not the array, are
+the chip. That is the case for denser storage, and a sequential, pipelined, hold-and-rewind tape
+is the least demanding thing a store can be asked for.
+
+**Not weights, and not solved here:** attention needs activation x activation products (q . k and
+the weighted sum of v: about 2 x context x d per block per token, 16k at context 64) or a hard
+attention that turns them into a select; the key / value cache is RAM (context x d x 2 x 4 bits
+per block: 262 kbit for 4 blocks at context 64, against 1 kbit per register-file macro), which is
+the second storage problem; normalisation and softmax need shift-only forms.
+
+## 8. Commands
 
 ```
 # model (GPU or CPU; MNIST as mnist.npz with train_images / train_labels / test_images / test_labels)
