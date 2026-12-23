@@ -222,6 +222,19 @@ pub struct BankMeta {
     pub row1: Vec<Pos3>,
     /// the output row's output block of every bit; empty with LATENCY 1
     pub row2: Vec<Pos3>,
+    /// the block that is word 0, bit 0 (`BankMeta::cell`)
+    pub cell0: Pos3,
+}
+
+impl BankMeta {
+    /// The block that stores one bit: a solid is a 1, a repeater a 0.
+    pub fn cell(&self, word: usize, bit: usize) -> Option<Pos3> {
+        let (p, k, s) = self.spec.locate(word as u64)?;
+        if bit >= self.spec.bits as usize {
+            return None;
+        }
+        Some(self.cell0 + Pos3::new(3 * bit as i32 + 2 * (s & 1), 2 * p, (self.spec.slots + 4) * k - 2 * (s >> 1)))
+    }
 }
 
 /// Timing of a built bank, all in rt after C falls at the macro's C pin
@@ -1020,6 +1033,7 @@ pub(crate) fn build(spec: &BankSpec, data: &[u64]) -> (CellDef, BankMeta, BankIn
     let outs = |zl: i32| -> Vec<Pos3> { (0..spec.bits).map(|g| Pos3::new(spec.xa(g) + 1, 0, zl + 5)).collect() };
     let mut row1 = outs(rows.zl1());
     let mut row2 = if two { outs(rows.zl2()) } else { Vec::new() };
+    let mut cell0 = Pos3::new(spec.xa(0), spec.f(0), rows.zh(0) - 1);
     let width = (X0 + 3 * spec.bits).max(slot_x(spec.abits()) + 7);
     let mut depth = if two { rows.zl2() } else { rows.zl1() } + 6;
     if spec.tier > 0 {
@@ -1029,6 +1043,7 @@ pub(crate) fn build(spec: &BankSpec, data: &[u64]) -> (CellDef, BankMeta, BankIn
         for q in flop_q.iter_mut().chain(flop_d.iter_mut()).chain(row1.iter_mut()).chain(row2.iter_mut()) {
             *q = *q + sh;
         }
+        cell0 = cell0 + sh;
         b = nb;
         depth = d_new;
         // `tierize`: two repeaters on C and every input, one on every output
@@ -1037,7 +1052,7 @@ pub(crate) fn build(spec: &BankSpec, data: &[u64]) -> (CellDef, BankMeta, BankIn
     let blocks = b.finish();
     let (lo, hi) = blocks.iter().fold((i32::MAX, i32::MIN), |(l, h), p| (l.min(p.pos.y), h.max(p.pos.y)));
     let def = CellDef { name: String::new(), width, height: hi - lo + 1, depth, delay_ticks: 0, ports, blocks };
-    let meta = BankMeta { spec: spec.clone(), data: data.to_vec(), flop_c, flop_q, flop_d, row1, row2 };
+    let meta = BankMeta { spec: spec.clone(), data: data.to_vec(), flop_c, flop_q, flop_d, row1, row2, cell0 };
     (def, meta, info)
 }
 

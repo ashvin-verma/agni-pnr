@@ -114,6 +114,25 @@ fn bank_small_interp() {
     assert_eq!(bad, 0, "see the BANK|proof lines");
 }
 
+/// The contents can be read off the blocks (`BankMeta::cell`): what
+/// `--break-mem` breaks and what a reader of the schematic sees.
+#[test]
+fn bank_contents_are_in_the_blocks() {
+    for s in [spec(5, 16, 4, 3, 2, 8), spec(3, 32, 2, 7, 1, 0)] {
+        let data = contents(&s, "random");
+        let (def, meta, _) = build(&s, &data);
+        let at: std::collections::HashMap<_, _> = def.blocks.iter().map(|b| (b.pos, b.block.as_str())).collect();
+        for (w, v) in data.iter().enumerate() {
+            for b in 0..s.bits as usize {
+                let block = at[&meta.cell(w, b).unwrap()];
+                assert_eq!(block.contains("sandstone"), v >> b & 1 == 1, "{} word {} bit {}: {}", name(&s), w, b, block);
+                assert!(block.contains("sandstone") || block.contains("repeater"), "{}", block);
+            }
+        }
+        assert!(meta.cell(s.words(), 0).is_none() && meta.cell(0, s.bits as usize).is_none());
+    }
+}
+
 /// Below the pin layer, with the risers.
 #[test]
 fn bank_tier() {

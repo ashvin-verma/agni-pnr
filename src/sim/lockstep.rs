@@ -129,6 +129,21 @@ impl PinMap {
         }
         m
     }
+    /// Every first-row bit of the tape banks: (cell, bit, world position, the
+    /// gate model's value).
+    pub fn tape_bits(&self, gate: &PostPnrSim) -> Vec<(u32, usize, BlockPos, bool)> {
+        if self.tapes.is_empty() {
+            return Vec::new();
+        }
+        let rows: HashMap<u32, u64> = gate.tape_rows().into_iter().map(|(c, r1, _)| (c, r1)).collect();
+        self.tapes
+            .iter()
+            .flat_map(|(cid, row)| {
+                let want = rows.get(cid).copied().unwrap_or(0);
+                row.iter().enumerate().map(move |(b, pos)| (*cid, b, *pos, want >> b & 1 == 1))
+            })
+            .collect()
+    }
     fn is_dff(&self, id: u32) -> bool {
         let t = &self.cells[&id].1;
         t.contains("DFF")
@@ -382,19 +397,11 @@ impl<'a> LockstepPort<'a> {
         if self.pins.tapes.is_empty() {
             return;
         }
-        let gate: HashMap<u32, u64> = self.gate.tape_rows().into_iter().map(|(c, r1, _)| (c, r1)).collect();
+        let row_bits = self.pins.tape_bits(&self.gate);
+        let bits = row_bits.len();
         let eng = &mut *self.mc.eng;
-        let mut bad = Vec::new();
-        let mut bits = 0usize;
-        for (cid, row) in &self.pins.tapes {
-            let want = gate.get(cid).copied().unwrap_or(0);
-            for (b, pos) in row.iter().enumerate() {
-                bits += 1;
-                if eng.level_at(*pos) != (want >> b & 1 == 1) {
-                    bad.push((*cid, b, want >> b & 1 == 1));
-                }
-            }
-        }
+        let bad: Vec<(u32, usize, bool)> =
+            row_bits.into_iter().filter(|&(_, _, pos, want)| eng.level_at(pos) != want).map(|(c, b, _, want)| (c, b, want)).collect();
         if self.tape_checks == 0 {
             println!("lockstep: tape bank first-row check on {} bits per sample", bits);
         }

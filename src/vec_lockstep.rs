@@ -43,6 +43,7 @@ pub struct LockstepArgs {
     /// Fault injection: remove the storage repeater of one macro bit before
     /// every run (`CELL:WORD:BIT`, CELL = the macro cell's name or id). The
     /// pins stay right until that word is read; the contents check must fail.
+    /// In a tape bank: the block that is the bit; the first row must differ.
     #[arg(long)]
     pub break_mem: Option<String>,
 }
@@ -118,20 +119,28 @@ fn mem_bit_pos(
     use crate::celllib::mem::MacroKind;
     let v: Vec<&str> = s.rsplitn(3, ':').collect();
     anyhow::ensure!(v.len() == 3, "--break-mem wants CELL:WORD:BIT");
-    let (bit, word): (usize, usize) = (v[0].parse().context("--break-mem bit")?, v[1].parse().context("--break-mem word")?);
+    let (mut bit, mut word): (usize, usize) = (v[0].parse().context("--break-mem bit")?, v[1].parse().context("--break-mem word")?);
     let c = nl
         .cells
         .iter()
         .find(|c| c.name == v[2] || c.id.to_string() == v[2])
         .with_context(|| format!("--break-mem: no cell {}", v[2]))?;
+    let cell: Vec<Vec<crate::celllib::Pos3>>;
     let store = match lib.macros.get(&c.cell_type).map(|m| &m.kind) {
         Some(MacroKind::Rf(meta)) => &meta.planes[0].store,
         Some(MacroKind::Ram(meta)) => &meta.store,
-        _ => anyhow::bail!("--break-mem: cell {} ({}) has no writable storage", c.name, c.cell_type),
+        // a tape bank: the block that is the bit (the chain behind it is cut)
+        Some(MacroKind::Tape(meta, _)) => {
+            cell = meta.cell(word, bit).into_iter().map(|p| vec![p]).collect::<Vec<_>>();
+            word = 0;
+            bit = 0;
+            &cell
+        }
+        _ => anyhow::bail!("--break-mem: cell {} ({}) has no storage", c.name, c.cell_type),
     };
-    let rel = store.get(word).and_then(|w| w.get(bit)).with_context(|| format!("--break-mem: {} has no word {} bit {}", c.name, word, bit))?;
+    let rel = store.get(word).and_then(|w| w.get(bit)).with_context(|| format!("--break-mem: {} has no such bit ({})", c.name, s))?;
     let at = pl.cell_positions.get(&c.id).with_context(|| format!("--break-mem: cell {} is not placed", c.name))?;
-    println!("FAULT INJECTED: storage repeater of {} ({}) word {} bit {}", c.name, c.cell_type, word, bit);
+    println!("FAULT INJECTED: storage block of {} ({}), {}", c.name, c.cell_type, s);
     Ok(*at + *rel)
 }
 
@@ -196,6 +205,8 @@ fn run_once(
     // cycles with a wrong pin or port (what the run compared before the
     // contents check), storage bits compared per cycle, cycles with wrong contents
     let (mut pin_wrong, mut mem_bits, mut mem_wrong) = (0usize, 0usize, 0usize);
+    // the same for the first rows of the tape banks
+    let (mut row_bits, mut rows_wrong) = (0usize, 0usize);
     // one extra cycle with the last inputs held, to see the last edge
     for k in 0..=n {
         let tv = &tb.vectors[k.min(n - 1)];
@@ -229,6 +240,7 @@ fn run_once(
                 }
             }
         }
+        let mut row_bad = false;
         let mut bad_ports = Vec::new();
         for (name, net, pos) in &pins.ports {
             if eng.level_at(*pos) != g(*net) {
@@ -236,9 +248,32 @@ fn run_once(
             }
         }
         // macro contents (register files, RAMs): every storage repeater
-        // against the gate model's memory, as `LockstepPort::check_mems`.
+        // against the gate model's memory, as `LockstepPort::check_mems`;
+        // the first row of every tape bank (the output row is its D pins).
         // The at-speed run has them in its state plan.
         let mut bad_mem: Vec<(u32, usize, usize, usize, bool)> = Vec::new();
+        if state.is_none() && !pins.tapes.is_empty() {
+            row_bits = 0;
+            let mut bad_rows = Vec::new();
+            for (cid, bit, pos, want) in pins.tape_bits(&gate) {
+                row_bits += 1;
+                if eng.level_at(pos) != want {
+                    bad_rows.push((cid, bit, want));
+                }
+            }
+            if !bad_rows.is_empty() {
+                rows_wrong += 1;
+                if rows_wrong <= a.verbose {
+                    println!(
+                        "cycle {}: {} tape first-row bits differ from the gate model, first (cell, bit, want) {:?}",
+                        k,
+                        bad_rows.len(),
+                        &bad_rows[..bad_rows.len().min(8)]
+                    );
+                }
+            }
+            row_bad = !bad_rows.is_empty();
+        }
         if state.is_none() && !pins.mems.is_empty() {
             let data: HashMap<u32, &[u64]> = gate.mem_contents().into_iter().collect();
             mem_bits = 0;
@@ -271,7 +306,7 @@ fn run_once(
         if !bad.is_empty() || !bad_ports.is_empty() {
             pin_wrong += 1;
         }
-        if !bad.is_empty() || !bad_ports.is_empty() || !bad_mem.is_empty() {
+        if !bad.is_empty() || !bad_ports.is_empty() || !bad_mem.is_empty() || row_bad {
             wrong += 1;
             first_wrong.get_or_insert(k);
             if pin_wrong <= a.verbose && (!bad.is_empty() || !bad_ports.is_empty()) {
@@ -346,7 +381,7 @@ fn run_once(
         ok &= state_verdict(eng, &pins);
     } else {
         println!(
-            "lockstep: {} of {} cycles differ ({} pins + {} ports each), first {:?}{}",
+            "lockstep: {} of {} cycles differ ({} pins + {} ports each), first {:?}{}{}",
             wrong,
             n + 1,
             n_pins,
@@ -359,6 +394,11 @@ fn run_once(
                     "; pins or ports differ in {} cycles, macro contents ({} storage bits per cycle) in {}",
                     pin_wrong, mem_bits, mem_wrong
                 )
+            },
+            if pins.tapes.is_empty() {
+                String::new()
+            } else {
+                format!("; tape first rows ({} bits per cycle) in {}", row_bits, rows_wrong)
             }
         );
     }

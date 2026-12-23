@@ -2,7 +2,10 @@
 
 Branch `dense-rom` (from master b9ae93f). Code: `src/celllib/wave.rs` (generator, proof),
 `src/celllib/wave_tests.rs` and `src/celllib/dense_tests.rs` (MCHPRS prototypes),
-`macros.rom_wave` (opt-in knob, `src/config.rs`).
+`macros.rom_wave` (opt-in knob, `src/config.rs`); the tape bank: `src/celllib/bank.rs`,
+`src/celllib/bank_tests.rs`, `src/netlist/tape.rs`, `examples/tape`, `synthesis.memories.tape: macro`.
+**Sections 1 to 9 are the study and keep its estimates; the tape bank as built, with measured
+numbers, is section 12.**
 
 Every number carries its source: **[M]** measured here in MCHPRS (the test is named), **[U]**
 measured by the user on a signed-off schematic, **[C]** quoted from another doc of this repo,
@@ -14,9 +17,8 @@ bit" is always bounding volume divided by stored bits, never placed blocks.
 
 ## 0. Bottom line
 
-**Status: the wave ROM cell and the 64 kbit macro are proven in MCHPRS (interpreted engine and
-redpiler); the tape read path is proven as a prototype; the tape macro and its flow integration
-are in progress.** Section 5 has the measurements.
+**Status: @STATUS@** Section 5 has the
+measurements of the ROM, section 12 those of the tape bank.
 
 - **The target is reachable with static, digital, palette-only storage.** The wave ROM cell
   stores 2 bits in 3 x 2 x 2 blocks, planes directly on each other: 6.0 blocks³ per bit in the
@@ -32,7 +34,8 @@ are in progress.** Section 5 has the measurements.
   (`macros.rom_wave`, off by default) it suits contents that are read rarely.
 - **For the weight stream the same planes should be organised as a tape** (section 7.2, T2):
   one wave is one word, access about 140-240 rt whatever the depth, about 8.7-9.5 blocks³ per
-  bit, 1 G toggles per token at 2 Mbit or 0.02 G with a launch gate per group [E]. Not built.
+  bit, 1 G toggles per token at 2 Mbit or 0.02 G with a launch gate per group [E]. Built since,
+  in a simpler form: section 12.
 - **The shift loop** proposed in the RAM-macro work is about 18 blocks³ per bit, moves every
   bit on every clock (39 G toggles per token at 2 Mbit, growing with the square of the size)
   and keeps its contents as block state. Right for a memory that is written, not for weights
@@ -40,9 +43,7 @@ are in progress.** Section 5 has the measurements.
 - **Boxes** at 9.85: 0.5M ternary weights 9.9M blocks³, 1M 20M, 5.09M 100M (CraftGPT's whole
   machine: 439M). 1M weights are 32 macros on one tier of 1,584 x 1,092 x 12, about the area
   of the TPU die (section 8).
-- **Decision for the user** (section 9): build the T2 tape (a second macro, redstone work) or
-  interleave banks of the built macro (flow work only, but 17-20 G toggles per token), and
-  64-bit or 32-bit words.
+- **Decision** (section 9): the tape was chosen, with 32-bit words and an output register.
 
 ## 1. Why, and the target
 
@@ -575,8 +576,7 @@ or 32 bits (16 lanes, access about half a clock).
 - Not run in the game. Everything is MCHPRS (interpreted engine and redpiler), as for every
   other macro of this repo. The behaviours the cell relies on are documented (section
   "Sources"), and none depends on the order of equal-priority ticks.
-- Neither tape of section 7.2 is built: no launch enable, bank mux or multi-clock timing
-  (T1); no group select, exit line or capture row (T2).
+- T1 of section 7.2 (interleaved banks of the ROM) is not built. T2 is, as section 12.
 - No flow run with the knob on: the macro is proven stand-alone (pins, protocol, every word),
   and the library hook is in place, but no design was placed and routed with it in this
   branch. Its body is 2 x planes + 4 levels thick instead of 4; whether the macro tier and
