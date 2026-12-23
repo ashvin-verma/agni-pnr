@@ -3,7 +3,9 @@
 Code: `pin_pads`, `Placement::open_sky`, `PinnedPad` in `src/placer/mod.rs`; `slim_pads` and the
 open-sky block in `route_guarded`, `pin_claim_cells` in `src/router/mod.rs`; `ExportOpts`,
 `lamp_blocks`, `Placed::Lamp` in `src/export/mod.rs`; `lamp_sources`, `check_pads` in
-`src/drc/mod.rs`; step 7 in `src/lvs/mod.rs`; `McSim::lamp_states` in `src/sim/mc.rs`.
+`src/drc/mod.rs`; step 7 in `src/lvs/mod.rs`; `PadLamps`, `McSim::judge_lamps` in `src/sim/mc.rs`;
+`Engine::advance_to_sample` in `src/sim/clocked.rs`; `lamp_verdict` in `src/clocked_cmds.rs`;
+`tie_constant_pads` in `src/netlist/mod.rs`.
 Tests: `src/pads_tests.rs`. Demo: `examples/demo/calc.*`.
 
 Keys: `place.pads`, `place.pad_clearance`, `export.output_lamps`, `export.input_lamps`.
@@ -39,7 +41,8 @@ place:
   remaining row needs.
 - **Several ports on one signal** (`assign seg_a0 = s, seg_a1 = s, seg_a2 = s;`) are several
   pads on one net. They may touch, and that is how a segment longer than one lamp is made.
-- **A constant output** has no pad (docs/lvs.md); pinning it only logs a warning.
+- **A constant output** (a port bit tied to 0 or 1) has no pad on the port row (docs/lvs.md).
+  Named in `place.pads` it gets one, driven by a tie cell ("Constant outputs" below).
 
 ### What a pad reserves
 
@@ -77,7 +80,46 @@ level in the open sky.
   For two output pads that means: not neighbours; a diagonal or one block between them is
   enough. An input pad and a port-row pad count with their lane;
 - with stacked layers (`place.layers` > 1): the open sky of a pinned pad must not cover the lane
-  of a port-row pad of an upper layer.
+  of a port-row pad of an upper layer;
+- the open sky of a pinned output pad ends north of the first cell row: **z + pad_clearance < 0**.
+  A pad on the port row line (z -5) takes a clearance of at most 4; the default 3 fits every
+  legal pad. The message names the z that fits;
+- **every pad can be reached.** A wire keeps one block away from what the pads of other nets
+  reserve, so a pad needs a block next to it that is not reserved and not beside a block another
+  net reserved, and a second such block behind that one (the room to step down below pad level).
+  Pads of one net whose reservations touch are judged together: one way in serves the group.
+  The check is flat, at pad level, and needs no route. Without it a sealed pad showed up only
+  as an unrouted net after the whole spacing ladder. Sealed: an output pad with pads of other
+  nets two blocks away on all four sides, or on all four diagonals, or between lever lanes.
+  **Leave three free blocks between a pad and the pads of other nets on one side.** It is a
+  necessary condition, not a promise that the net routes.
+
+### Constant outputs
+
+A port bit that synthesis tied to 0 or 1 has no net. On the port row it has no pad: the sidecar
+lists it under `const_outputs` and the harnesses return its value (docs/lvs.md).
+
+Naming such a bit in `place.pads` says the design wants it shown: a segment that is always lit.
+The netlist reader then gives it a driven net (`netlist::tie_constant_pads`, called at the end
+of `parse_yosys_json`): one `$_NOT_` with its input tied to 0 (`$agni$tie1`) drives every pinned
+constant-1 bit, and a second `$_NOT_` behind it (`$agni$tie0`) every pinned constant-0 bit. At
+most two cells per design; unpinned constants are untouched. From there on the bit is an
+ordinary output: placed, routed, in `outputs` of the sidecar, with a pad and (with the lamp key)
+a lamp, and checked by DRC, LVS and MCHPRS like any other. A torch is the vanilla way to hold a
+lamp lit, and the inverter cell is one, so there is no new block and no new rule.
+
+- The netlist now depends on `place.pads`. Every command that reads the netlist of such a design
+  needs the design's config (`--config design.yaml`), the standalone `lvs` and `drc` included,
+  and a `place.init` positions file has to be made with `place.pads` set (it holds the tie cells).
+- A pinned constant 0 costs both cells and a net for a lamp that never lights. Leave it out of
+  the map if the dark block is not wanted.
+- An unpinned constant cannot be shown. With `export.output_lamps`, an unpinned constant **1** is
+  an error before the route (`export::check_lamp_constants`: "... are the constant 1 and have no
+  pad, so no lamp can show them lit"), because the display would be wrong without any check
+  seeing it. An unpinned constant 0 has no lamp, which looks the same as a dark one: a warning.
+- The sidecar tests the constant before the pad position (`write_ports_sidecar`), so a constant
+  bit is always in `const_outputs` or, with a tie cell, in `outputs`. (Before, a pinned constant
+  was in neither: `LVS.PORT` "no pad in the sidecar", and "unknown output" in MCHPRS.)
 
 ### Laying out a display (what the calc demo needed)
 
@@ -125,7 +167,16 @@ work with or without `place.pads`.
 The lamp is part of the signed-off artifact: `assemble_layout` places it (`Placed::Lamp`), so the
 DRC deck, the raw export, the settled vanilla export, LVS and MCHPRS all see it. The sidecar
 lists the lamps (`lamps`: port bit -> position, the block under the pad); a sidecar without lamps
-has no such key and is byte-identical to before. A constant output has no pad and gets no lamp.
+has no such key and is byte-identical to before. A constant output has no pad and gets no lamp,
+unless it is pinned (section 1, "Constant outputs").
+
+**The lamps built must be the lamps wanted** (`export::check_lamps`): with a lamp key on, every
+pad the key covers gets its lamp or the export fails and names the pads ("export lamps: 1 of 11
+pads got no lamp: seg[0] at ..."). A pad gets no lamp when its own routed dust is not on it or
+the block under it is not the exporter's support block. Only a layout with unrouted nets, which
+is not signed off anyway, gets a warning instead. Covered means every bit that has a pad
+(`export::lamps_wanted`): an input that drives nothing has one (its lever stands on its own
+dust) and gets its lamp; an output that nothing drives has none and counts as a constant 0.
 
 ### The lamp
 
@@ -139,7 +190,7 @@ vanilla (Minecraft Wiki, "Redstone Lamp") agree on everything the flow relies on
 | lit by dust on top of it or pointing at it, a repeater or comparator facing it, an adjacent power component | lit when any of the 6 neighbours gives it power | the wiki's activation list | the pad's own dust (or lever) lights it |
 | lit by an adjacent **powered block** | a solid neighbour passes on what powers it, dust on top included | "an adjacent powered block" | **a lamp face to face with a dust-powered lamp lights too** (measured), and so does a lamp beside any block with powered dust on it. Lamps of two nets must never touch |
 | a lit lamp is not a power source | its neighbour's neighbour stays dark (measured) | not listed as a power component | lamps do not chain |
-| on at once, off 2 redstone ticks later | scheduled tick, delay 2 | "activates instantly, but takes 4 ticks to turn off" (Java, game ticks) | the display lags a falling output by 2 rt; nothing reads a lamp |
+| on at once, off 2 redstone ticks later | scheduled tick, delay 2 | "activates instantly, but takes 4 ticks to turn off" (Java, game ticks) | the display lags a falling output by 2 rt; nothing in the design reads a lamp, and the checks allow for the lag ("How a lamp is judged") |
 
 Why lamps of different nets cannot touch in a routed design: pads of different nets are never
 neighbours (the placement rule above; row pads are 4 apart), and the isolation ring keeps every
@@ -156,14 +207,54 @@ replaces that block.
   sidecar lists under `lamps`; any other lamp is `LVS.BLOCK.UNEXPLAINED`, a listed lamp that is
   missing or not under its pad is `LVS.PORT`. `LVS.LAMP`: everything that can light the lamp,
   other than the pad itself, must be reached from the driver of the pad's net and from no other
-  driver. The pad's own connection is the ordinary open / short check.
-- **MCHPRS** (`sim-mc`, `McSim::run_test_vector`): after every vector each lamp must be lit
-  exactly when its pad is powered; a wrong lamp fails the vector as `lamp(<port>)`. `sim-mc`
-  prints the lamps, the wrong states, and how many lamps the vectors showed both lit and dark.
+  driver. The pad's own connection is the ordinary open / short check. LVS also knows the lamp
+  keys (`lvs::Opts::lamps`, from the config in the sign-off and in the `lvs` command): a pad a
+  key covers that the sidecar does not list with a lamp is `LVS.PORT` ("no lamp under it (the
+  lamp key is on)"). So a sidecar that lost its lamps no longer passes as a design without them.
+- **MCHPRS, settle vectors** (`sim-mc`, `McSim::run_test_vector`): after every vector every lamp
+  is judged against its pad; a wrong lamp fails the vector as `lamp(<port>)`.
+- **MCHPRS, clocked** (`sim-mc-clocked`, `sim-mc-lockstep`, `sim-cpu-mc` with its bus, wishbone
+  and program runs): the lamps are judged at every output sample, the instant the harness reads
+  the output ports, 1 rt before the edge (`Engine::advance_to_sample`). A wrong lamp fails the
+  run ("SIGN-OFF FAIL: pad lamps: ..."), and so does a run with lamps that took no sample.
+- All of them print one line, `pad lamps: N lamps, W wrong states over S vectors | output
+  samples (J lamp states judged; ...); T seen both lit and dark`, with the first wrong states
+  (time, port, pad, lamp), and record the metrics `lamps`, `lamp_errors`, `lamp_samples` and
+  `lamps_toggled` (in `SIGNOFF_METRICS`: a period sweep does not overwrite the sign-off run's).
+  A command with two sign-off runs (at-speed and every-pin) prints the line once per run;
+  `lamp_errors` and `lamp_samples` are the sums over the runs, `lamps_toggled` the most of any run.
 - Fault injection (`pads_tests`): a foreign repeater facing a lamp gives `ERC.LAMP.1` and
   `LVS.LAMP`; a block in the open sky `DRC.PAD.1`; a lamp turned to stone or listed under the
   wrong pad `LVS.PORT`; lamps missing from the sidecar and a stray lamp `LVS.BLOCK.UNEXPLAINED`;
-  a lamp forced to the wrong state fails `lamp_mismatches`.
+  a lamp forced to the wrong state fails its vector, with a full settle and with a budget of
+  2 ticks, and fails a clocked run on both engines; a pad whose dust is gone fails the export;
+  a covered pad without a listed lamp fails LVS.
+- Fault injection in a real sign-off run: `--break-lamp <port bit>` on `sim-mc-clocked`,
+  `sim-mc-lockstep` and `sim-cpu-mc`. After the world is loaded and the static checks have
+  passed, the lamp under that pad is a plain solid block: it conducts as before and never
+  lights. The run must end in "SIGN-OFF FAIL: pad lamps" (section 4 has a measured pair).
+
+### How a lamp is judged
+
+A lamp lights in the tick its pad is powered and goes dark 2 rt after the pad (the table above),
+so "lit exactly when the pad is powered" is false for 2 rt after every falling edge. A lever is
+switched between two ticks and a wire changes inside one, so the dark lamp shows 2 rt after a
+lever and 2 rt after the first instant a wire is seen dark. The rule (`McSim::judge_lamps_at`):
+
+- pad powered: the lamp must be lit. Always judged;
+- pad dark, and the world is settled or the pad was dark 2 rt and 1 rt earlier as well: the lamp
+  must be dark;
+- pad dark for less than that: not judged (counted as "not judged" in the line).
+
+`sim-mc` judges a settled vector directly. When the settle budget runs out (`--settle-ticks`,
+`test.settle_ticks`) it reads the pads, ticks twice more reading them again, and judges with
+that history, so a right lamp inside its turn-off window is not reported and a stuck one still
+is; the line counts those vectors ("read while the world was still switching"). The output
+values of such a vector are still read at the budget, before the two ticks. The clocked engine
+never settles: it reads the pads at t-2, t-1 and t for every sample instant t.
+
+A lamp over a pad that went dark less than 2 rt before a sample is therefore not judged at that
+sample; the line says how many states were left out.
 
 A lamp changes no logic and no timing: it is not a consumer, and it replaces a block that was
 already a conductive solid. The lamp keys are export options, so the route is the same with and
@@ -217,3 +308,34 @@ and wrong for 39 lamps; it needs a way to leave the names of a display out.
 - p11 (picorv32, macro register file): `route_state_hash` 6c0f20dd73808367.
 - The pin-claim code for row pads, the port strip and the sidecar of a design without lamps are
   untouched; the new router code runs only when `Placement::pinned` is not empty.
+
+## 5. Review fixes (2026-12-23): measured
+
+- **calc** with the placement checks, the lamp errors and the new judging rule: unchanged route
+  (3779 wire blocks, 210 repeaters), 256/256 vectors, `pad lamps: 47 lamps, 0 wrong states over
+  256 vectors (12032 lamp states judged); 47 seen both lit and dark`.
+- **A pinned constant** (tinycpu_seq, `mem_addr[0]` is 0, `place.pads: {"mem_addr[0]": [40, -20]}`,
+  `export-vanilla`): 72 cells (70 and the two tie cells), `mem_addr[0]` in `outputs`, 0 failed
+  nets, LVS PASS. With both lamp keys: 57 lamps (35 inputs, 24 of them drive nothing; 22
+  outputs), one of them under `mem_addr[0]`; the 48 unpinned constant-0 outputs are named in a
+  warning. Before, this run failed LVS (`LVS.PORT`, no pad in the sidecar).
+- **Clocked sign-off with lamps** (counter4, `q[3:0]` pinned in a line at z -12, both lamp keys,
+  `sim-mc-lockstep --anneal --sta`, period 31 rt): CHECK PASS, lockstep 0 of 12 cycles differ,
+  `pad lamps: 6 lamps, 0 wrong states over 12 output samples (72 lamp states judged); 5 seen
+  both lit and dark`.
+- **The same run with `--break-lamp q[0]`**, on the redpiler and on the interpreted engine: LVS
+  PASS and lockstep 0 of 12 as before (nothing else can see a dead lamp), `pad lamps: 6 lamps,
+  5 wrong states`, each listed as `lamp(q[0]) at 92 rt: the pad is on, the lamp is dark`,
+  `SIGN-OFF FAIL: pad lamps`, CHECK FAIL, exit code 1.
+- **The lamp digits of `pico_disp`** (`farm/designs/pico_disp_lamps.yaml`, 6 layers, seed 1; 84
+  pinned segment pads, `export.output_lamps`, clocked sign-off): the placement checks and the
+  lamp errors let it through unchanged, route state a7e783e9db24fa35 and 307 rt as in
+  docs/cpu_display.md section 6, LVS PASS, lockstep 0 of 1,001, CHECK PASS. New: `pad lamps:
+  85 lamps, 0 wrong states over 1001 output samples (85085 lamp states judged); 84 seen both
+  lit and dark` in the at-speed run and again in the every-pin run (metric `lamp_samples`
+  2002). The 85th lamp is under `trap` on the port row, which stays 0 in these vectors.
+- Final tree (master 75af6a1 merged): 7-design suite routes identical, p11 `route_state_hash`
+  6c0f20dd73808367, `cargo test --release` 211 pass, 0 fail.
+- Not measured: a CPU bus design (`sim-cpu-mc`, wishbone, programs) with lamps. That path uses
+  the same `Engine::advance_to_sample` and `lamp_verdict` and is covered by the unit test
+  `pads_tests::clocked_lamps` only.

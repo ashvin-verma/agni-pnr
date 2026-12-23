@@ -24,6 +24,13 @@
 //! delay - 1): `clocked::net_cell_arrivals_late`, measured in MCHPRS by
 //! `prim_tests::slowed_chain_settles_within_sum_plus_max`. The plan charges
 //! every slowed wire the full 3 rt.
+//!
+//! Both bounds are for a repeater at rest. One that still has a tick pending
+//! from the last glitch of the cycle before reads its input when the tick
+//! fires, and the old value never shows (`prim_tests::slowed_chain_not_at_rest`).
+//! It is at rest whenever a capture pin behind it has its delay as hold slack,
+//! so the hold analysis asks that of every such pin (`hold::HoldPair::rest`),
+//! and this pass does nothing at a hold margin below 4 rt.
 
 use super::clocked::{net_cell_arrivals, net_cell_arrivals_late, MIN_HIGH, SETUP};
 use super::hold::{pad_of, rep_chains};
@@ -689,6 +696,12 @@ impl Tree {
 /// `rt.repeaters[..].delay` and `rt.pads` only. None when the pass does not apply.
 pub fn pad_wires(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &mut RoutingResult, margin: i32) -> Option<PadReport> {
     if !lib.dff_fall || rt.stats.failed_nets > 0 {
+        return None;
+    }
+    if margin < MAX_DELAY {
+        // every capture pin behind a slowed repeater needs that repeater's delay as hold slack
+        // (`hold::HoldPair::rest`); a margin below it could ask for a longer high than before
+        println!("HOLD pad: hold margin {} rt is below the delay of a slowed repeater ({} rt), nothing done", margin, MAX_DELAY);
         return None;
     }
     let t0 = std::time::Instant::now();

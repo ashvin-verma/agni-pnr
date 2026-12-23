@@ -223,13 +223,25 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
         })
         .collect();
 
-    Ok(Netlist {
+    let mut nl = Netlist {
         top_module: top_name,
         cells,
         nets,
         ports,
         analog_nets,
-    })
+    };
+    // place.pads: a pinned constant output gets a pad, driven by a tie cell
+    let tied = super::tie_constant_pads(&mut nl, crate::placer::pinned_pads());
+    if !tied.is_empty() {
+        log::info!(
+            "place.pads: {} constant output bits are pinned and get a pad, driven by tie cells ($_NOT_ {}, {}): {}",
+            tied.len(),
+            super::TIE_HI_CELL,
+            super::TIE_LO_CELL,
+            tied.join(" ")
+        );
+    }
+    Ok(nl)
 }
 
 /// `synthesis.memories.regfile: macro` (was `AGNI_MEM_MACRO=1`): unmapped `$mem_v2` register files become one

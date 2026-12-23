@@ -3,7 +3,8 @@ what-if variants (docs/hold_pad.md section 3.2). One pass over the nets in topol
 earliest / latest arrivals: every wire on a path that is too early for an endpoint is slowed by what the
 path lacks (MODE=max, the pass; MODE=min: only what every endpoint below wants), within the setup slack of
 everything it feeds. EXACT=1: exact per-net assignment for the capture pins instead of the greedy one.
-python tools/hold/padplan.py dump.json [...]"""
+python tools/hold/padplan.py dump.json [...]
+python tools/hold/padplan.py --size dump.json [...]   how much delay of its own each capture pin needs (section 3.3)"""
 import heapq, json, os, sys
 from collections import defaultdict
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -93,7 +94,7 @@ def tree_assign(parent, cap, pins):
 
 
 class Design:
-    def __init__(self, D, priv=0, relax=0):
+    def __init__(self, D, priv=0, relax=0, priv_rt=0, priv_gate=False, priv_caps=None):
         self.D = D
         C = D["consts"]
         self.M = C["margin"]; self.floor = max(C["min_high"], C["macro_min_high"])
@@ -101,6 +102,26 @@ class Design:
         reps = [list(r) for r in D["reps"]]
         self.reps = reps
         self.relax = relax
+        self.n0 = len(reps)
+        if priv_rt:
+            # up to `priv_rt` rt of delay of its own before every capture pin (new repeaters on the pin's own
+            # branch, 1-4 rt each); with priv_gate before every gate input too
+            D = dict(D); D["caps"] = [list(r) for r in D["caps"]]
+            for r in D["caps"]:
+                reps.append([r[2], r[9], 4 - priv_rt]); r[9] = len(reps) - 1
+            if priv_gate:
+                D["edges"] = [list(r) for r in D["edges"]]
+                for r in D["edges"]:
+                    reps.append([r[0], r[8], 4 - priv_rt]); r[8] = len(reps) - 1
+            self.D = D
+        if priv_caps is not None:
+            # delay of its own per capture pin as the routed design has room for it: {"cell:port": rt}
+            D = dict(D); D["caps"] = [list(r) for r in D["caps"]]
+            for r in D["caps"]:
+                c = priv_caps.get(f"{r[0]}:{r[1]}", 0)
+                if c > 0:
+                    reps.append([r[2], r[9], 4 - c]); r[9] = len(reps) - 1
+            self.D = D
         if priv:
             # `priv` repeaters of its own before every capture pin (what an in-cell pad or a longer stub would give)
             D = dict(D); D["caps"] = [list(r) for r in D["caps"]]
@@ -322,7 +343,47 @@ class Design:
         return hi, max(w, self.floor), pads, xs, top
 
 
+def size(f):
+    """How much delay of its own each capture pin needs: the pass with up to P rt of private delay per capture
+    pin, for a range of P. New repeaters = one per 4 rt of private delay."""
+    d = Design(H.load(f))
+    top = max(d.need0, d.floor)
+    print(f"{f}: high {top}, reg2reg {d.R00}, floor {d.floor}; period {period(d.R00 + top)}")
+    print("  private delay per capture pin | high | period (change from no pass) | capture pins with private delay, rt in all, most on one pin, "
+          "new repeaters | pins by private rt 1-4 / 5-8 / 9-12 / 13-16 / 17-24 / 25-48 / more | existing repeaters slowed, rt")
+    rows = [("none (the pass)", dict())] + [(f"up to {P} rt", dict(priv_rt=P)) for P in (4, 8, 12, 16, 24, 32, 48, 96, 400)]
+    rows += [("up to 400 rt, gate inputs too", dict(priv_rt=400, priv_gate=True))]
+    sf = os.path.join(os.path.dirname(f), "sites.json")
+    if os.path.exists(sf):
+        # tools/hold/sites.py: per capture pin [cells that may become a repeater, the same with no two adjacent, ...]
+        S = json.load(open(sf))
+        rows += [(f"room on the branch, <= {k} new", dict(priv_caps={p: 4 * min(v[1], k) for p, v in S.items()})) for k in (1, 2, 4)]
+        rows += [("room on the branch, apart", dict(priv_caps={p: 4 * v[1] for p, v in S.items()})),
+                 ("room on the branch, every cell", dict(priv_caps={p: 4 * v[0] for p, v in S.items()}))]
+    for name, kw in rows:
+        d = Design(H.load(f), **kw)
+        ht, got, pads, xs, _ = d.best()
+        chk = d.check(pads)
+        hi = max(chk[0], d.floor)
+        assert chk[1] <= d.R00 and chk[2] <= d.I00 and chk[3] <= d.C0 and chk[4] <= d.O0, (name, chk)
+        pr = [v for i, v in xs.items() if i >= d.n0 and v > 0]
+        old = [v for i, v in xs.items() if i < d.n0 and v > 0]
+        b = [0] * 7
+        for v in pr:
+            b[0 if v <= 4 else 1 if v <= 8 else 2 if v <= 12 else 3 if v <= 16 else 4 if v <= 24 else 5 if v <= 48 else 6] += 1
+        print(f"  {name:30s} | {top} -> {hi} | {period(d.R00 + hi)} ({100 * (period(d.R00 + hi) / period(d.R00 + top) - 1):+.1f}%) | "
+              f"{len(pr)}, {sum(pr)}, {max(pr, default=0)}, {sum((v + 3) // 4 for v in pr)} | {' / '.join(map(str, b))} | {len(old)}, {sum(old)}")
+
+
+def period(raw):
+    return -(-raw * 11 // 10)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--size"]:
+        for f in sys.argv[2:]:
+            size(f)
+        sys.exit(0)
     for f in sys.argv[1:]:
         D0 = H.load(f)
         d = Design(D0)
