@@ -118,6 +118,13 @@ only with two or more macros, all tier macros (0-1 macro and edge macros: unchan
    it (no "moved from" lines). The Rust greedy slot search stays as the safety net (rescaled
    small designs, `push`, edge macros).
 
+**gpl `--macro-place pack`** (2026-12-23, opt-in; `place.macro_place: pack`,
+`tools/gpl/pack.py`, docs/routing_3d.md section 5.9): step 1 by macro packing instead of the
+greedy orders (every pair of macros keeps the relation gpl gave it where the die allows, one
+plane of the stack at a time), no anneal, then step 3. `sa` uses the same packing for its step
+1 when macros are inside the stack (its greedy legalizer knows one plane only). Rust's
+legalizer (`src/placer/macro_pack.rs`) is the same algorithm, so it finds gpl's macros legal.
+
 **`AGNI_MACRO_PACK=f`** (Rust, `placer/mod.rs`): the multi-macro die floor is the padded macro
 footprints / f (default 0.5, unchanged). With the new legalizer a macro-bound die can be packed
 tighter; see section 4.
