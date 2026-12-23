@@ -16,6 +16,7 @@ mod vec_lockstep;
 #[cfg(test)]
 mod pads_tests;
 mod world_cmd;
+mod capacity;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -222,6 +223,9 @@ enum Commands {
     /// levels recorded; no netlist and no harness clock (a design on its own
     /// clock generator, tools/mc/clockgen.py)
     SimWorld(world_cmd::WorldArgs),
+    /// Write a ROM macro on its own as a raw schematic with levers on its
+    /// pins (capacity bench, docs/capacity.md)
+    RomSchem(capacity::RomSchemArgs),
     /// Route-only benchmark: parse + place + route, print routing stats, no
     /// export/sim. Fast experiment loop for capacity work. Honors the
     /// AGNI_ROUTE_FIRST_N / AGNI_NEG_PROCESS_CAP / AGNI_NEG_MAX_SECS /
@@ -341,6 +345,7 @@ fn command_name(cli: &Cli) -> String {
         Some(Commands::SimMcLockstep(_)) => "sim-mc-lockstep",
         Some(Commands::SimCpuMc(_)) => "sim-cpu-mc",
         Some(Commands::SimWorld(_)) => "sim-world",
+        Some(Commands::RomSchem(_)) => "rom-schem",
         Some(Commands::RouteBench { .. }) => "route-bench",
         Some(Commands::Drc { .. }) => "drc",
         Some(Commands::Lvs { .. }) => "lvs",
@@ -436,6 +441,7 @@ pub(crate) fn dispatch(cli: Cli) -> Result<()> {
             clocked_cmds::run_sim_cpu_mc(&a, &cli)
         }
         Some(Commands::SimWorld(a)) => world_cmd::run(&a),
+        Some(Commands::RomSchem(a)) => capacity::rom_schem(&a),
         Some(Commands::Test {
             verilog,
             testbench_v,

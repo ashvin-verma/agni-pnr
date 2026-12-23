@@ -60,6 +60,9 @@ pub struct Engine {
     pub compile_secs: f64,
     /// `mc.now` at construction (the torch monitor's clock runs on from it)
     mc_off: u64,
+    /// redpiler options of every compile. The default keeps wires as nodes
+    /// (ports and nets readable); `optimize` drops them (`sim-world --optimize`)
+    rp_opts: CompilerOptions,
 }
 
 /// Level checks scheduled at exact ticks: `advance_to` reads every probe
@@ -99,6 +102,13 @@ struct ClockDrv {
 
 impl Engine {
     pub fn new(mc: McSim, backend: Backend) -> Result<Self> {
+        Self::with_compiler(mc, backend, CompilerOptions::default())
+    }
+
+    /// `new` with the redpiler options of every compile. With `optimize` only
+    /// repeaters, torches, comparators, lamps and levers keep their state in
+    /// the world: wires read stale.
+    pub fn with_compiler(mc: McSim, backend: Backend, rp_opts: CompilerOptions) -> Result<Self> {
         let mut e = Self {
             mc,
             rp: None,
@@ -113,6 +123,7 @@ impl Engine {
             compiles: 0,
             compile_secs: 0.0,
             mc_off: 0,
+            rp_opts,
         };
         e.mc_off = e.mc.now;
         for n in e.mc.input_names() {
@@ -152,7 +163,7 @@ impl Engine {
         // redpiler owns the scheduled ticks from here; `reset` hands them back
         let ticks = std::mem::take(&mut self.mc.world.to_be_ticked);
         let mut c = Compiler::default();
-        c.compile(&self.mc.world, bounds, CompilerOptions::default(), ticks, Arc::new(TaskMonitor::default()));
+        c.compile(&self.mc.world, bounds, self.rp_opts.clone(), ticks, Arc::new(TaskMonitor::default()));
         self.rp = Some(c);
         self.dirty = false;
         self.compiles += 1;

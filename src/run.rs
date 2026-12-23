@@ -87,6 +87,54 @@ fn utc_stamp() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// Memory of this process now, MB: (working set, private commit, peak working set, peak
+/// private commit). The commit is what the process has allocated, whatever the system has
+/// paged out or trimmed; on Linux the two "commit" numbers repeat the resident ones.
+pub fn mem_mb() -> Option<(f64, f64, f64, f64)> {
+    const MB: f64 = 1024.0 * 1024.0;
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct Pmc {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(h: isize, p: *mut Pmc, cb: u32) -> i32;
+        }
+        let mut p: Pmc = unsafe { std::mem::zeroed() };
+        p.cb = std::mem::size_of::<Pmc>() as u32;
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut p, p.cb) };
+        (ok != 0).then(|| {
+            (
+                p.working_set_size as f64 / MB,
+                p.pagefile_usage as f64 / MB,
+                p.peak_working_set_size as f64 / MB,
+                p.peak_pagefile_usage as f64 / MB,
+            )
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let s = std::fs::read_to_string("/proc/self/status").ok()?;
+        let kb = |key: &str| -> Option<f64> {
+            s.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<f64>().ok().map(|k| k * 1024.0 / MB)
+        };
+        let (rss, hwm) = (kb("VmRSS:")?, kb("VmHWM:")?);
+        Some((rss, rss, hwm, hwm))
+    }
+}
+
 /// Peak resident set (working set) of this process, MB.
 pub fn peak_rss_mb() -> Option<f64> {
     #[cfg(windows)]

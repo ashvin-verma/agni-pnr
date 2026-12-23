@@ -24,6 +24,9 @@ mchprs_blocks = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5c
 mchprs_redstone = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
 mchprs_schematic = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
 mchprs_redpiler = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
+# MCHPRS logs through `tracing`: with this feature its events reach `log` (RUST_LOG=mchprs_redpiler=trace
+# prints the node and link counts and the time of every redpiler pass; docs/capacity.md)
+tracing = { version = "0.1", features = ["log"] }
 
 [profile.release]
 opt-level = 3

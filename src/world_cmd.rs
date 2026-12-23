@@ -3,13 +3,25 @@
 //! recorded. For structures that are not compiled designs (the vanilla clock
 //! generator, tools/mc/clockgen.py) and for a signed-off design running on
 //! its own clock, the way it runs in a vanilla world.
+//!
+//! It is also the capacity bench (docs/capacity.md): `--tile` pastes the
+//! schematic several times into one world, `--optimize` compiles redpiler
+//! the way an MCHPRS server does, `--lap` times stretches of the run, and
+//! every run prints its memory after the load and after the compile.
 
 use anyhow::{bail, ensure, Context, Result};
+use mchprs_blocks::blocks::Block;
+use mchprs_blocks::BlockPos;
+use mchprs_redpiler::CompilerOptions;
+use mchprs_world::testing::TestWorld;
+use mchprs_world::World;
+use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::sim::clocked::{Backend, Engine};
-use crate::sim::mc::{settle_to_vanilla, McSim};
+use crate::sim::mc::{settle_to_vanilla, McSim, PASTE_ORIGIN};
 
 #[derive(clap::Args)]
 pub struct WorldArgs {
@@ -43,14 +55,160 @@ pub struct WorldArgs {
     interp: Option<String>,
     /// Trace file: `ports <names>`, then `e T name level` per watched change,
     /// `l T name level` per lever event and `s T <levels>` per sample (one
-    /// 0/1 per port, in `ports` order). A line at T shows the state after T
-    /// ticks, before the levers of tick T move
+    /// 0/1 per port, in `ports` order; `x` = not readable, see --optimize). A
+    /// line at T shows the state after T ticks, before the levers of tick T move
     #[arg(long)]
     out: Option<PathBuf>,
+    /// Paste SCHEM `NXxNZ` times into one world, --tile-gap blocks apart
+    /// (capacity bench). Copy K = IX * NZ + IZ; its ports are `cK.name`. A
+    /// lever named `*.name` in --at / --events means that lever of every copy
+    #[arg(long)]
+    tile: Option<String>,
+    /// Blocks of air between the copies of --tile
+    #[arg(long, default_value_t = 16)]
+    tile_gap: u32,
+    /// With --tile: no margin around the build (the harness leaves 8 to 16
+    /// blocks on every side and a chunk section on top; the world's memory
+    /// is its chunk sections, empty ones included)
+    #[arg(long)]
+    tight: bool,
+    /// With --tile: trace only copy K, under its plain port and lever names
+    /// (the trace then reads like a run of SCHEM alone)
+    #[arg(long)]
+    trace_copy: Option<usize>,
+    /// More lever events, one `T name 0|1` per line (`#` comments)
+    #[arg(long)]
+    events: Option<PathBuf>,
+    /// Compile redpiler with its optimisation passes, as an MCHPRS server
+    /// does (`/redpiler compile -O`): dust is not simulated block by block, so
+    /// a port is read at its lamp (sidecar `lamps`) or must itself be a
+    /// repeater, torch, comparator or lamp. Not with --interp
+    #[arg(long)]
+    optimize: bool,
+    /// With --optimize: redpiler's io-only mode (only levers and lamps keep
+    /// their state in the world; anything nothing reads is pruned)
+    #[arg(long)]
+    io_only: bool,
+    /// Print the simulation rate of each stretch between these ticks (comma
+    /// separated; time spent reading ports is not counted)
+    #[arg(long, value_delimiter = ',')]
+    lap: Vec<u64>,
 }
 
 fn num(s: &str, what: &str) -> Result<u64> {
     s.trim().parse::<u64>().with_context(|| format!("{}: '{}' is not a tick count", what, s))
+}
+
+/// Memory of the process at the steps of a run, printed as they pass.
+struct MemLog {
+    last: Instant,
+}
+
+impl MemLog {
+    /// Prints one line and returns (seconds since the last mark, commit MB, peak commit MB).
+    fn mark(&mut self, what: &str) -> (f64, f64, f64) {
+        let dt = self.last.elapsed().as_secs_f64();
+        self.last = Instant::now();
+        let (ws, commit, peak_ws, peak_commit) = crate::run::mem_mb().unwrap_or((0.0, 0.0, 0.0, 0.0));
+        println!(
+            "mem {:<16} {:>8.1} s  working set {:>7.0} MB  commit {:>7.0} MB  peaks {:>7.0} / {:>7.0} MB",
+            what, dt, ws, commit, peak_ws, peak_commit
+        );
+        (dt, commit, peak_commit)
+    }
+}
+
+/// Paste `schem_path` nx x nz times, `gap` blocks apart, loaded as
+/// `McSim::load_unprimed` loads one (no block updates, a lever on every
+/// input pad). Copy k = ix * nz + iz has the ports `c{k}.name`.
+fn load_tiled(schem_path: &Path, nx: i32, nz: i32, gap: i32, tight: bool, mem: &mut MemLog) -> Result<McSim> {
+    let sidecar_path = schem_path.with_extension("ports.json");
+    let sidecar: crate::export::PortsSidecar = serde_json::from_str(
+        &std::fs::read_to_string(&sidecar_path).context(format!("missing ports sidecar {}", sidecar_path.display()))?,
+    )?;
+    let clip = mchprs_schematic::load_schematic(schem_path).context(format!("failed to load {}", schem_path.display()))?;
+    mem.mark("schematic read");
+    let (sx, sy, sz) = (clip.size_x as i32, clip.size_y as i32, clip.size_z as i32);
+    let (px, pz) = (sx + gap, sz + gap);
+    // the margins of `McSim::load_opts`, once for the whole world; `tight`: none (a block
+    // outside the world reads as air, as the margin does)
+    let org = if tight { (0, 0, 0) } else { PASTE_ORIGIN };
+    let (cx, cy, cz) = if tight {
+        ((nx * px - gap + 15) / 16, (sy + 15) / 16, (nz * pz - gap + 15) / 16)
+    } else {
+        ((org.0 + nx * px - gap + 16) / 16 + 1, (sy + org.1 + 16) / 16 + 1, (org.2 + nz * pz - gap + 16) / 16 + 1)
+    };
+    let mut world = crate::sim::mc::new_world(cx, cy, cz);
+    mem.mark("world allocated");
+
+    let mut inputs: HashMap<String, BlockPos> = HashMap::new();
+    let mut outputs: HashMap<String, BlockPos> = HashMap::new();
+    let mut lamps: HashMap<String, BlockPos> = HashMap::new();
+    let mut consts: HashMap<String, bool> = HashMap::new();
+    let mut clock_pins: Vec<BlockPos> = Vec::new();
+    for ix in 0..nx {
+        for iz in 0..nz {
+            let k = ix * nz + iz;
+            let (ox, oz) = (ix * px, iz * pz);
+            let paste_at = BlockPos::new(org.0 + clip.offset_x + ox, org.1 + clip.offset_y, org.2 + clip.offset_z + oz);
+            mchprs_schematic::paste_clipboard(&mut world, &clip, paste_at, false);
+            let at = |rel: &[i32; 3]| BlockPos::new(rel[0] + org.0 + ox, rel[1] + org.1, rel[2] + org.2 + oz);
+            inputs.extend(sidecar.inputs.iter().map(|(n, p)| (format!("c{}.{}", k, n), at(p))));
+            outputs.extend(sidecar.outputs.iter().map(|(n, p)| (format!("c{}.{}", k, n), at(p))));
+            lamps.extend(sidecar.lamps.iter().map(|(n, p)| (format!("c{}.{}", k, n), at(p))));
+            consts.extend(sidecar.const_outputs.iter().map(|(n, v)| (format!("c{}.{}", k, n), *v)));
+            clock_pins.extend(sidecar.clock_pins.iter().map(|p| at(p)));
+        }
+    }
+    drop(clip);
+    for (name, &pos) in &lamps {
+        if !matches!(world.get_block(pos), Block::RedstoneLamp { .. }) {
+            bail!("lamp of '{}' at {:?} is {:?}, expected a redstone lamp", name, pos, world.get_block(pos));
+        }
+    }
+    for &pos in inputs.values() {
+        world.set_block(
+            pos,
+            Block::Lever { face: mchprs_blocks::blocks::LeverFace::Floor, facing: mchprs_blocks::BlockDirection::North, powered: false },
+        );
+    }
+    Ok(McSim { world, inputs, outputs, clock_pins, consts, lamps, now: 0, burn: Default::default() })
+}
+
+/// (chunk sections, sections holding a block, blocks) of a world.
+fn world_stats(w: &TestWorld) -> (usize, usize, u64) {
+    let (mut sections, mut used, mut blocks) = (0usize, 0usize, 0u64);
+    for c in &w.chunks {
+        for s in &c.sections {
+            sections += 1;
+            used += (s.block_count() > 0) as usize;
+            blocks += s.block_count() as u64;
+        }
+    }
+    (sections, used, blocks)
+}
+
+/// Where a traced port is read.
+#[derive(Clone, Copy)]
+enum Src {
+    Const(bool),
+    At(BlockPos),
+    /// not readable in this redpiler mode (trace `x`)
+    Stale,
+}
+
+fn level(w: &TestWorld, pos: BlockPos) -> bool {
+    match w.get_block(pos) {
+        Block::RedstoneWire(wire) => wire.power > 0,
+        Block::Repeater(r) => r.powered,
+        Block::Comparator(c) => c.powered,
+        Block::Lever { powered, .. } => powered,
+        Block::RedstoneTorch { lit } | Block::RedstoneWallTorch { lit, .. } | Block::RedstoneLamp { lit } => lit,
+        other => {
+            log::warn!("port at {:?} is {:?}, reading as 0", pos, other);
+            false
+        }
+    }
 }
 
 pub fn run(a: &WorldArgs) -> Result<()> {
@@ -74,28 +232,128 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     if a.ticks == 0 {
         return Ok(());
     }
+    ensure!(!(a.optimize && a.interp.is_some()), "--optimize: the interpreted engine needs every wire's state (no --interp)");
+    ensure!(a.optimize || !a.io_only, "--io-only needs --optimize");
 
-    let mc = McSim::load_unprimed(&schem)?;
+    let mut mem = MemLog { last: Instant::now() };
+    let tile: Option<(i32, i32)> = match a.tile.as_deref() {
+        None => None,
+        Some(s) => {
+            let (x, z) = s.split_once('x').with_context(|| format!("--tile {}: want NXxNZ", s))?;
+            let (x, z) = (num(x, "--tile")? as i32, num(z, "--tile")? as i32);
+            ensure!(x >= 1 && z >= 1, "--tile {}: at least 1x1", s);
+            Some((x, z))
+        }
+    };
+    ensure!(a.trace_copy.is_none() || tile.is_some(), "--trace-copy needs --tile");
+    ensure!(!a.tight || tile.is_some(), "--tight needs --tile");
+    let copies = tile.map_or(1, |(x, z)| (x * z) as usize);
+    let t_load = Instant::now();
+    let mc = match tile {
+        None => McSim::load_unprimed(&schem)?,
+        Some((nx, nz)) => load_tiled(&schem, nx, nz, a.tile_gap as i32, a.tight, &mut mem)?,
+    };
+    let load_secs = t_load.elapsed().as_secs_f64();
+    let (_, load_commit, load_peak) = mem.mark("world loaded");
+    let (sections, used, blocks) = world_stats(&mc.world);
+    println!(
+        "world: {} cop{} in {} x {} x {} chunks = {} sections ({} hold blocks), {} blocks, loaded in {:.1} s",
+        copies,
+        if copies == 1 { "y" } else { "ies" },
+        mc.world.x_size,
+        mc.world.y_size,
+        mc.world.z_size,
+        sections,
+        used,
+        blocks,
+        load_secs
+    );
+
+    // lever names (`*.name` = that lever of every copy when tiled)
     let mut inputs = mc.input_names();
     inputs.sort();
-    let mut ports = mc.output_names();
-    ports.sort();
+    let prefix = a.trace_copy.map(|k| format!("c{}.", k));
+    if let Some(k) = a.trace_copy {
+        ensure!(k < copies, "--trace-copy {}: {} copies", k, copies);
+    }
+    // traced ports: (name in the trace, where it is read)
+    let mut ports: Vec<(String, Src)> = Vec::new();
+    for name in mc.output_names() {
+        let shown = match &prefix {
+            Some(p) => match name.strip_prefix(p.as_str()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            },
+            None => name.clone(),
+        };
+        let src = if let Some(&c) = mc.consts.get(&name) {
+            Src::Const(c)
+        } else {
+            let pos = mc.outputs[&name];
+            let block = mc.world.get_block(pos);
+            if a.io_only {
+                mc.lamps.get(&name).map_or(Src::Stale, |&l| Src::At(l))
+            } else if a.optimize && matches!(block, Block::RedstoneWire(_)) {
+                // dust is not a node of the optimised graph: its lamp is
+                mc.lamps.get(&name).map_or(Src::Stale, |&l| Src::At(l))
+            } else {
+                Src::At(pos)
+            }
+        };
+        ports.push((shown, src));
+    }
+    ports.sort_by(|x, y| x.0.cmp(&y.0));
+    ports.dedup_by(|x, y| x.0 == y.0);
+    let stale = ports.iter().filter(|p| matches!(p.1, Src::Stale)).count();
+    if stale > 0 {
+        println!("note: {} of {} ports cannot be read in this redpiler mode (trace `x`)", stale, ports.len());
+    }
+    let port_names: Vec<String> = ports.iter().map(|p| p.0.clone()).collect();
+    let mut watch: Vec<(String, Src)> = Vec::new();
     for w in &a.watch {
-        ensure!(ports.contains(w), "--watch {}: not an output of the sidecar ({})", w, ports.join(" "));
+        let src = ports.iter().find(|p| &p.0 == w).map(|p| p.1);
+        ensure!(src.is_some(), "--watch {}: not an output of the sidecar ({})", w, port_names.join(" "));
+        watch.push((w.clone(), src.unwrap()));
     }
 
     // lever events, by time
-    let mut events: Vec<(u64, String, bool)> = Vec::new();
+    let mut raw: Vec<(String, String, String)> = Vec::new(); // (T, name, level), as written
     for e in &a.at {
         let (t, rest) = e.split_once(':').with_context(|| format!("--at {}: want T:name=0|1", e))?;
         let (name, v) = rest.split_once('=').with_context(|| format!("--at {}: want T:name=0|1", e))?;
-        ensure!(inputs.iter().any(|n| n == name), "--at {}: no lever '{}' ({})", e, name, inputs.join(" "));
+        raw.push((t.to_string(), name.to_string(), v.to_string()));
+    }
+    if let Some(p) = &a.events {
+        for line in std::fs::read_to_string(p).with_context(|| format!("--events {}", p.display()))?.lines() {
+            let f: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+            if f.is_empty() {
+                continue;
+            }
+            ensure!(f.len() == 3, "--events {}: want `T name 0|1`, got `{}`", p.display(), line);
+            raw.push((f[0].to_string(), f[1].to_string(), f[2].to_string()));
+        }
+    }
+    let mut events: Vec<(u64, String, bool)> = Vec::new();
+    for (t, name, v) in &raw {
+        let what = format!("lever event {}:{}={}", t, name, v);
         let v = match v.trim() {
             "0" => false,
             "1" => true,
-            _ => bail!("--at {}: the level is 0 or 1", e),
+            _ => bail!("{}: the level is 0 or 1", what),
         };
-        events.push((num(t, "--at")?, name.to_string(), v));
+        let t = num(t, "lever event")?;
+        match name.strip_prefix("*.") {
+            Some(base) if tile.is_some() => {
+                let suffix = format!(".{}", base);
+                let all: Vec<&String> = inputs.iter().filter(|n| n.split_once('.').map_or(false, |(_, b)| b == base)).collect();
+                ensure!(!all.is_empty(), "{}: no lever '*{}' ({})", what, suffix, inputs.join(" "));
+                events.extend(all.into_iter().map(|n| (t, n.clone(), v)));
+            }
+            _ => {
+                ensure!(inputs.iter().any(|n| n == name), "{}: no lever '{}' ({})", what, name, inputs.join(" "));
+                events.push((t, name.clone(), v));
+            }
+        }
     }
     events.sort_by_key(|e| e.0);
 
@@ -110,6 +368,9 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     }
     samples.sort_unstable();
     samples.dedup();
+    let mut laps = a.lap.clone();
+    laps.sort_unstable();
+    laps.dedup();
 
     let windows: Vec<(u64, u64)> = match a.interp.as_deref() {
         None => Vec::new(),
@@ -124,46 +385,107 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             w
         }
     };
-    let mut eng = if windows.is_empty() { Engine::new(mc, Backend::Redpiler)? } else { Engine::with_interp_windows(mc, windows)? };
+    mem.mark("before compile");
+    let mut eng = if windows.is_empty() {
+        let opts = CompilerOptions { optimize: a.optimize, io_only: a.io_only, ..Default::default() };
+        Engine::with_compiler(mc, Backend::Redpiler, opts)?
+    } else {
+        Engine::with_interp_windows(mc, windows)?
+    };
+    let (_, compile_commit, compile_peak) = mem.mark("after compile");
+    if eng.compiles > 0 {
+        println!(
+            "redpiler: compiled in {:.1} s{}",
+            eng.compile_secs,
+            if a.io_only {
+                " (optimised, io only)"
+            } else if a.optimize {
+                " (optimised)"
+            } else {
+                " (every wire a node)"
+            }
+        );
+    }
 
     let mut out: Box<dyn Write> = match &a.out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
         None => Box::new(std::io::sink()),
     };
     writeln!(out, "# sim-world {} ({} rt)", schem.display(), a.ticks)?;
-    writeln!(out, "ports {}", ports.join(" "))?;
+    writeln!(out, "ports {}", port_names.join(" "))?;
 
-    let t0 = std::time::Instant::now();
-    let mut last: Vec<Option<bool>> = vec![None; a.watch.len()];
-    let (mut ei, mut si) = (0usize, 0usize);
+    let read = |eng: &mut Engine, src: Src| -> Option<bool> {
+        match src {
+            Src::Const(c) => Some(c),
+            Src::At(pos) => {
+                eng.sync();
+                Some(level(&eng.mc.world, pos))
+            }
+            Src::Stale => None,
+        }
+    };
+    let t0 = Instant::now();
+    let mut last: Vec<Option<bool>> = vec![None; watch.len()];
+    let (mut ei, mut si, mut li) = (0usize, 0usize, 0usize);
     let (mut n_events, mut n_changes) = (0u64, 0u64);
-    for t in 0..=a.ticks {
+    // seconds inside the engine (ticks and lever moves) and reading ports
+    let (mut tick_secs, mut read_secs) = (0.0f64, 0.0f64);
+    let (mut lap_t, mut lap_secs) = (0u64, 0.0f64);
+    let mut t = 0u64;
+    loop {
+        let c0 = Instant::now();
         eng.advance_to(t)?;
+        tick_secs += c0.elapsed().as_secs_f64();
         // the state after t ticks, before the levers of tick t move
-        for (k, w) in a.watch.iter().enumerate() {
-            let v = eng.read_output(w)?;
-            if last[k] != Some(v) {
+        let c0 = Instant::now();
+        for (k, (w, src)) in watch.iter().enumerate() {
+            let v = read(&mut eng, *src);
+            if last[k] != v {
                 if last[k].is_some() {
                     n_changes += 1;
                 }
-                writeln!(out, "e {} {} {}", t, w, v as u8)?;
-                last[k] = Some(v);
+                writeln!(out, "e {} {} {}", t, w, v.map_or('x', |b| if b { '1' } else { '0' }))?;
+                last[k] = v;
             }
         }
         if si < samples.len() && samples[si] == t {
             si += 1;
             let mut line = String::with_capacity(ports.len());
-            for p in &ports {
-                line.push(if eng.read_output(p)? { '1' } else { '0' });
+            for (_, src) in &ports {
+                line.push(read(&mut eng, *src).map_or('x', |b| if b { '1' } else { '0' }));
             }
             writeln!(out, "s {} {}", t, line)?;
         }
+        read_secs += c0.elapsed().as_secs_f64();
+        if li < laps.len() && laps[li] == t {
+            li += 1;
+            let (rt, secs) = (t - lap_t, tick_secs - lap_secs);
+            println!("lap {:>9} .. {:>9}: {:>9} rt in {:>8.2} s = {:>12.0} rt/s", lap_t, t, rt, secs, rt as f64 / secs.max(1e-9));
+            (lap_t, lap_secs) = (t, tick_secs);
+        }
+        let c0 = Instant::now();
         while ei < events.len() && events[ei].0 == t {
             eng.set_input(&events[ei].1, events[ei].2)?;
-            writeln!(out, "l {} {} {}", t, events[ei].1, events[ei].2 as u8)?;
+            let shown = match &prefix {
+                Some(p) => events[ei].1.strip_prefix(p.as_str()).unwrap_or(&events[ei].1),
+                None => &events[ei].1,
+            };
+            writeln!(out, "l {} {} {}", t, shown, events[ei].2 as u8)?;
             ei += 1;
             n_events += 1;
         }
+        tick_secs += c0.elapsed().as_secs_f64();
+        if t >= a.ticks {
+            break;
+        }
+        // the next tick anything happens at
+        let mut next = if watch.is_empty() { a.ticks } else { t + 1 };
+        for cand in [samples.get(si), events.get(ei).map(|e| &e.0), laps.get(li)].into_iter().flatten() {
+            if *cand > t {
+                next = next.min(*cand);
+            }
+        }
+        t = next;
     }
     out.flush()?;
     ensure!(ei == events.len(), "{} lever events lie after the last tick ({})", events.len() - ei, a.ticks);
@@ -179,6 +501,26 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         n_changes,
         a.out.as_ref().map(|p| format!(" -> {}", p.display())).unwrap_or_default()
     );
+    println!(
+        "engine: {:.2} s for {} rt = {:.0} rt/s; reading ports: {:.2} s{}",
+        tick_secs,
+        a.ticks,
+        a.ticks as f64 / tick_secs.max(1e-9),
+        read_secs,
+        if samples.is_empty() { String::new() } else { format!(" ({:.1} ms per sample)", 1e3 * read_secs / samples.len() as f64) }
+    );
+    let (_, _, run_peak) = mem.mark("end of run");
+    crate::run::metric("copies", copies as u64);
+    crate::run::metric("world_sections", sections as u64);
+    crate::run::metric("world_blocks", blocks);
+    crate::run::metric("load_s", load_secs);
+    crate::run::metric("load_commit_mb", load_commit.round());
+    crate::run::metric("load_peak_commit_mb", load_peak.round());
+    crate::run::metric("compile_s", eng.compile_secs);
+    crate::run::metric("compile_commit_mb", compile_commit.round());
+    crate::run::metric("compile_peak_commit_mb", compile_peak.round());
+    crate::run::metric("run_peak_commit_mb", run_peak.round());
+    crate::run::metric("engine_rt_per_s", (a.ticks as f64 / tick_secs.max(1e-9)).round());
     if eng.interp_rt > 0 {
         let b = &eng.mc.burn;
         println!("{}", b.line(&format!("{} rt interpreted", eng.interp_rt)));
@@ -226,6 +568,14 @@ mod tests {
                 ticks: 40,
                 interp,
                 out: Some(out.clone()),
+                tile: None,
+                tile_gap: 16,
+                tight: false,
+                trace_copy: None,
+                events: None,
+                optimize: false,
+                io_only: false,
+                lap: Vec::new(),
             };
             run(&a).unwrap();
             let t: Vec<String> = std::fs::read_to_string(&out).unwrap().lines().skip(1).map(|l| l.to_string()).collect();
