@@ -227,10 +227,13 @@ Minecraft was not run. The pack's functions were executed by an interpreter with
   not all tick).
 - **Timing models**: the MCHPRS tick on even or on odd game ticks, and a command's change seen by
   the block ticks of its own game tick or one redstone tick later (the Wiki's order). Four models;
-  the test must pass in all of them.
+  the test must pass in all of them. The models bite: with the margins taken out (a combinational
+  vector given exactly the raw STA period, a clocked pad read exactly `clk2out` after the edge) the
+  two models without the lag still pass everything, and the two with it fail mult4 6/7, counter4
+  8/11 and shift8 4/8.
 
 `tools/mc/selftest_check.py` on the pack of the seven suite designs and the calculator
-(`D:/agni-ops/selftest/pack1`, 40 checks, all ok):
+(`D:/agni-ops/selftest/pack1`, 40 checks, all ok, 2 minutes; log in `D:/agni-ops/selftest/check_full`):
 
 - `agni:all` places 28 tiles; the blocks in the world equal the eight schematics, also with a view
   distance of 2 chunks and chunks that take 300 ticks to load.

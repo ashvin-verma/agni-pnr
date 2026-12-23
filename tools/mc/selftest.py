@@ -432,6 +432,9 @@ def gen_design(d, fns, place):
     pre = [f"scoreboard players set #bad {OBJ} 0"]
     pre += [f"execute unless block {rel(v[0])} minecraft:lever run scoreboard players add #bad {OBJ} 1" for v in d.levers.values()]
     pre += [f"execute unless block {rel(p)} minecraft:redstone_wire run scoreboard players add #bad {OBJ} 1" for p in pads]
+    if d.free:
+        pads = pads + [d.clk_wire]
+        pre.append(f"execute unless block {rel(d.clk_wire)} minecraft:redstone_wire run scoreboard players add #bad {OBJ} 1")
     pre += [f"execute unless score #bad {OBJ} matches 0 run function {fq}/nobuild",
             f"execute if score #bad {OBJ} matches 0 run function {fq}/first"]
     fns[f"{base}/pre"] = pre
