@@ -899,7 +899,9 @@ Success:
 Risks, to retire early and cheaply:
 - **MCHPRS capacity and speed at 10^8 blocks.** Build a synthetic array of an already-verified
   tile, 10^7 to 10^8 blocks, and time it on optimised redpiler. An afternoon, as soon as phase 0
-  is done, and it needs most of this machine's memory to itself.
+  is done, and it needs most of this machine's memory to itself. *Measured 2026-12-23
+  (docs/capacity.md): copies of signed-off builds up to 75M placed blocks, 4.4 GB optimised; the
+  sign-off mode ends near 110M blocks on 31 GB.*
 - **The weight store.** Decide on events per tick as well as blocks per bit.
 
 Success:

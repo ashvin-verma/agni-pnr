@@ -1,6 +1,6 @@
 # MCHPRS capacity: how large a build this machine simulates, and how fast
 
-Branch `capacity` (2026-12-23). The question: is a language-model chip of 1M to 5M ternary
+2026-12-23. The question: is a language-model chip of 1M to 5M ternary
 weights runnable in MCHPRS on this machine at all (docs/arch_review.md section 5.3, the risk
 "MCHPRS capacity and speed at 10^8 blocks")?
 
@@ -19,7 +19,8 @@ weights runnable in MCHPRS on this machine at all (docs/arch_review.md section 5
   32,767 blocks a side) and our exporter.
 
 Marks: **[M]** measured here, **[E]** estimated from the measurements, **[S]** read in the
-source of the MCHPRS fork (rev f5cd320), not run.
+source of the MCHPRS fork (rev f5cd320), not run. The tables of section 2.1 to 2.4 were taken
+before the torch turn-off log came in; section 2.6 repeats four of their rows with it.
 
 ## 1. What was measured
 
@@ -168,6 +169,30 @@ Every LM chip and ROM run above passes its check on the last copy: the LM chip's
 2,970 cycles, in both modes and in every world size; the ROM's reads against its contents. The
 optimised runs read the ports at their lamps, so they also show that optimised redpiler computes
 what wire-level redpiler does at the ports of this chip.
+
+### 2.6 With the torch turn-off log
+
+`sim-world` now measures torch burnout on every tick of a wire-level run through redpiler's
+turn-off log (docs/vanilla_compat.md section 3.3; fork rev f6a82d6). `--optimize` measures none:
+its passes merge torches, so a turn-off would not belong to one torch. Four rows again [M], same
+arguments, each check PASS:
+
+| run | GB peak, before -> now | rt/s all or read, before -> now | rt/s one, before -> now | most turn-offs in 30 rt |
+|---|---|---|---|---|
+| LM chip, wire-level | 2.03 -> 2.05 | 6.2k -> 14.0k | 6.5k -> 12.0k | 7, no burnout |
+| LM chip, optimised | 0.76 -> 0.76 | 55.9k -> 110.9k | 57.6k -> 109.2k | not measured |
+| ROM, wire-level | 0.36 -> 0.36 | 47.0k -> 81.8k | 57.0k -> 76.7k | 1 |
+| 4 ROMs, wire-level | 1.42 -> 1.42 | 8.2k -> 16.7k | 66.3k -> 81.9k | 1 |
+
+- **The log costs no memory worth planning for**: 3 to 13 MB at the peak (under 1%).
+- **The rates say nothing about the log's cost.** The optimised run, which has no log, doubled as
+  well, most likely because the machine was much less busy (the two revisions were not run side by
+  side). At 109k rt/s a token of the LM chip takes **0.21 s** optimised, and 1.9 s
+  wire-level at 12.0k. The token times of section 6 are from the busy machine.
+- **The LM chip here is `vanilla_e8`**, the package signed off over every cycle. The one of
+  sections 2.1 to 2.4 (`vanilla`) has one repeater at 1 rt instead of 4, and its free run burns
+  one torch (8 turn-offs, rt 977,117); its ports are right all the same, because MCHPRS does not
+  burn torches out. A port check does not replace the burnout measurement.
 
 ## 3. Where the memory goes
 
@@ -360,11 +385,11 @@ MCHPRS is 5,600 times faster than that.
 
 ## 7. Cheap changes that move the limit
 
-1. **Optimised redpiler for whole-chip runs** (`sim-world --optimize`, in this branch). 14 times
+1. **Optimised redpiler for whole-chip runs** (`sim-world --optimize`). 14 times
    fewer nodes, 9 times the speed, a third of the compile time, and the LM chip's free run passes
-   port for port [M]. It is not today's sign-off mode, and ports must be lamps, repeaters or
-   torches, since dust has no state.
-2. **A tight world** (`--tight`, in this branch). LM chip 643 -> 421 MB, ROM 117 -> 37 MB [M].
+   port for port [M]. It is not today's sign-off mode: ports must be lamps, repeaters or
+   torches, since dust has no state, and torch burnout is not measured (section 2.6).
+2. **A tight world** (`--tight`). LM chip 643 -> 421 MB, ROM 117 -> 37 MB [M].
 3. **Several schematics into one world** instead of one file. `--tile` does it for copies of one
    file; a list of (file, offset) is the same code [E]. It removes the 32,767-block and
    2.1G-volume limits of the file and most of the 3.6 bytes per block of volume the loader
@@ -406,7 +431,8 @@ cargo test --release sim_world                 # the same as unit tests
 ```
 
 `--mem-limit-gb G` stops a run (exit 3) as soon as the process has more than G GB allocated.
-Logs of the runs in this document: `D:/agni-ops/capacity/logs`.
+Logs of the runs in this document: `D:/agni-ops/capacity/logs`, of section 2.6
+`D:/agni-ops/capacity/merged`.
 
 ## 9. Open
 
