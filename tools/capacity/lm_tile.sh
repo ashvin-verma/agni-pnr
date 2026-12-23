@@ -17,7 +17,7 @@ set -e
 NX=$1; NZ=$2; O=$3; shift 3
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${BIN:-./target/release/agni-pnr}; PY=${PY:-python}
-SCHEM=${SCHEM:-D:/agni-ops/llm/vanilla/pico_lm.schem}
+SCHEM=${SCHEM:-D:/agni-ops/llm/vanilla_e8/pico_lm.schem}
 LLM=$HERE/../../examples/llm
 TV=${TV:-$LLM/pico_lm.tv}; TOK=${TOK:-$LLM/pico_lm.tok}
 mkdir -p $O
@@ -39,4 +39,4 @@ echo "== flags: $*"
 RUST_LOG=${RUST_LOG:-warn,mchprs_redpiler=trace} $BIN sim-world --schem $SCHEM --tile ${NX}x${NZ} --trace-copy $K "$@" \
   --at "$AT" --sample $SAMPLE --lap $LAPS --ticks $((R0 + CYC * P)) --out $O/free.trace --run-dir $O/run 2>&1 \
   | grep --line-buffered -vE "Printing circuit"
-$PY $LLM/lm_free_check.py $O/free.trace --period $P --rise0 $R0 --tv $TV --tok $TOK
+$PY $LLM/lm_free_check.py $O/free.trace --period $P --rise0 $R0 --ports ${SCHEM%.schem}.ports.json --tv $TV --tok $TOK
