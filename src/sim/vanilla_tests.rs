@@ -297,16 +297,18 @@ fn stale_ticks_finds_an_unsettled_world() {
         let mut mc = McSim::load(&schem).unwrap();
         assert_eq!(mc.stale_ticks(), 0, "{design}: settled");
         assert!(mc.world.to_be_ticked.is_empty(), "the check runs on a copy");
-        let (first, last) =
-            (mchprs_blocks::BlockPos::new(0, 0, 0), mchprs_blocks::BlockPos::new(mc.world.x_size * 16 - 1, 255.min(mc.world.y_size * 16 - 1), mc.world.z_size * 16 - 1));
+        let at = mchprs_blocks::BlockPos::new;
+        let (first, last) = (at(0, 0, 0), at(mc.world.x_size * 16 - 1, mc.world.y_size * 16 - 1, mc.world.z_size * 16 - 1));
         let mut torch = None;
         mchprs_world::for_each_block_optimized(&mc.world, first, last, |p| {
-            if let Block::RedstoneTorch { lit } = mc.world.get_block(p) {
-                torch.get_or_insert((p, lit));
+            match mc.world.get_block(p) {
+                Block::RedstoneTorch { lit } => _ = torch.get_or_insert((p, Block::RedstoneTorch { lit: !lit })),
+                Block::RedstoneWallTorch { lit, facing } => _ = torch.get_or_insert((p, Block::RedstoneWallTorch { lit: !lit, facing })),
+                _ => {}
             }
         });
-        let (p, lit) = torch.unwrap();
-        mc.world.set_block(p, Block::RedstoneTorch { lit: !lit });
+        let (p, flipped) = torch.expect("a torch");
+        mc.world.set_block(p, flipped);
         assert!(mc.stale_ticks() > 0, "{design}: a torch against its input");
         let _ = std::fs::remove_file(&schem);
     }
@@ -318,4 +320,69 @@ fn stale_ticks_finds_an_unsettled_world() {
     crate::export::export_schem(&raw, &nl, &lib, &pl, &rt).unwrap();
     assert!(McSim::load_unprimed(&raw).unwrap().stale_ticks() > 0, "a raw export is not settled");
     let _ = std::fs::remove_file(&raw);
+}
+
+/// The output sample of a run with pad lamps (`Engine::advance_to_sample`, which stops 2 rt and
+/// 1 rt early to read the pads) ticks through the log like `advance_to`: every tick is logged,
+/// the turn-offs and the lamp checks equal the interpreted engine's. Scheduled ticks are the one
+/// count that may differ here: a lit lamp without power asks for a tick at every block update on
+/// the interpreted engine and at every input change on redpiler.
+#[test]
+fn torch_log_runs_inside_the_lamp_sample() {
+    use super::clocked::{Backend, Engine};
+    use crate::celllib::Pos3;
+    let dir = std::env::temp_dir().join(format!("agni_torchlog_lamp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("lamp.schem");
+    let wire = "minecraft:redstone_wire[east=side,north=side,south=side,west=side]";
+    let mut blocks: std::collections::HashMap<Pos3, String> = std::collections::HashMap::new();
+    // pad a, dust, a block with a torch on top, dust, pad y on a lamp
+    for x in 0..2 {
+        blocks.insert(Pos3::new(x, 0, 0), "minecraft:stone".into());
+        blocks.insert(Pos3::new(x, 1, 0), wire.into());
+    }
+    blocks.insert(Pos3::new(2, 1, 0), "minecraft:stone".into());
+    blocks.insert(Pos3::new(2, 2, 0), "minecraft:redstone_torch[lit=true]".into());
+    for x in 3..7 {
+        blocks.insert(Pos3::new(x, 1, 0), "minecraft:stone".into());
+        blocks.insert(Pos3::new(x, 2, 0), wire.into());
+    }
+    blocks.insert(Pos3::new(5, 1, 0), "minecraft:redstone_lamp[lit=false]".into());
+    crate::export::write_schem_full(&raw, &blocks, &[]).unwrap();
+    std::fs::write(
+        raw.with_extension("ports.json"),
+        r#"{"inputs":{"a":[0,1,0]},"outputs":{"y":[5,2,0]},"clock_pins":[],"lamps":{"y":[5,1,0]}}"#,
+    )
+    .unwrap();
+    let run = |mut e: Engine| {
+        let (mut x, mut level) = (0x9e37_79b9_7f4a_7c15u64, false);
+        for k in 0..400u64 {
+            // two edges per 5 rt, then the sample, 1 rt before the next inputs
+            for t in [5 * k, 5 * k + 1] {
+                e.advance_to(t).unwrap();
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                level ^= x & 3 != 0;
+                e.set_input("a", level).unwrap();
+            }
+            e.advance_to_sample(5 * k + 4).unwrap();
+        }
+        e
+    };
+    let load = || McSim::load(&raw).unwrap();
+    let all = vec![(0, u64::MAX)];
+    let want = run(Engine::new(load(), Backend::Interp).unwrap());
+    let got = run(Engine::with_torch_log(load(), all.clone(), all).unwrap());
+    assert!(got.torch_log_on() && got.logged_rt == got.now && got.now == 1999, "{} of {} rt logged", got.logged_rt, got.now);
+    let (w, g) = (&want.mc.burn, &got.mc.burn);
+    println!("TORCHLOG| lamp: {}; {}", w.line("interpreted"), w.sched.line("interpreted"));
+    println!("TORCHLOG| lamp: {}; {}", g.line("log"), g.sched.line("log"));
+    assert!(w.offs > 100, "{}", w.line("interpreted"));
+    assert!(g.same_as(w), "{} vs {}", g.line("log"), w.line("interpreted"));
+    let l = |e: &Engine| (e.mc.lamps.samples, e.mc.lamps.checks, e.mc.lamps.wrong_n, e.mc.lamps.toggled());
+    assert_eq!(l(&got), l(&want));
+    assert_eq!((got.mc.lamps.samples, got.mc.lamps.wrong_n, got.mc.lamps.toggled()), (400, 0, 1));
+    assert!(g.sched.rt == w.sched.rt && g.sched.total <= w.sched.total, "{:?} vs {:?}", g.sched, w.sched);
+    let _ = std::fs::remove_dir_all(&dir);
 }

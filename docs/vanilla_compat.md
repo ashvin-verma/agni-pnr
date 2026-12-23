@@ -380,7 +380,10 @@ count is its own.
 - a repair round (section 3.2) measures all cycles again, so the cycles that burned are always
   among them;
 - `sim-world` without `--interp` measures every tick through the log (it measured nothing before);
-  with `--interp` it is unchanged.
+  with `--interp` it is unchanged. It prints how many torches reached how many turn-offs, drives a
+  clock lever by itself (`--clock clk:PERIOD:HIGH:FIRST`) and can keep the measurement to tick
+  ranges (`--measure A-B`), so the at-speed run of a signed-off world can be measured again, every
+  cycle of it, without the flow.
 
 A design that burns only outside the old windows now fails or enters the repair loop where the
 default `window` run passed it before. That is the measurement `full` always gave.
@@ -406,6 +409,12 @@ come out one turn-off different. So equality is checked, not assumed:
   input flipped every 1-2 rt so that torches burn: the monitors are equal (counts, worst window,
   burnouts, first burnout, every hot torch, and a digest over every turn-off's position and
   tick), over the whole run, over windows that start mid-burst, and at limit 5;
+  `torch_log_matches_interp_in_parity_mode`: counter4, adder4 and alu4 with torches that burn out
+  in the world; `torch_log_runs_inside_the_lamp_sample`: a world with a pad lamp, driven through
+  `Engine::advance_to_sample`;
+- `clocked_cmds::tests`: the default plan measures every cycle, a burnout outside the interpreted
+  windows reaches the repair loop, and `diag.burn_compare` fails when the two engines are given
+  different runs;
 - `diag.burn_compare: true` on a real sign-off: the burnout run is made twice, first on redpiler
   with the log, then on the interpreted engine, both over the `signoff.burnout` windows, and
   sign-off fails unless the two monitors are equal (`VAN.BURN.2 engine check: ... EQUALS ...`,
@@ -423,6 +432,21 @@ same mistake: `reset` gave the world the overflow ticks last, so leaving redpile
 interpreted engine in parity mode (`signoff.burnout.engine: interp` with windows) could light the
 same torch for one tick. Fixed in f6a82d6
 (`leaving_redpiler_keeps_the_order_of_a_re_light_check`, which fails without it).
+
+**What equality needs: a world that agrees with itself.** Redpiler re-evaluates a component when
+one of its inputs changes, the interpreted engine at any block update beside it. In a world where
+every component's state fits its inputs the two are the same. A component that does not fit (a
+torch off on a block without power) wakes at the next update nearby on the interpreted engine and
+perhaps never on redpiler, and then the log can hold fewer turn-offs. Sign-off worlds are settled
+before they are loaded, so they start consistent. Two ways to an inconsistent world existed:
+
+- fault injection (`--break-net`, `--break-cell`, `--break-mem`) took a block out without block
+  updates. Of 72 worlds with one block taken out that way (counter4 and alu4, inputs hammered) 3
+  differed, one of them with fewer turn-offs in the log (5,169 against 5,209). `Worlds::next` now
+  updates the neighbours, as breaking a block in the game does: no difference on the same worlds
+  (`a_broken_world_measures_the_same_on_both_engines`);
+- `sim-world` on a schematic that was never settled: it now warns (`McSim::stale_ticks`), and
+  `--interp all` measures such a world.
 
 **Measured: equality (2026-12-23).** Every comparison made came out equal. "Digest" is the
 monitor's hash over the position and tick of every turn-off.
@@ -509,7 +533,10 @@ engine runs the tick:
 - redpiler: the node ticks it runs (`Compiler::scheduled_ticks_run`). Without `optimize` a node
   is a component, and the two counts are equal tick for tick (fork test
   `scheduled_tick_count_equals_the_interpreted_engine`; `torch_log_matches_interp` here; the
-  totals and peaks of both engines are in the `diag.burn_compare` line).
+  totals and peaks of both engines are in the `diag.burn_compare` line, which fails if they
+  differ). Pad lamps are the exception: a lit lamp that lost its power asks for a tick at every
+  block update on the interpreted engine and at every input change on redpiler, so with
+  `export.output_lamps` redpiler's count can be lower by a few ticks per lamp.
 
 `sim-mc` and `sim-world` count their runs the same way. The report line follows the VAN.BURN.2
 line: `VAN.TICK.1 measured (...): at most N scheduled ticks in one redstone tick (rt T), ...`;

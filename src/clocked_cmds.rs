@@ -923,17 +923,8 @@ fn burn_probe(cx: &Cx) -> Result<Vec<((i32, i32, i32), String)>> {
 /// VAN.BURN.2 detail: the torches with the most turn-offs in a window (which
 /// cell, which torch, when), and the `diag.burn_probe` trace around them.
 fn burn_hot_report(mon: &sim::burnout::TorchMonitor, cx: &Cx) -> Result<()> {
-    if mon.hot.is_empty() {
-        return Ok(());
-    }
-    let mut hist = std::collections::BTreeMap::new();
-    for (n, _) in mon.hot.values() {
-        *hist.entry(*n).or_insert(0usize) += 1;
-    }
-    println!(
-        "VAN.BURN.2 torches by most turn-offs in 30 rt: {}",
-        hist.iter().rev().map(|(n, k)| format!("{}: {}", n, k)).collect::<Vec<_>>().join(", ")
-    );
+    let Some(line) = mon.hot_line() else { return Ok(()) };
+    println!("{}", line);
     let mut hot: Vec<_> = mon.hot.iter().collect();
     hot.sort_by_key(|(p, (n, t))| (std::cmp::Reverse(*n), t[0], **p));
     for (w, (n, times)) in hot.iter().take(12) {
@@ -2187,5 +2178,70 @@ mod tests {
         let (r, _) = go(4, 3, 5);
         let e = r.unwrap_err().to_string();
         assert!(e.contains("engine check") && e.contains("disagree"), "{e}");
+    }
+
+    /// Fault injection (`Worlds::next`) leaves a world both engines run alike. A lit torch feeds,
+    /// over one dust, the block of torch T1, which is off; T1 and the lever `b` drive the dust
+    /// under torch T2. Without the first dust T1 has to light. Removed without block updates it
+    /// stays off: the interpreted engine lights it when the dust beside it next changes, redpiler
+    /// never does, and T2 turns off a different number of times.
+    #[test]
+    fn a_broken_world_measures_the_same_on_both_engines() {
+        use mchprs_blocks::blocks::Block;
+        use mchprs_world::World;
+        let dir = std::env::temp_dir().join(format!("agni_broken_world_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("break.schem");
+        let at = |x, y, z| celllib::Pos3::new(x, y, z);
+        let mut blocks: std::collections::HashMap<celllib::Pos3, String> = Default::default();
+        let mut put = |p: celllib::Pos3, b: &str| {
+            blocks.insert(p, format!("minecraft:{b}"));
+        };
+        let wire = "redstone_wire[east=side,north=side,south=side,west=side]";
+        put(at(0, 0, 0), "stone"); // keeps the schematic's corner at (0, 0, 0)
+        put(at(1, 0, 0), "stone");
+        put(at(1, 1, 0), "redstone_torch[lit=true]");
+        put(at(2, 0, 0), "stone");
+        put(at(2, 1, 0), wire); // the dust that goes
+        put(at(3, 1, 0), "stone");
+        put(at(3, 2, 0), "redstone_torch[lit=false]"); // T1
+        for p in [at(4, 2, 0), at(5, 2, 0), at(4, 2, 1), at(4, 2, 2)] {
+            put(at(p.x, 1, p.z), "stone");
+            put(p, wire);
+        }
+        put(at(6, 2, 0), "stone");
+        put(at(6, 3, 0), "redstone_torch[lit=true]"); // T2
+        put(at(7, 2, 0), "stone");
+        put(at(7, 3, 0), wire);
+        export::write_schem_full(&raw, &blocks, &[]).unwrap();
+        std::fs::write(raw.with_extension("ports.json"), r#"{"inputs":{"b":[4,2,2]},"outputs":{"y":[7,3,0]},"clock_pins":[]}"#).unwrap();
+        let load = || sim::mc::McSim::load(&raw).unwrap();
+        let measure = |mc: sim::mc::McSim, log: bool| {
+            let all = vec![(0, u64::MAX)];
+            let mut e = if log { Engine::with_torch_log(mc, all.clone(), all).unwrap() } else { Engine::new(mc, Backend::Interp).unwrap() };
+            for k in 0..40u64 {
+                e.advance_to(8 * k).unwrap();
+                e.set_input("b", k % 2 == 0).unwrap();
+            }
+            e.advance_to(320).unwrap();
+            e.mc.burn.clone()
+        };
+        let whole = measure(load(), true);
+        assert!(whole.offs == 20 && whole.same_as(&measure(load(), false)), "{}", whole.line("whole"));
+        let broken = || Worlds::new(load(), &raw, vec![at(2, 1, 0)], at(0, 0, 0)).next().unwrap();
+        let (log, interp) = (measure(broken(), true), measure(broken(), false));
+        assert!(log.same_as(&interp) && log.offs == 1, "{} vs {}", log.line("log"), interp.line("interpreted"));
+        // the block only taken out: the world contradicts itself, and the engines part
+        let bare = || {
+            let mut mc = load();
+            let o = sim::mc::PASTE_ORIGIN;
+            let p = mchprs_blocks::BlockPos::new(o.0 + 2, o.1 + 1, o.2);
+            assert!(matches!(mc.world.get_block(p), Block::RedstoneWire(_)));
+            mc.world.set_block(p, Block::Air);
+            mc
+        };
+        assert!(bare().stale_ticks() > 0 && load().stale_ticks() == 0);
+        assert!(measure(bare(), true).offs != measure(bare(), false).offs, "then Worlds::next needs no updates");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

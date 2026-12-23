@@ -1088,14 +1088,14 @@ an interpreter of the pack's commands on MCHPRS.
 VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md` 3.3 (the log) and
 3.4 (VAN.TICK.1), `docs/rule_deck.md` (VAN.TICK.1).
 
-- **The log.** The MCHPRS fork (branch `agni-torch-offs` off `agni-parity`: a05667d, fd70521, 67904c8)
+- **The log.** The MCHPRS fork (branch `agni-torch-offs` off `agni-parity`: a05667d, fd70521, 67904c8, f6a82d6)
   logs torch turn-offs in redpiler's direct backend (`Compiler::log_torch_offs`, `drain_torch_offs`: a
   list of (node, tick) pushed in the torch arm of `tick_node`; about 170 changed lines in the redpiler
   crate for the log, the tick counter and the scheduler fix together). `Engine::with_torch_log`
   drains it every tick, orders the tick's turn-offs by position as `McSim::tick` reports them and feeds the
   same `TorchMonitor`: the rule, the limit, the hot-torch report and the repair are untouched.
 - **The fork branch is NOT pushed.** `Cargo.toml` patches the five MCHPRS crates to the local clone
-  (`[patch]`, `git = "file:///C:/Users/ashvi/mchprs-fork"`, rev 67904c8). After pushing the branch: set
+  (`[patch]`, `git = "file:///C:/Users/ashvi/mchprs-fork"`, rev f6a82d6). After pushing the branch: set
   `rev` on the five dependency lines and delete the `[patch]` section. A machine without that clone
   cannot build this branch until then.
 - **Default changed: `signoff.burnout.engine: redpiler`.** The first sign-off run stays on redpiler and
@@ -1117,7 +1117,13 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   for the same 15,400 rt.
 - **One real engine bug on the way** (fork a05667d): in parity mode redpiler ran overflow-list ticks (a
   burnt-out torch's 80 rt re-light check) after later ticks of the same priority; the interpreted engine
-  runs the older first. Legacy mode, the default, has no such tick.
+  runs the older first. `reset` handed them back to the world in the same wrong order (f6a82d6). Legacy
+  mode, the default, has no such tick.
+- **The log equals the interpreted engine only on a world that agrees with itself.** Redpiler wakes a
+  component when an input changes, the interpreted engine at any block update beside it: a stale component
+  (a torch off on an unpowered block) can cost the log turn-offs. Never change a sign-off world with a bare
+  `set_block`: update the neighbours after it (`Worlds::next` does since this branch; before, 1 of 72 broken
+  worlds had fewer turn-offs in the log). `McSim::stale_ticks` finds such a world; `sim-world` warns.
 - **VAN.TICK.1** (new, sign-off error): Java Edition runs at most 65,536 scheduled ticks per game tick
   [W: Tick#Scheduled_tick] and the page does not say what happens beyond; MCHPRS has no limit.
   `sim::burnout::SchedPeak` counts every redstone tick of the first sign-off run on either engine
@@ -1127,6 +1133,6 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   cycles): at most 4 % of the limit. It measures one workload; the static ceiling is the count of
   repeaters, torches and comparators.
 - **`sim-world` measures by default now** (no `--interp`: every tick through the log; it measured nothing
-  before) and prints `VAN.BURN.2 digest`: the same lever script with and without `--interp all` gives
+  before) and prints how many torches reached 5, 6, 7, ... turn-offs and `VAN.BURN.2 digest`: the same lever script with and without `--interp all` gives
   the same digest when the engines agree. That checks any signed-off self-contained world (levers `clk`,
   `resetn`) on both engines without the flow, in a minute or two.

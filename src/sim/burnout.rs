@@ -553,6 +553,20 @@ impl TorchMonitor {
             == (o.offs, o.max_in_window, o.burnouts, o.first_burn, o.sig, o.limit())
             && self.hot == o.hot
     }
+    /// How many torches reached how many turn-offs in 30 rt, most first (`hot`: from
+    /// `HOT_OFFS` on, or the limit if that is lower); None when no torch did.
+    pub fn hot_line(&self) -> Option<String> {
+        let mut hist = std::collections::BTreeMap::new();
+        for (n, _) in self.hot.values() {
+            *hist.entry(*n).or_insert(0usize) += 1;
+        }
+        (!hist.is_empty()).then(|| {
+            format!(
+                "VAN.BURN.2 torches by most turn-offs in 30 rt: {}",
+                hist.iter().rev().map(|(n, k)| format!("{}: {}", n, k)).collect::<Vec<_>>().join(", ")
+            )
+        })
+    }
     /// Turn-offs in 30 rt from which a torch counts as burning.
     pub fn limit(&self) -> usize {
         if self.limit == 0 {

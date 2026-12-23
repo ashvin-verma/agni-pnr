@@ -27,6 +27,11 @@ pub struct WorldArgs {
     /// Lever event `T:name=0|1`: at redstone tick T (repeatable, or comma separated)
     #[arg(long, value_delimiter = ',')]
     at: Vec<String>,
+    /// A clock on a lever, `NAME:PERIOD:HIGH:FIRST`: it rises at tick FIRST and every
+    /// PERIOD after it and falls HIGH ticks later, to the end of the run (what a sign-off
+    /// drives: FIRST = PERIOD; thousands of `--at` events do not fit a command line)
+    #[arg(long)]
+    clock: Option<String>,
     /// Ports recorded at every tick their level changes (the world is read
     /// each tick: for small worlds, or short runs)
     #[arg(long, value_delimiter = ',')]
@@ -44,6 +49,10 @@ pub struct WorldArgs {
     /// through redpiler's torch turn-off log
     #[arg(long)]
     interp: Option<String>,
+    /// Tick ranges `A-B` (comma separated) the turn-off log measures torch burnout over,
+    /// instead of every tick (to compare with a measurement of these ticks)
+    #[arg(long, conflicts_with = "interp")]
+    measure: Option<String>,
     /// Trace file: `ports <names>`, then `e T name level` per watched change,
     /// `l T name level` per lever event and `s T <levels>` per sample (one
     /// 0/1 per port, in `ports` order). A line at T shows the state after T
@@ -104,6 +113,19 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         };
         events.push((num(t, "--at")?, name.to_string(), v));
     }
+    if let Some(c) = &a.clock {
+        let p: Vec<&str> = c.split(':').collect();
+        ensure!(p.len() == 4, "--clock {}: want NAME:PERIOD:HIGH:FIRST", c);
+        ensure!(inputs.iter().any(|n| n == p[0]), "--clock {}: no lever of that name ({})", c, inputs.join(" "));
+        let (period, high, first) = (num(p[1], "--clock")?, num(p[2], "--clock")?, num(p[3], "--clock")?);
+        ensure!(high > 0 && high < period, "--clock {}: HIGH must be in 1..PERIOD", c);
+        for t in (first..a.ticks).step_by(period as usize) {
+            events.push((t, p[0].to_string(), true));
+            if t + high < a.ticks {
+                events.push((t + high, p[0].to_string(), false));
+            }
+        }
+    }
     events.sort_by_key(|e| e.0);
 
     // sample times
@@ -118,18 +140,23 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     samples.sort_unstable();
     samples.dedup();
 
+    let ranges = |s: &str, what: &str| -> Result<Vec<(u64, u64)>> {
+        let mut w = Vec::new();
+        for r in s.split(',') {
+            let (lo, hi) = r.split_once('-').with_context(|| format!("{} {}: want A-B", what, r))?;
+            w.push((num(lo, what)?, num(hi, what)?));
+        }
+        w.sort_unstable();
+        Ok(w)
+    };
     let windows: Vec<(u64, u64)> = match a.interp.as_deref() {
         None => Vec::new(),
         Some("all") => vec![(0, u64::MAX)],
-        Some(s) => {
-            let mut w = Vec::new();
-            for r in s.split(',') {
-                let (lo, hi) = r.split_once('-').with_context(|| format!("--interp {}: want A-B", r))?;
-                w.push((num(lo, "--interp")?, num(hi, "--interp")?));
-            }
-            w.sort_unstable();
-            w
-        }
+        Some(s) => ranges(s, "--interp")?,
+    };
+    let measure = match a.measure.as_deref() {
+        None => vec![(0, u64::MAX)],
+        Some(s) => ranges(s, "--measure")?,
     };
     // no --interp: redpiler throughout, its turn-off log measures every tick (a world it
     // cannot log, one with pistons, runs unmeasured as before)
@@ -144,7 +171,7 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         }
     }
     let mut eng = if a.interp.is_none() {
-        Engine::with_torch_log(mc, vec![(0, u64::MAX)], Vec::new())?
+        Engine::with_torch_log(mc, measure, Vec::new())?
     } else if windows.is_empty() {
         Engine::new(mc, Backend::Redpiler)?
     } else {
@@ -219,6 +246,16 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             format!("{} rt interpreted", eng.interp_rt)
         };
         println!("{}", b.line(&how));
+        if let Some(l) = b.hot_line() {
+            println!("{}", l);
+            // the hottest, by position in the schematic
+            let mut hot: Vec<_> = b.hot.iter().collect();
+            hot.sort_by_key(|(p, (n, t))| (std::cmp::Reverse(*n), t[0], **p));
+            let o = crate::sim::mc::PASTE_ORIGIN;
+            for (p, (n, t)) in hot.iter().take(8) {
+                println!("  {} turn-offs at rt {:?}: torch at ({}, {}, {})", n, t, p.0 - o.0, p.1 - o.1, p.2 - o.2);
+            }
+        }
         // one script on either engine prints the same digest: the same torches at the same ticks
         println!("VAN.BURN.2 digest {:016x} (position and tick of each of the {} turn-offs)", b.sig, b.offs);
         crate::run::metric("burnouts", b.burnouts);
@@ -263,16 +300,19 @@ mod tests {
         )
         .unwrap();
         let mut traces = Vec::new();
-        for interp in [Some("all".to_string()), None] {
-            let out = dir.join(format!("line_{}.trace", interp.is_some()));
+        // the levers by hand on both engines, then the same edges from `--clock`
+        for (k, (interp, clock)) in [(Some("all"), None), (None, None), (None, Some("a:40:15:5"))].into_iter().enumerate() {
+            let out = dir.join(format!("line_{k}.trace"));
             let a = WorldArgs {
                 schem: raw.clone(),
                 settle_out: Some(dir.join("line.schem")),
-                at: vec!["5:a=1".into(), "20:a=0".into()],
+                at: if clock.is_none() { vec!["5:a=1".into(), "20:a=0".into()] } else { Vec::new() },
+                clock: clock.map(String::from),
                 watch: vec!["y".into()],
                 sample: vec!["4:6:2".into(), "20:6:2".into()],
                 ticks: 40,
-                interp,
+                interp: interp.map(String::from),
+                measure: None,
                 out: Some(out.clone()),
             };
             run(&a).unwrap();
@@ -280,6 +320,7 @@ mod tests {
             traces.push(t);
         }
         assert_eq!(traces[0], traces[1], "interpreted and redpiler traces differ");
+        assert_eq!(traces[0], traces[2], "--clock and --at traces differ");
         assert_eq!(
             traces[0],
             // samples: output then lamp; the lamp goes dark 2 rt after its pad (t 25)
