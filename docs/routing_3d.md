@@ -98,6 +98,12 @@ Evidence tags used below:
     of period on pico_soc_rf; and on pico_tdma8n_rf (20 macros) the greedy macro slots fail on
     the tighter die, which then grows by 10% per side on 6 of 16 placements at 0.6 and on most
     at 0.7 and 0.8. The default stays 0.5; the limit is the macro legalizer, not the factor.
+15. **A macro packer keeps the die from growing** (section 5.9). Under `place.macro_legal: pack` the
+    macros give way a little instead of one jumping to a free slot. On the same 8 placements of
+    pico_tdma8n_rf per setting the die grew on 1 / 5 / 5 of 8 with the slots at `macro_pack` 0.5 / 0.7
+    / 0.8 and on none with the packing, and the legalized HPWL is 2.5 / 7.3 / 6.2% shorter by mean.
+    Routed (5 pairs, pico_tdma8n_rf, tpu8 and tpu16): wire 0.2 to 7.9% less on every pair, period -25
+    to +4 rt, which is inside seed noise. Proposed as the default above 1 layer (`auto`); not switched yet.
 
 ## 1. The current model
 
@@ -1533,13 +1539,184 @@ giving the Rust slots a second strategy before the die grows, is the next step f
 bit-identical on a single-thread CPU run in 2D and at 4 layers with two bodies inside
 (`--wall-w 1`, seed 1: the same positions hash before and after).
 
+### 5.9 Macro packing in the stack (`place.macro_legal`, gpl `--macro-place pack`), and `place.macro_pack` again
+
+Built and measured 2026-12-16 to 2026-12-23 (question 10 of section 6), on master 4078b1f
+(gpl with restarts and the centred calibration); the packing's screen, pico_tdma8n_rf seed 3, tpu8
+and tpu16 again after later merges (75af6a1, 9b2f669).
+
+Section 5.8 ended on the macro legalizer: the slot search places one macro at a time, the
+largest first, and a macro that meets an earlier one goes to the nearest free slot. The first
+macros then decide where the free room is, a later one finds none in a die that holds them
+all, and the die grows by 10% per side. Where it does find a slot, one macro jumps across the
+die (up to 1,400 blocks) and the cells placed around it stay behind.
+
+**The packing** (`src/placer/macro_pack.rs`; `tools/gpl/pack.py` is the same algorithm for
+gpl). One plane at a time (the macros under the stack, the macros inside it):
+
+1. Every pair of macros gets a relation from the placer's positions: west-of or north-of, on
+   the axis where the two are further apart. That is one constraint graph per axis, and the
+   longest chain of a graph is the room the arrangement needs on that axis.
+2. Repair: while a chain is longer than the die, one pair on it turns to the other axis (the
+   turn that leaves the least excess; a pair turned in the last few steps only when the rest
+   of the chain was too).
+3. Origins: the least area-weighted squared displacement under the relations, one small QP
+   per axis (Hildreth's method), rounded onto the grid (x in the die with one spacing, z on a
+   row start).
+4. Pairs that hold each other are tried on the other axis and kept where the displacement
+   falls.
+5. The slot search's arrangement is pulled towards the targets the same way and is a second
+   candidate; shelves are a third where neither works. The result is the candidate with the
+   least weighted squared displacement, so the packing never does worse than the slots by that
+   measure. (A single macro can still move further than it did under the slots.)
+
+Macros that are clear at their targets stay there, so a plane without a conflict is legalized
+exactly as before. The search is bounded (6,000 turns, 200 pairs tried).
+
+**The keys.** `place.macro_legal`: `slots` (the default, the rule before this section: the die
+grows where a macro finds no slot), `pack`, or `auto` (the packing above 1 layer; on 1 layer the
+slot search, and the packing only where the slots find no room). gpl `--macro-place pack`
+(`place.macro_place: pack`, opt-in): once gpl has converged it packs the macros itself, plane by
+plane, pins them and places the cells for 300 more iterations, so the cells follow the macros;
+the flow's legalizer then finds every macro legal. `--macro-place sa` uses the same packing when
+macros are inside the stack (its own legalizer knew one plane only). Like `sa`, `pack` places
+one placement: not with `place.starts` > 1 or `place.restarts`.
+
+**Slots against packing, paired** (pico_tdma8n_rf, 20 macros, 4 layers, `macros.stack: auto`,
+the rest at defaults; gpl seeds 1-8 on the GPU, and each placement legalized by both rules, so
+a pair differs in the legalizer only; "moved" = blocks summed over the macros that moved):
+
+| `macro_pack` | rule | die grew | die per layer, mean | moved, median | furthest | legalized HPWL, median | per-pair HPWL, packing - slots |
+|---|---|---|---|---|---|---|---|
+| 0.5 | slots | 1 of 8 | 1.705M | 1,456 | 990 | 1.757M |  |
+|  | packing | 0 of 8 | 1.659M | 515 | 288 | 1.726M | mean -2.5%, median -0.4% (-9.1 to +0.0); shorter on 7 of 8 |
+| 0.7 | slots | 5 of 8 | 1.872M | 1,553 | 935 | 1.842M |  |
+|  | packing | 0 of 8 | 1.558M | 1,540 | 467 | 1.714M | mean -7.3%, median -6.7% (-11.0 to -5.0); shorter on 8 of 8 |
+| 0.8 | slots | 5 of 8 | 1.777M | 3,608 | 1,401 | 1.880M |  |
+|  | packing | 0 of 8 | 1.518M | 2,386 | 1,072 | 1.773M | mean -6.2%, median -7.2% (-12.6 to +4.4); shorter on 7 of 8 |
+
+- The packing holds every placement in the die the flow asked for. The slots grew it on 1 of 8
+  placements at 0.5 and on 5 of 8 at 0.7 and at 0.8 (two growth steps, to about 1510 blocks a
+  side, on three of those).
+- At 0.5 most of the gain is on three seeds (1, 3 and 4: -4.3, -9.1 and -5.1% HPWL), where the
+  slots threw a macro 787 to 990 blocks across the die or grew it. The other four pairs that
+  differ are within 0.5%, and on seed 8 no macro overlaps and the two rules give one result.
+- At 0.7 and 0.8 the packing is shorter on 15 of 16 pairs. The exception (0.8, seed 2: +4.4%) is
+  a packing in 1232 x 1232 against slots in a die grown to 1360 x 1360.
+- With `--macro-place pack` gpl's own macros are legal on all 16 placements (0.7 and 0.8, 8
+  seeds each: the legalizer moves none), and the legalized HPWL is shorter again than with the
+  packing after gpl: 1.694M against 1.714M at 0.7 and 1.738M against 1.773M at 0.8 by median
+  (per pair -1.5% and -2.9% by mean, shorter on 7 of 8 seeds at both).
+- The placer's arrangement won on 21 of the 23 packed placements, the slot search's on one (0.5,
+  seed 1) and shelves on one (0.8, seed 6: 16 macros moved by 5,695 blocks). At 0.8 the repair
+  is hard work: up to 2,018 turns. The Rust and the Python version give the same origins on all
+  24 placements.
+
+**Routed, paired** (4 layers, `macro_pack` 0.5, one gpl placement per pair: pico_tdma8n_rf from the
+screen, tpu8 and tpu16 from their sign-off runs of docs/tpu.md; every run on the full bar: 0
+failed nets, 0 HARD, 0 router violations, 0 hold violations, lockstep and state clean, CHECK
+PASS, 0 burnouts, LVS PASS). Seed 3 is the one on which the slots grow the die. On seeds 1 and 2 of
+pico_tdma8n_rf the slots ran with the binary from before the packing, which is the same rule; the
+slots run of tpu16 is the one of docs/tpu.md, and tpu8's was routed again here and gives the route of
+docs/tpu.md bit for bit:
+
+| design, seed | rule | die | moved | legalized HPWL | wire | blocks | reg2reg | high | period (rt) |
+|---|---|---|---|---|---|---|---|---|---|
+| pico_tdma8n_rf, 1 | slots | 1296 x 1280 | 7 macros, 1,801 | 1.785M | 2.260M | 7.18M | 427 | 69 | 546 |
+|  | packing | 1296 x 1280 | 8 macros, 936 | 1.709M | 2.184M | 7.03M | 410 | 76 | 535 |
+| | **diff** | same | -865 | -4.3% | -3.4% | -2.1% | -17 | +7 | **-11** (-2.0%) |
+| pico_tdma8n_rf, 2 | slots | 1296 x 1280 | 5 macros, 493 | 1.748M | 2.241M | 7.14M | 311 | 73 | 423 |
+|  | packing | 1296 x 1280 | 6 macros, 132 | 1.743M | 2.236M | 7.13M | 318 | 70 | 427 |
+| | **diff** | same | -361 | -0.3% | -0.2% | -0.1% | +7 | -3 | **+4** (+0.9%) |
+| pico_tdma8n_rf, 3 | slots | 1440 x 1408 | 6 macros, 1,464 | 1.767M | 2.244M | 7.15M | 376 | 71 | 492 |
+|  | packing | 1296 x 1280 | 9 macros, 863 | 1.606M | 2.066M | 6.79M | 340 | 84 | 467 |
+| | **diff** | -18.2% area | -601 | -9.1% | -7.9% | -5.0% | -36 | +13 | **-25** (-5.1%) |
+| tpu8, 1 | slots | 768 x 768 | 2 macros, 696 | 0.484M | 0.598M | 2.03M | 142 | 57 | 219 |
+|  | packing | 768 x 768 | 3 macros, 131 | 0.480M | 0.592M | 2.02M | 123 | 55 | 196 |
+| | **diff** | same | -565 | -0.7% | -1.0% | -0.6% | -19 | -2 | **-23** (-10.5%) |
+| tpu16, 2 | slots | 1360 x 1360 | 2 macros, 302 | 1.777M | 2.178M | 6.23M | 168 | 67 | 259 |
+|  | packing | 1360 x 1360 | 6 macros, 132 | 1.770M | 2.172M | 6.21M | 169 | 66 | 259 |
+| | **diff** | same | -170 | -0.4% | -0.3% | -0.2% | +1 | -1 | **+0** (+0.0%) |
+
+- **Period:** -11, +4, -25, -23 and 0 rt; three pairs shorter, one the same, the worst +0.9%. On
+  pico_tdma8n_rf that is inside seed noise: the slots alone span 423 to 546 rt over its three
+  seeds. tpu8 has one seed here, so its -10.5% is one draw. What the five pairs show is that the
+  packing does not cost period, not that it buys any.
+- **Wire and blocks:** less on all five pairs (wire -0.2 to -7.9%, blocks -0.1 to -5.0%). The two
+  large differences are the seeds where the slots threw a macro 930 blocks (seed 1) and where they
+  grew the die (seed 3: the packing's die is 18% smaller); where both rules move the macros by
+  little (seed 2 and tpu16) the difference is under 0.4%.
+- The high time follows the clock tree of the new arrangement: +13 rt on seed 3, +7 on seed 1,
+  -1 to -3 on the others.
+- Burnouts were counted in the windows of the rule before the merge of c00d941, not on every cycle.
+
+**A tighter floor, now that the die no longer grows** (seeds 1 / 2, 4 layers, all on the full
+bar; "pack" = `place.macro_legal: pack`, "gpl pack" = `place.macro_place: pack`):
+
+| design | `macro_pack` | rule | die | footprint | period (rt) | reg2reg | high | wire | blocks | peak RSS (MB) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| pico_tdma8n_rf | 0.5 | pack | 1296 x 1280 | 1.68M / 1.68M | 535 / 427 | 410 / 318 | 76 / 70 | 2.18M / 2.24M | 7.03M / 7.13M | 1614 / 1616 |
+|  | 0.7 | pack | 1248 x 1248 | 1.58M / 1.58M | 460 / 434 | 340 / 325 | 78 / 69 | 2.22M / 2.13M | 7.09M / 6.91M | 1595 / 1566 |
+|  | 0.8 | pack | 1232 x 1232 | 1.54M / 1.54M | 436 / 439 | 335 / 331 | 61 / 68 | 2.16M / 2.45M | 6.98M / 7.56M | 1584 / 1997 |
+|  | 0.7 | gpl pack | 1248 x 1248 | 1.58M / 1.58M | 432 / 422 | 319 / 310 | 73 / 73 | 2.19M / 2.12M | 7.03M / 6.89M | 1585 / 1564 |
+|  | 0.8 | gpl pack | 1232 x 1232 | 1.54M / 1.54M | 411 / 402 | 309 / 290 | 64 / 75 | 2.11M / 2.31M | 6.89M / 7.28M | 1547 / 1608 |
+| pico_soc_rf | 0.5 | pack | 720 x 720 | 0.53M / 0.53M | 326 / 355 | 233 / 256 | 63 / 66 | 0.62M / 0.59M | 1.65M / 1.60M | 465 / 444 |
+|  | 0.8 | pack | 688 x 672 | 0.46M / 0.46M | 350 / 364 | 244 / 276 | 74 / 54 | 0.61M / 0.60M | 1.63M / 1.62M | 465 / 457 |
+
+- **pico_tdma8n_rf:** with the packing the tighter die is real: the footprint is 6% smaller at 0.7
+  and 8% smaller at 0.8, and the period is not longer (0.5 -> 0.8: 535 -> 436 rt on seed 1, 427 ->
+  439 on seed 2). Seed 1 is a slow placement at 0.5 whatever the rule (its placement STA is 385
+  rt against 299 at 0.7 and 274 at 0.8), so those 99 rt say more about that placement than about
+  the die. The wire is 1% shorter on seed 1 and 10% longer on seed 2, where all 18 macros under
+  the stack moved.
+- **gpl pack** has the shortest periods at both settings: against the packing after gpl, -28,
+  -12, -25 and -37 rt (-2.8 to -8.4%) on the four pairs, reg2reg -15 to -41 rt, wire -0.5 to
+  -5.7%. All four have the same sign, but these pairs share only the seed and the layer
+  partition (each rule is a gpl run of its own, and the GPU does not repeat), and one setting of
+  this design spans 83 to 123 rt over three seeds. Two seeds do not settle it.
+- **pico_soc_rf:** its two macros never overlap, so the rule changes nothing there and the table
+  shows the factor alone: the die is 11% smaller at 0.8 and the period 24 and 9 rt longer (+7.4%
+  and +2.5%). Same sign as the six runs per setting and the 24-seed screen of section 5.8.
+- pico_sa_rf was not run again: its die does not depend on the key (section 5.8). The slots were
+  not routed at 0.7 and 0.8 on these placements, only legalized.
+
+**What `auto` changes.** It differs from the default only where macros of one plane overlap at
+their targets above 1 layer, or where the slots find no room on 1 layer. Checked by legalizing
+saved gpl placements of the farm designs under both rules (2026-12-23):
+
+| farm design | layers in its yaml | placements | with `auto` |
+|---|---|---|---|
+| tpu8 | 4 | seed 1 | changes (696 -> 131 blocks moved) |
+| tpu16 | 4 | seeds 1, 2 | seed 1 the same, seed 2 changes (302 -> 132 blocks) |
+| tpu16b64 | 4 | seed 1 | the same (no overlap) |
+| pico_disp_rf, pico_lm_rf at `place.layers=4` | 1 | 2 seeds, 1 seed | the same (no overlap) |
+| pico_disp_rf, pico_lm_rf, mnist_fast_rf, mnist_tdma8n_rf | 1 | 1 seed each | the same |
+
+Every other design in `farm/designs` is flat, where `auto` acts only when the slots fail; the
+only slot failures in the logs kept on this machine are pico_tdma8n_rf at 4 layers. The suite and
+picorv32+macro have at most one macro and cannot change.
+
+**Verdict.**
+
+- **`place.macro_legal` should default to `auto`.** It never grew the die on 24 placements where the slots
+  did on 11, its legalized HPWL is shorter on 22 of the 24 pairs (one is equal, one longer), and the
+  five routed pairs have less wire and no loss of period. It is not switched here: it changes the
+  routes of tpu8 and tpu16, which are signed off, so it needs a decision (question 11). The
+  default stays `slots`.
+- **`place.macro_pack` stays 0.5.** The packing removes the reason that was measured in section
+  5.8 for designs with many macros, but not the one for designs with few: pico_soc_rf still pays
+  2.5 and 7.4% of period for a die 11% smaller. The key also sizes the die of flat designs, which were
+  not measured. For a design with many macros at 4 layers, `place.macro_pack: 0.8` with
+  `place.macro_place: pack` is the setting to try: 8% less footprint on pico_tdma8n_rf and the
+  shortest periods of this section, on two seeds.
+
 ## 6. Open questions (a direction is needed)
 
 State on 2026-12-09. Questions 2 and 4 of the study are answered by sections 5.3 to 5.5 (4 and 8
 layers measured on seeds 1-3; macros are ordinary members of the stack). Question 2 below is
 rewritten after phase 3 (section 5.6), question 3 (the walls) was built and measured in section 5.7,
-and questions 7 to 10 are new. Question 10 was measured on 2026-12-16 (section 5.8) and is
-rewritten below.
+and questions 7 to 10 are new. Question 10 was measured on 2026-12-16 (section 5.8), its answer (b) was
+built and measured on 2026-12-23 (section 5.9), and what is left of it is question 11.
 
 1. **Is the stack ready to be the recommended flow for large designs?** It stays opt-in here. (a) Keep
    it opt-in and publish the numbers. (b) Recommend `place.layers: 4` for wire-bound and macro-floored
@@ -1626,7 +1803,15 @@ rewritten below.
    placement STA of the screen (274 rt against 282 at 0.5). (c) Give the Rust slots a second strategy
    (other orders, shelf packing) before the die grows; smaller, but the cells do not follow the
    macros as they do in (b). Recommended: (b), after the gpl restarts branch is merged (it
-   restructures `tools/gpl/gpl.py`).
+   restructures `tools/gpl/gpl.py`). **(b) and (c) are built** as `place.macro_place: pack` and
+   `place.macro_legal` (section 5.9).
+11. **Turn the macro packing on by default?** (`place.macro_legal`, section 5.9; today `slots`.) (a) `auto`:
+   the packing above 1 layer, and on 1 layer only where the slots find no room. On 24 placements of pico_tdma8n_rf the die
+   grew 11 times with the slots and never with the packing; the five routed pairs have less wire and
+   a period between -25 and +4 rt. It changes
+   the routes of tpu8 and of tpu16 seed 2 (tpu16 seed 1 and tpu16b64 seed 1 stay as they are) and of
+   any later stacked design whose macros overlap; no flat design measured changes. (b) Keep
+   `slots` and set the key per design. Recommended: (a). It is one word in `src/config.rs`.
 
 ## 7. Decisions (2026-12-09)
 
