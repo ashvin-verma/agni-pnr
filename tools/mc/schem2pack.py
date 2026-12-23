@@ -9,9 +9,16 @@ state) and its DESIGN.ports.json sidecar become:
   48 x 48 blocks (x, z); every block of the box is written, air included, so the volume is cleared;
 - a function `agni:<design>` that places the tiles with `place template` and floating labels (text
   displays) over the ports: inputs green, clock inputs aqua, outputs gold. Placement runs the normal
-  block updates (the file is the settled state, so they change nothing); `--strict` places with
-  `strict` (no updates, as the sign-off loads the file), but in 26.4 the client did not show those blocks;
+  block and shape updates. The file is the settled state, so they change nothing inside a tile; at
+  a seam they do: a block whose support is in a tile that comes later in the function (a wall
+  torch on the tile's edge) is removed by the game, so the function sets those blocks again after
+  the last tile (`seam_blocks`). `--strict` places with `strict` (no updates, as the sign-off loads
+  the file), but in 26.4 the client did not show those blocks;
 - `agni:all` (every design, laid out in rows), `agni:clear_labels`, `agni:help`.
+
+A design of more than a few tiles is not placed by `agni:<design>` (one tick, at the player, no
+force-loading): `tools/mc/loader.py` replaces that function by a loader. `--keep-tiles` writes
+the functions for tiles that are in OUT_DIR already. Function files are UTF-8 with LF line ends.
 
 The design's minimum corner goes to ~2 ~1 ~2 of the player (one air block over the ground) for a
 single design. The pack format, DataVersion and palette keys come from the game jar (`version.json`:
@@ -198,7 +205,120 @@ def tiles_of(size):
             yield x0, z0, min(TILE, w - x0), min(TILE, l - z0)
 
 
-def write_design(out, name, schem, data_version):
+def schem_root(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    root = read_nbt(gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw)
+    if "Schematic" in root and root["Schematic"][0] == COMPOUND and len(root) == 1:
+        root = root["Schematic"][1]
+    return root
+
+
+def schem_cells(path):
+    """((w, h, l), palette index of every cell as a numpy array [y, z, x], {index: state}, block
+    entities) of a schematic: read_schem without its list of one string per cell."""
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")   # its thread buffers are half a GB of commit
+    import numpy as np
+    root = schem_root(path)
+    w, h, l = (root[k][1] & 0xFFFF for k in ("Width", "Height", "Length"))
+    pal = {idx: name for name, (_, idx) in root["Palette"][1].items()}
+    b = np.frombuffer(root["BlockData"][1], dtype=np.uint8)
+    cont = b >= 128                       # varints of one or two bytes (a palette under 16,384)
+    if not cont.any():
+        ids = b
+    else:
+        assert not (cont[1:] & cont[:-1]).any() and not cont[-1], f"{path}: a palette index of three bytes"
+        v = (b & 0x7F).astype(np.uint16)
+        v[:-1] += (b[1:].astype(np.uint16) << 7) * cont[:-1]
+        start = np.ones(len(b), dtype=bool)
+        start[1:] = ~cont[:-1]
+        ids = v[start]
+    assert len(ids) == w * h * l, f"{path}: {len(ids)} blocks for {w}x{h}x{l}"
+    ents = {}
+    for be in root.get("BlockEntities", (LIST, []))[1]:
+        ents[tuple(be["Pos"][1])] = {k: v for k, v in be.items() if k != "Pos"}
+    return (w, h, l), ids.reshape(h, l, w), pal, ents
+
+
+def schem_id(path):
+    """A number from 1 to 2^31 - 1 that names a schematic's content: its size, the block state of
+    every cell and the block entities (31 bits of a SHA-256; not of the file's bytes, gzip stamps
+    the time). A build pack writes it into the world when the build stands (score #id_<design>
+    of objective agni) and a test pack refuses a build with another id. It tells two builds
+    apart; it is no proof against a made-up file."""
+    import hashlib
+    import numpy as np
+    (w, h, l), ids, pal, ents = schem_cells(path)
+    names = sorted(pal.values())
+    rank = np.zeros(max(pal) + 1, dtype=np.uint16)
+    for i, n in pal.items():
+        rank[i] = names.index(n)
+    d = hashlib.sha256()
+    d.update(f"{w} {h} {l}\n".encode() + "\n".join(names).encode("utf-8") + b"\n")
+    d.update(rank[ids].astype("<u2").tobytes())
+    for pos in sorted(ents):
+        d.update(repr((pos, sorted((k, repr(v)) for k, v in ents[pos].items()))).encode("utf-8"))
+    return int(d.hexdigest()[:8], 16) & 0x7FFFFFFF or 1
+
+
+# A block that needs another block to stay, and where that block is, seen from it. The Minecraft
+# Wiki: a redstone torch "is removed if its attachment block is moved, removed, or destroyed";
+# dust, repeaters, comparators and levers need the block they stand or hang on in the same way.
+# A wall torch's `facing` points away from its support.
+WALL_SUPPORT = {"north": (0, 0, 1), "south": (0, 0, -1), "west": (1, 0, 0), "east": (-1, 0, 0)}
+FLOOR_SUPPORTED = ("minecraft:redstone_wire", "minecraft:repeater", "minecraft:comparator", "minecraft:redstone_torch")
+
+
+def support_of(name, props):
+    """The offset (dx, dy, dz) of the block this one needs, or None."""
+    if name == "minecraft:redstone_wall_torch":
+        return WALL_SUPPORT[props.get("facing", "north")]
+    if name in FLOOR_SUPPORTED:
+        return (0, -1, 0)
+    if name == "minecraft:lever":
+        face = props.get("face", "wall")
+        return (0, -1, 0) if face == "floor" else (0, 1, 0) if face == "ceiling" else WALL_SUPPORT[props.get("facing", "north")]
+    return None
+
+
+def seam_blocks(schem, order=None):
+    """Blocks whose support is in another tile, in any direction: [(pos, state, support pos,
+    support state)], and those whose support would be outside the schematic (under its lowest
+    level: such a build needs ground under it). `place template` runs shape updates, and a block
+    whose support is not there yet is removed. `order`: {(tile i, tile k): rank in placing}; with
+    it only the blocks whose support comes later are returned."""
+    import numpy as np
+    (w, h, l), ids, pal, _ = schem_cells(schem)
+    seam, outside = [], []
+    for pid, state in pal.items():
+        name, props = split_state(state)
+        off = support_of(name, props)
+        if off is None:
+            continue
+        for y, z, x in np.argwhere(ids == pid).tolist():
+            sx, sy, sz = x + off[0], y + off[1], z + off[2]
+            if not (0 <= sx < w and 0 <= sy < h and 0 <= sz < l):
+                outside.append(((x, y, z), state))
+                continue
+            a, b = (x // TILE, z // TILE), (sx // TILE, sz // TILE)
+            if a != b and (order is None or order[b] > order[a]):
+                seam.append(((x, y, z), state, (sx, sy, sz), pal[int(ids[sy, sz, sx])]))
+    return sorted(seam), sorted(outside)
+
+
+def write_design(out, name, schem, data_version, keep_tiles=False):
+    if keep_tiles:
+        # the tiles are in the pack already (cut from this schematic by an earlier run): the
+        # functions need the size only
+        root = schem_root(schem)
+        size = tuple(root[k][1] & 0xFFFF for k in ("Width", "Height", "Length"))
+        tiles = []
+        for x0, z0, tw, tl in tiles_of(size):
+            t = f"t{x0 // TILE}_{z0 // TILE}"
+            f = os.path.join(out, "data", "agni", "structure", name, t + ".nbt")
+            assert os.path.isfile(f), f"--keep-tiles: {f} is missing"
+            tiles.append((t, x0, z0))
+        return (size, tiles) + sidecars(schem)
     size, blocks, ents = read_schem(schem)
     w, h, l = size
     tiles = []
@@ -229,13 +349,34 @@ def write_design(out, name, schem, data_version):
         t = f"t{x0 // TILE}_{z0 // TILE}"
         write_nbt_gz(os.path.join(out, "data", "agni", "structure", name, t + ".nbt"), root)
         tiles.append((t, x0, z0))
+    return (size, tiles) + sidecars(schem)
+
+
+def sidecars(schem):
     ports, labels = {}, {}
     stem = os.path.splitext(schem)[0]
     if os.path.isfile(stem + ".ports.json"):
-        ports = json.load(open(stem + ".ports.json"))
+        ports = json.load(open(stem + ".ports.json", encoding="utf-8"))
     if os.path.isfile(stem + ".labels.json"):
         labels = json.load(open(stem + ".labels.json", encoding="utf-8"))
-    return size, tiles, ports, labels
+    return ports, labels
+
+
+def write_fn(path, lines):
+    """A function file: UTF-8, LF line ends (the game reads CRLF too, but a pack made on Windows
+    should not differ from one made elsewhere)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    text = lines if isinstance(lines, str) else "\n".join(lines)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text if text.endswith("\n") else text + "\n")
+
+
+def seam_cmds(schem, tiles, ox, oy, oz):
+    """After the last tile of a function that places `tiles` in this order: set again, where it
+    is gone, every block whose support came with a later tile (`keep`: only into air)."""
+    order = {(x0 // TILE, z0 // TILE): i for i, (_, x0, z0) in enumerate(tiles)}
+    seam, _ = seam_blocks(schem, order)
+    return [f"setblock ~{ox + x} ~{oy + y} ~{oz + z} {state} keep" for (x, y, z), state, _, _ in seam]
 
 
 def label(x, y, z, text, color, scale=1.0, width=200):
@@ -334,9 +475,18 @@ def place_cmds(name, size, tiles, ports, ox, oy, oz, labels=None):
     return cmds
 
 
+def aligned(cmds, seam):
+    """The tiles, then the blocks of their seams, then the labels. A label is summoned relative to
+    the block the player stands in (`align xyz`), like the tiles, not to where in it they stand."""
+    tiles = [c for c in cmds if c.startswith("place template ")]
+    return tiles + seam + ["execute align xyz run " + c if c.startswith("summon ") else c for c in cmds if c not in tiles]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("out")
+    ap.add_argument("--keep-tiles", action="store_true",
+                    help="the structure files are in OUT already (an earlier run on the same schematics): write the functions only")
     ap.add_argument("--jar", help="the game's versions/<v>/<v>.jar: pack format, DataVersion and palette keys")
     ap.add_argument("--version-json", help="the game's version.json, without --jar (palette keys Name/Properties)")
     ap.add_argument("--row-width", type=int, default=260, help="agni:all wraps to a new row past this many blocks")
@@ -353,19 +503,21 @@ def main():
     fmt = v["pack_version"]["data_major"]
     data_version = v["world_version"]
     os.makedirs(a.out, exist_ok=True)
-    json.dump({"pack": {"description": f"agni-pnr redstone designs ({v['id']})", "min_format": fmt, "max_format": fmt}},
-              open(os.path.join(a.out, "pack.mcmeta"), "w"), indent=2)
+    with open(os.path.join(a.out, "pack.mcmeta"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"pack": {"description": f"agni-pnr redstone designs ({v['id']})", "min_format": fmt, "max_format": fmt}}, f, indent=2)
     fn_dir = os.path.join(a.out, "data", "agni", "function")
     os.makedirs(fn_dir, exist_ok=True)
     designs = []
+    schem_of = {}
     for s in a.schems:
         name = os.path.splitext(os.path.basename(s))[0].lower()
-        size, tiles, ports, labels = write_design(a.out, name, s, data_version)
+        size, tiles, ports, labels = write_design(a.out, name, s, data_version, a.keep_tiles)
         designs.append((name, size, tiles, ports, labels))
-        with open(os.path.join(fn_dir, name + ".mcfunction"), "w") as f:
-            f.write(f"# agni-pnr: {name} ({size[0]}x{size[1]}x{size[2]}), min corner at ~2 ~1 ~2\n")
-            f.write("\n".join(place_cmds(name, size, tiles, ports, 2, 1, 2, labels)) + "\n")
-            f.write(f'tellraw @s {{"text":"agni: placed {name}. Flip the levers under the green labels.","color":"yellow"}}\n')
+        schem_of[name] = s
+        write_fn(os.path.join(fn_dir, name + ".mcfunction"),
+                 [f"# agni-pnr: {name} ({size[0]}x{size[1]}x{size[2]}), min corner at ~2 ~1 ~2"]
+                 + aligned(place_cmds(name, size, tiles, ports, 2, 1, 2, labels), seam_cmds(s, tiles, 2, 1, 2))
+                 + [f'tellraw @s {{"text":"agni: placed {name}. Flip the levers under the green labels.","color":"yellow"}}'])
         print(f"{name}: {size[0]}x{size[1]}x{size[2]}, {len(tiles)} tiles, "
               f"{len(ports.get('inputs', {}))} inputs, {len(ports.get('outputs', {}))} outputs")
     # all designs in rows, 10 blocks apart
@@ -373,18 +525,16 @@ def main():
     for name, size, tiles, ports, labels in designs:
         if x > 2 and x + size[0] > a.row_width:
             x, z, row_depth = 2, z + row_depth + 20, 0
-        cmds += place_cmds(name, size, tiles, ports, x, 1, z, labels)
+        cmds += aligned(place_cmds(name, size, tiles, ports, x, 1, z, labels), seam_cmds(schem_of[name], tiles, x, 1, z))
         x += size[0] + 16
         row_depth = max(row_depth, size[2])
-    with open(os.path.join(fn_dir, "all.mcfunction"), "w") as f:
-        f.write("# agni-pnr: every design, in rows starting at ~2 ~1 ~2\n" + "\n".join(cmds) + "\n")
-        f.write('tellraw @s {"text":"agni: placed every design. Green labels = input levers, aqua = clock, gold = outputs.","color":"yellow"}\n')
-    with open(os.path.join(fn_dir, "clear_labels.mcfunction"), "w") as f:
-        f.write("kill @e[type=minecraft:text_display,tag=agni]\n")
-    with open(os.path.join(fn_dir, "help.mcfunction"), "w") as f:
-        names = ", ".join(d[0] for d in designs)
-        f.write(f'tellraw @s {{"text":"agni: /function agni:<design> places one design next to you ({names}); '
-                f'/function agni:all places them all; /function agni:clear_labels removes the labels.","color":"yellow"}}\n')
+    write_fn(os.path.join(fn_dir, "all.mcfunction"), ["# agni-pnr: every design, in rows starting at ~2 ~1 ~2"] + cmds + [
+        'tellraw @s {"text":"agni: placed every design. Green labels = input levers, aqua = clock, gold = outputs.","color":"yellow"}'])
+    write_fn(os.path.join(fn_dir, "clear_labels.mcfunction"), ["kill @e[type=minecraft:text_display,tag=agni]"])
+    names = ", ".join(d[0] for d in designs)
+    write_fn(os.path.join(fn_dir, "help.mcfunction"), [
+        f'tellraw @s {{"text":"agni: /function agni:<design> places one design next to you ({names}); '
+        f'/function agni:all places them all; /function agni:clear_labels removes the labels.","color":"yellow"}}'])
     print(f"pack format {fmt}, DataVersion {data_version}, palette keys {KEYS}: {a.out}")
 
 

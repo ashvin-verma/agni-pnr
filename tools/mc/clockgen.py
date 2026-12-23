@@ -528,14 +528,16 @@ def cmd_merge(a):
     ports["outputs"][a.clk] = cs(cp["outputs"]["clk"])
     json.dump(ports, open(sidecar(a.out), "w"), indent=1)
     h, l, w = out.shape
-    # as export-vanilla: tiles of at most 16 x 16 chunks (one /forceload covers 256), relative to
-    # the paste point; the generator and the design must tick together
+    # as export-vanilla: rectangles of 240 blocks a side, relative to the paste point. One
+    # /forceload takes 256 chunks, and 240 blocks are at most 16 chunks wherever the paste point
+    # lies in its chunk (256 blocks from a point that is not on a chunk border are 17). The
+    # generator and the design must tick together.
     cx, cz = w // 16 + 1, l // 16 + 1
     fl = ["# agni-pnr: force-load every chunk of the build. Run positioned at the paste",
           "# point (the schematic's minimum corner): execute positioned X Y Z run function <ns>:<this>"]
-    fl += [f"forceload add ~{tx * 16} ~{tz * 16} ~{min(tx + 15, cx) * 16 + 15} ~{min(tz + 15, cz) * 16 + 15}"
-           for tz in range(0, cz + 1, 16) for tx in range(0, cx + 1, 16)]
-    with open(os.path.splitext(a.out)[0] + ".forceload.mcfunction", "w", newline="\n") as f:
+    fl += [f"forceload add ~{tx * 16} ~{tz * 16} ~{min(tx + 14, cx) * 16 + 15} ~{min(tz + 14, cz) * 16 + 15}"
+           for tz in range(0, cz + 1, 15) for tx in range(0, cx + 1, 15)]
+    with open(os.path.splitext(a.out)[0] + ".forceload.mcfunction", "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(fl) + "\n")
     print(f"{a.out}: {w} x {h} x {l} (the design's box + {gx} columns west, {gz} rows north for the clock: "
           f"{cw} x {ch} x {cl}, to the pad from the {cp['clock'].get('side', 'north')}); "

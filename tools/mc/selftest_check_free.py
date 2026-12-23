@@ -225,6 +225,41 @@ def main():
         + (f"; {g.soft_fails[:1]}" if g.soft_fails else ""))
     lev = {k: world.get(at(p))[1].get("powered") for k, p in d["levers"].items()}
     fr = d["free"]
+
+    # the build's id: the build pack wrote the id of the schematic it placed into the world (score
+    # #id_<design>); the test pack carries the id of the schematic its vectors belong to
+    bid, idk = d.get("build_id"), (f"#id_{n}", "agni")
+    rec = g.scores.get(idk)
+    if bid is not None:
+        gray = any("no record of which build" in x for x in lines)
+        row("the placing recorded the build's id and the test knows it" if rec else "the placing recorded no build id: the test says so and goes on",
+            (rec == bid and not gray) if rec else gray, f"the world has {rec}, the test is for {bid}")
+        g.scores[idk] = bid - 1 if bid > 1 else bid + 1
+        bl, bt = run(f"function agni:test_{n}")
+        row("with another build's id in the world the test refuses", any("is not the one this test was made for" in x for x in bl) and bt is not None and bt <= 2
+            and set(g.forced) == forced0 and g.scores.get(("#busy", "agni")) == 0
+            and lev == {k: world.get(at(p))[1].get("powered") for k, p in d["levers"].items()}, " | ".join(bl)[:230])
+        if rec is None:
+            del g.scores[idk]
+        else:
+            g.scores[idk] = rec
+        # agni:site_<design> for a place whose chunk is not loaded records nothing and says so;
+        # at the build's corner it records the corner, and the build there has no known id
+        was = json.dumps(g.storage.get("agni:site", {}).get(n))
+        n_soft = len(g.soft_fails)
+        sl, _ = run(f"execute positioned -7000 64 -7000 run function agni:site_{n}")
+        del g.soft_fails[n_soft:]
+        kept = json.dumps(g.storage.get("agni:site", {}).get(n)) == was and g.scores.get(idk) == rec
+        far = g.player.pos
+        g.player.pos = player
+        sl2, _ = run("execute positioned %d %d %d run function agni:site_%s" % (site + (n,)))
+        g.player.pos = far
+        now = g.storage.get("agni:site", {}).get(n)
+        row(f"agni:site_{n}: a place that is not loaded is not recorded; the build's corner is",
+            any("could not be recorded" in x for x in sl) and kept and any("is at the position recorded" in x for x in sl2)
+            and now == {"x": site[0], "y": site[1], "z": site[2]} and g.scores.get(idk) == 0 and not g.soft_fails,
+            f"{' | '.join(sl)[:120]} || {' | '.join(sl2)}; site {now}, id {g.scores.get(idk)}")
+        # the id stays 0 (unknown) until the last run of this check, which must say so and pass
     if a.models:
         for phase, lag in ((1 - a.phase, not a.no_cmd_lag), (a.phase, a.no_cmd_lag), (1 - a.phase, a.no_cmd_lag)):
             g.phase, g.cmd_lag = phase, lag
@@ -377,7 +412,9 @@ def main():
     # the build repaired: PASS again (the test pauses the clock and waits for the ring to rest first)
     lines, ticks = run(f"function agni:test_{n}")
     first = next((x for x in lines if "first rise" in x), "")
-    row("repaired, the test passes again", verdict(lines) == f"agni test {n}: PASS {d['vectors']}/{d['vectors']}" and not g.soft_fails,
+    gray = any("no record of which build" in x for x in lines)
+    row("repaired, the test passes again" + ("; it says that the world has no build id" if bid is not None else ""),
+        verdict(lines) == f"agni test {n}: PASS {d['vectors']}/{d['vectors']}" and not g.soft_fails and (bid is None or gray),
         f"{verdict(lines)}; {first[len('agni test ' + n + ': '):]}")
     peak = memory.read() if memory else None
     failed = sum(not ok for _, ok, _ in rows)

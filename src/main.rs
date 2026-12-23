@@ -1100,18 +1100,20 @@ fn run_export_vanilla(netlist_path: &std::path::Path, out: &std::path::Path, set
     }
     let (size, nblocks, ncmp) = write_settled(&nl, &celllib, &placement, &routing, out, settle_ticks)?;
     lvs::signoff(&nl, &celllib, out)?;
-    // forceload: tiles of at most 16x16 chunks (vanilla's per-command limit
-    // is 256), relative to the paste point (schem min corner = ~ ~)
+    // forceload: rectangles of 240 blocks a side, relative to the paste point (schem min
+    // corner = ~ ~). Vanilla's per-command limit is 256 chunks, and 240 blocks are at most
+    // 16 chunks wherever the paste point lies in its chunk (256 blocks from a point that is
+    // not on a chunk border are 17, and the command fails)
     let mut f = String::from("# agni-pnr: force-load every chunk of the build. Run positioned at the paste
 # point (the schematic's minimum corner): execute positioned X Y Z run function <ns>:<this>
 ");
     // index of the last chunk column on each axis (paste corner = chunk-aligned or not, +1 margin)
     let (cx, cz) = (size.0 / 16 + 1, size.2 / 16 + 1);
     let mut n = 0;
-    for tz in (0..=cz).step_by(16) {
-        for tx in (0..=cx).step_by(16) {
+    for tz in (0..=cz).step_by(15) {
+        for tx in (0..=cx).step_by(15) {
             let (x1, z1) = (tx * 16, tz * 16);
-            let (x2, z2) = (((tx + 15).min(cx)) * 16 + 15, ((tz + 15).min(cz)) * 16 + 15);
+            let (x2, z2) = (((tx + 14).min(cx)) * 16 + 15, ((tz + 14).min(cz)) * 16 + 15);
             f += &format!("forceload add ~{} ~{} ~{} ~{}
 ", x1, z1, x2, z2);
             n += 1;

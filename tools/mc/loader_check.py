@@ -14,7 +14,13 @@ Checks, each from an empty world unless it says otherwise:
      tiles are missing; `agni:NAME_build_0` again once they are loaded: the closing message, the
      world equal to the schematic.
   4. --tests PACK: `agni:test_<design>` of that pack after check 1 prints PASS.
-The process stops itself past --mem-limit GB (python + world-serve).
+  5. a pack with `NAME_seam` (loader.py since the seam pass): the build's id and place are recorded
+     (score #id_<design>, storage agni:site); a seam block taken away comes back with
+     `agni:NAME_finish`; a tile's block taken away gives the red line and no closing message.
+The world is compared twice: at the closing message and --settle game ticks later (a block set
+late, as a torch the final pass puts back, leaves its neighbours a few ticks behind). --no-drops
+asks for a placing in which no block is ever without its support and the world is equal at the
+closing message. The process stops itself past --mem-limit GB (python + world-serve).
 """
 import argparse
 import json
@@ -24,6 +30,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcfn  # noqa: E402
+import schem2pack as sp  # noqa: E402
 import selftest_check_free as scf  # noqa: E402
 
 
@@ -40,8 +47,9 @@ def main():
     ap.add_argument("--tests", help="a tests-only pack for the build: its test must pass on the placed world")
     ap.add_argument("--supports-off", action="store_true", help="place tiles as they stand (no support model)")
     ap.add_argument("--settle", type=int, default=600, help="game ticks between the last command and the comparison")
-    ap.add_argument("--no-drops", action="store_true", help="also require that no block lost its support at any moment")
-    ap.add_argument("--only", type=int, action="append", help="run only these checks (1..4)")
+    ap.add_argument("--no-drops", action="store_true",
+                    help="also require that no block lost its support at any moment and that the world is equal at the closing message")
+    ap.add_argument("--only", type=int, action="append", help="run only these checks (1..5)")
     ap.add_argument("--mem-limit", type=float, default=0.6)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -52,7 +60,7 @@ def main():
     rows = []
     t00 = time.time()
     packs = [a.pack] + ([a.tests] if a.tests else [])
-    only = set(a.only or (1, 2, 3, 4))
+    only = set(a.only or (1, 2, 3, 4, 5))
 
     def row(name, ok, detail=""):
         rows.append((name, bool(ok), detail))
@@ -85,7 +93,10 @@ def main():
         return any(f"{design} placed" in x for x in lines)
 
     def state(g, t0):
-        g.run(a.settle)  # what the last commands changed has run out
+        n_now = scf.compare(world, site, a.schem)[3]
+        want, seen, diff, n_diff = None, None, [], 0
+        if n_now or not a.no_drops:
+            g.run(a.settle)  # what the last commands changed has run out
         want, seen, diff, n_diff = scf.compare(world, site, a.schem)
         kinds = {}
         for _, got, st in diff:
@@ -97,8 +108,9 @@ def main():
             got = world.req("get %s %s %s" % (x, y, z))
             if got.split("[")[0] != block.split("[")[0]:
                 extras.append(f"{block} at {x} {y} {z} is {got}")
-        ok = not n_diff and want == seen and not extras
-        text = (f"{len(g.tiles)} tiles, {want} blocks in the schematic, {n_diff} differ, {len(g.dropped)} lost for want of a support, "
+        ok = not n_diff and want == seen and not extras and not (a.no_drops and (n_now or g.dropped))
+        text = (f"{len(g.tiles)} tiles, {want} blocks in the schematic, {n_now} differ at the closing message"
+                + (f" and {n_diff} {a.settle} game ticks later" if n_now or not a.no_drops else "") + f", {len(g.dropped)} lost for want of a support, "
                 f"{len(g.forced)} chunks force-loaded, {len(g.soft_fails)} commands failed silently, longest chain {g.max_sequence}, {time.time() - t0:.0f} s"
                 + (f"; of the first {len(diff)}: {kinds}; first: {diff[0]}" if diff else "") + (f"; {extras}" if extras else "")
                 + (f"; first lost: {g.dropped[0][2]} at {g.dropped[0][1]}" if g.dropped else "")
@@ -113,8 +125,41 @@ def main():
         ok, text = state(g, t0)
         last = lines[-1] if lines else ""
         row(f"agni:{a.name} from an empty world: the closing message, the world equal to the schematic",
-            ok and placed(lines) and ticks is not None and not g.soft_fails and not (a.no_drops and g.dropped),
+            ok and placed(lines) and ticks is not None and not g.soft_fails,
             f"{ticks} game ticks; {text} | {last[:90]}")
+        fn = os.path.join(a.pack, "data", "agni", "function")
+        if 5 in only and os.path.isfile(os.path.join(fn, f"{a.name}_seam.mcfunction")):
+            sid = sp.schem_id(a.schem)
+            rec, where = g.scores.get((f"#id_{design}", "agni")), g.storage.get("agni:site", {}).get(design)
+            row("the build's id and place are recorded for the self-test", rec == sid and where == {"x": site[0], "y": site[1], "z": site[2]},
+                f"score #id_{design} = {rec} (the schematic's: {sid}), storage agni:site {design} = {where}")
+            # a seam block gone: the final pass puts it back
+            seam, _ = sp.seam_blocks(a.schem)
+            p0, st0 = seam[0][0], seam[0][1]
+            q = (site[0] + p0[0], site[1] + p0[1], site[2] + p0[2])
+            world.setblock(q, "minecraft:air")
+            g.run(40)
+            lines, ticks = run(g, f"function agni:{a.name}_finish")
+            g.run(a.settle)
+            back = world.req("get %d %d %d" % q)
+            n_diff = scf.compare(world, site, a.schem)[3]
+            row(f"a block on a tile seam taken away, then agni:{a.name}_finish", placed(lines) and back.split("[")[0] == st0.split("[")[0] and not n_diff,
+                f"{st0} at {q} is {back}; {n_diff} blocks differ from the schematic {a.settle} game ticks later")
+            # a tile's block gone: no closing message
+            m = None
+            for ln in open(os.path.join(fn, f"{a.name}_finish.mcfunction"), encoding="utf-8"):
+                if ln.startswith("execute if block "):
+                    m = ln.split()
+                    break
+            q = (int(m[3]), int(m[4]), int(m[5]))
+            was = world.req("get %d %d %d" % q)
+            world.put(q, "minecraft:air")
+            lines, ticks = run(g, f"function agni:{a.name}_finish")
+            red = [x for x in lines if "only " in x]
+            world.put(q, was)
+            again, _ = run(g, f"function agni:{a.name}_finish")
+            row(f"one tile's block taken away, then agni:{a.name}_finish: the red line and no closing message; put back: the closing message",
+                red and not placed(lines) and placed(again), " | ".join(x[:120] for x in lines) + " || " + again[-1][:40])
         if a.tests and 4 in only:
             n0 = len(g.chat)
             g.player.pos = (9000.5, 80.0, 9000.5)
@@ -135,7 +180,7 @@ def main():
                 g.load_delay_of = lambda cx, cz: 20 + (1480 * ((cx - cx0) * ncz + (cz - cz0))) // (ncx * ncz)
             lines, ticks = run(g, f"function agni:{a.name}")
             ok, text = state(g, t0)
-            row(f"agni:{a.name}, {label}", ok and placed(lines) and not g.soft_fails and not (a.no_drops and g.dropped), f"{ticks} game ticks; {text}")
+            row(f"agni:{a.name}, {label}", ok and placed(lines) and not g.soft_fails, f"{ticks} game ticks; {text}")
 
     # 3. chunks that are not there when the wait gives up
     if 3 in only:

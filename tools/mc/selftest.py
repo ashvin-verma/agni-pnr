@@ -120,8 +120,11 @@ class Design:
         self.entry = entry
         self.site = default_site
         stem = os.path.splitext(self.schem)[0]
-        self.ports = json.load(open(stem + ".ports.json"))
+        self.ports = json.load(open(stem + ".ports.json", encoding="utf-8"))
         self.size, blocks, _ = sp.read_schem(self.schem)
+        # what the build pack writes into the world when it has placed this schematic (loader.py's
+        # NAME_done, this pack's own placing): the test refuses a build made from another one
+        self.sid = sp.schem_id(self.schem)
         w, h, l = self.size
         self.block = lambda p: blocks[(p[1] * l + p[2]) * w + p[0]] if 0 <= p[0] < w and 0 <= p[1] < h and 0 <= p[2] < l else "minecraft:air"
         self.ins, self.outs, self.clock, self.vectors = parse_tv(entry["tv"])
@@ -313,15 +316,30 @@ def bits_text(d, names, values):
     return " ".join("%s=%s" % (b, "".join("x" if values[i] is None else str(values[i]) for i in idx)) for b, idx in groups(names))
 
 
-def site_cmds(n):
-    """Record the block position these run at as the lowest corner of design n."""
+MARKER = "@e[type=minecraft:marker,tag=agni_site,sort=nearest,limit=1]"
+
+
+def marker_cmds():
+    """A marker at the block these run at; #site is 1 if it can be read back. In a chunk that is
+    not loaded it cannot (a selector sees loaded chunks only), and nothing may be recorded then."""
     return [
-        f"data modify storage {NS}:site {n} set value {{x:0,y:0,z:0}}",
+        f"scoreboard players set #site {OBJ} 0",
         'execute align xyz run summon minecraft:marker ~ ~ ~ {Tags:["agni_site"]}',
-    ] + [
-        f"execute store result storage {NS}:site {n}.{ax} int 1 run data get entity @e[type=minecraft:marker,tag=agni_site,sort=nearest,limit=1] Pos[{i}]"
+        f"execute store success score #site {OBJ} run data get entity {MARKER} Pos[0]",
+    ]
+
+
+def site_cmds(n):
+    """Record the block position these run at as the lowest corner of design n; #site says
+    whether that worked (the earlier record stays if not)."""
+    ok = f"execute if score #site {OBJ} matches 1 "
+    return marker_cmds() + [ok + f"run data modify storage {NS}:site {n} set value {{x:0,y:0,z:0}}"] + [
+        ok + f"store result storage {NS}:site {n}.{ax} int 1 run data get entity {MARKER} Pos[{i}]"
         for i, ax in enumerate("xyz")
     ] + ["kill @e[type=minecraft:marker,tag=agni_site]"]
+
+
+NOT_LOADED = "this position is in a chunk that is not loaded, so it could not be recorded. Go there (or /forceload add the chunk) and run the command again."
 
 
 BUSY = say(("agni: a test or a placement is running. /function agni:test_stop stops it.", "red"))
@@ -338,36 +356,44 @@ def gen_design(d, fns, place):
     steps = [] if d.free else d.timeline()
     total = d.duration()
     secs = total / 20.0
+    full = place is not None   # a pack with the tiles has agni:all and agni:test_all; a pack of tests alone has not
 
     # --- where the build stands
     fns[f"site_{n}"] = [
-        f"# agni: the block position this runs at is the lowest corner of {n} (agni:{n} records it; by hand:",
+        f"# agni: the block position this runs at is the lowest corner of {n} ("
+        + (f"agni:{n} records it" if full else "the pack that places the build records it") + "; by hand:",
         f"# /execute positioned X Y Z run function {NS}:site_{n})",
-    ] + site_cmds(n) + [say((f"agni: {n} is at the position recorded", "gray"))]
+    ] + site_cmds(n) + [
+        f"execute if score #site {OBJ} matches 1 run " + say((f"agni: {n} is at the position recorded", "gray")),
+        f"execute if score #site {OBJ} matches 0 run " + say((f"agni: {n}: " + NOT_LOADED, "red")),
+        # a build whose place is given by hand: which build it is, is not known (0)
+        f"execute if score #site {OBJ} matches 1 run scoreboard players set #id_{n} {OBJ} 0",
+    ]
 
     # --- force-loading, shared by placing and testing. A rectangle spans at most 240 blocks, so it
     # covers at most 16 x 16 chunks wherever the build stands: /forceload takes 256 a command.
     rects = [(x0, z0, min(x0 + FORCE_SPAN, w) - 1, min(z0 + FORCE_SPAN, l) - 1)
              for x0 in range(0, w, FORCE_SPAN) for z0 in range(0, l, FORCE_SPAN)]
-    force = []
-    for i, (x0, z0, x1, z1) in enumerate(rects):
-        # was it forced before? Then it stays forced after
-        force.append(f"execute store success score #fl{i} {OBJ} run forceload query ~{x0} ~{z0}")
-        force.append(f"forceload add ~{x0} ~{z0} ~{x1} ~{z1}")
+    # every chunk of the footprint holds one of these columns (two of them where the build ends
+    # in the chunk of its last multiple of 16: asked twice, removed once, the second remove fails)
+    xs = sorted(set(list(range(0, w, 16)) + [w - 1]))
+    zs = sorted(set(list(range(0, l, 16)) + [l - 1]))
+    cols = [(x, z) for x in xs for z in zs]
+    # was a chunk forced before? Then it stays forced after: asked of every chunk, before any is
+    # added (a rectangle of this test is not a rectangle of whoever forced chunks here before)
+    force = [f"execute store success score #fc{i} {OBJ} run forceload query ~{x} ~{z}" for i, (x, z) in enumerate(cols)]
+    force += [f"forceload add ~{x0} ~{z0} ~{x1} ~{z1}" for x0, z0, x1, z1 in rects]
     latch = bool(d.free) and d.first_rise is not None
     if latch:
         # did this run add force-loading? Then a stop keeps it until the clock is at rest
         force += [f"scoreboard players set #fnew {OBJ} 0"] + [
-            f"execute if score #fl{i} {OBJ} matches 0 run scoreboard players set #fnew {OBJ} 1" for i in range(len(rects))]
+            f"execute if score #fc{i} {OBJ} matches 0 run scoreboard players set #fnew {OBJ} 1" for i in range(len(cols))]
     fns[f"{base}/force"] = force + [f"scoreboard players set #forced {OBJ} 1", f"scoreboard players set #warned {OBJ} 0"]
     fns[f"{base}/unforce"] = [
-        f"execute if score #forced {OBJ} matches 1 if score #fl{i} {OBJ} matches 0 run forceload remove ~{x0} ~{z0} ~{x1} ~{z1}"
-        for i, (x0, z0, x1, z1) in enumerate(rects)] + [f"scoreboard players set #forced {OBJ} 0"]
-    # every chunk of the footprint holds one of these columns
-    xs = sorted(set(list(range(0, w, 16)) + [w - 1]))
-    zs = sorted(set(list(range(0, l, 16)) + [l - 1]))
+        f"execute if score #forced {OBJ} matches 1 if score #fc{i} {OBJ} matches 0 run forceload remove ~{x} ~{z}"
+        for i, (x, z) in enumerate(cols)] + [f"scoreboard players set #forced {OBJ} 0"]
     fns[f"{base}/probe"] = [f"scoreboard players set #w {OBJ} 0"] + [
-        f"execute unless loaded ~{x} ~0 ~{z} run scoreboard players set #w {OBJ} 1" for x in xs for z in zs]
+        f"execute unless loaded ~{x} ~0 ~{z} run scoreboard players set #w {OBJ} 1" for x, z in cols]
     fns[f"{base}/waiting"] = [
         f"execute if score #warned {OBJ} matches 0 run " + say((f"agni {n}: waiting for its chunks to load", "gray")),
         f"scoreboard players set #warned {OBJ} 1",
@@ -388,7 +414,11 @@ def gen_design(d, fns, place):
             f"execute if score #busy {OBJ} matches 1 run " + BUSY,
             f"execute unless score #busy {OBJ} matches 1 positioned ~2 ~1 ~2 run function {fq}/pstart",
         ]
-        fns[f"{base}/pstart"] = site_cmds(n) + [f"scoreboard players set #pall {OBJ} 0", f"function {fq}/pbegin"]
+        fns[f"{base}/pstart"] = site_cmds(n) + [
+            f"scoreboard players set #pall {OBJ} 0",
+            f"execute if score #site {OBJ} matches 1 run function {fq}/pbegin",
+            f"execute if score #site {OBJ} matches 0 run " + say((f"agni: {n} is not placed: " + NOT_LOADED, "red")),
+        ]
         fns[f"{base}/pbegin"] = setup + [f'data modify storage {NS}:t s set value "pload"', f"function {NS}:zz/go"]
         fns[f"{base}/pload"] = [f"function {fq}/force", f'data modify storage {NS}:t s set value "pwait"', f"schedule function {NS}:zz/go 1t"]
         fns[f"{base}/pwait"] = [
@@ -397,6 +427,7 @@ def gen_design(d, fns, place):
             f"execute if score #w {OBJ} matches 0 run function {fq}/place",
         ]
         fns[f"{base}/place"] = place + [
+            f"scoreboard players set #id_{n} {OBJ} {d.sid}",
             f"function {fq}/unforce",
             say((f"agni: placed {n}. Flip the levers under the green labels, or /function agni:test_{n}", "yellow")),
             f"execute if score #pall {OBJ} matches 0 run scoreboard players set #busy {OBJ} 0",
@@ -414,19 +445,33 @@ def gen_design(d, fns, place):
     start1 = []
     if d.site:
         start1.append(f"execute unless data storage {NS}:site {n} run data modify storage {NS}:site {n} set value {{x:{d.site[0]},y:{d.site[1]},z:{d.site[2]}}}")
+    # The build pack wrote the id of the schematic it placed (score #id_<design>): another id is
+    # another build, whatever stands at the pads. No id, or 0: an older build pack, or a place
+    # given by hand.
+    known = f"score #id_{n} {OBJ} matches 1.."
     start1 += [
         f"scoreboard players set #res {OBJ} 0",
         f"scoreboard players set #r_{n} {OBJ} 0",
-        f"execute unless data storage {NS}:site {n} run function {fq}/nosite",
-        f"execute if data storage {NS}:site {n} run function {fq}/begin",
+        f"scoreboard players set #idbad {OBJ} 0",
+        f"execute if {known} unless score #id_{n} {OBJ} matches {d.sid} run scoreboard players set #idbad {OBJ} 1",
+        f"execute if score #idbad {OBJ} matches 1 run function {fq}/badid",
+        f"execute if score #idbad {OBJ} matches 0 unless data storage {NS}:site {n} run function {fq}/nosite",
+        f"execute if score #idbad {OBJ} matches 0 if data storage {NS}:site {n} unless {known} run "
+        + say((f"agni test {n}: this world has no record of which build stands here (an older build pack, or a position given by hand). "
+               f"The test is for build {d.sid}; it can only check that the pads are where that build has them.", "gray")),
+        f"execute if score #idbad {OBJ} matches 0 if data storage {NS}:site {n} run function {fq}/begin",
     ]
     fns[f"{base}/start1"] = start1
+    fns[f"{base}/badid"] = [
+        say((f"agni test {n}: FAIL, the build in this world is not the one this test was made for: the world has build ", "red"),
+            ("score", f"#id_{n}", "red"), (f", the test is for build {d.sid}. Install the test pack made from the same schematic as the build pack.", "red")),
+        f"scoreboard players set #r_{n} {OBJ} 4",
+    ] + ([f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t"] if full else [])
     fns[f"{base}/nosite"] = [
         say((f"agni test {n}: not placed in this world. " + (f"/function agni:{n} places it; for" if place is not None else "For")
              + f" a build that stands already: /execute positioned X Y Z run function agni:site_{n} (its lowest corner).", "yellow")),
         f"scoreboard players set #r_{n} {OBJ} 3",
-        f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t",
-    ]
+    ] + ([f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t"] if full else [])
     how = (f"clock {d.period} rt, high {d.high} rt, inputs {d.lead} rt before the edge" if d.clock
            else f"on its own clock of {d.period} rt, at most {d.max_cycles} cycles" if d.free else f"{d.step} rt per vector")
     what = "display values" if d.free else "vectors"
@@ -586,9 +631,10 @@ def gen_design(d, fns, place):
         f"scoreboard players operation #r_{n} {OBJ} = #res {OBJ}",
         f"scoreboard players operation #p_{n} {OBJ} = #pass {OBJ}",
         f"scoreboard players set #saved {OBJ} 0",
-        f"execute if score #all {OBJ} matches 0 run scoreboard players set #busy {OBJ} 0",
-        f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t",
-    ]
+    ] + ([f"execute if score #all {OBJ} matches 0 run scoreboard players set #busy {OBJ} 0",
+          f"execute if score #all {OBJ} matches 1 run schedule function {NS}:zz/all_next 1t"] if full
+         # a pack of tests alone has no test_all: nothing follows a test
+         else [f"scoreboard players set #busy {OBJ} 0"])
     fns[f"{base}/abort"] = [
         f"execute if score #saved {OBJ} matches 1 run function {fq}/restore",
         f"function {fq}/unforce",
@@ -622,7 +668,7 @@ def gen_design(d, fns, place):
     read_slack = d.period - d.lead - int(d.entry["clk2out"]) if d.clock and d.entry.get("clk2out") is not None else None
     return {"name": n, "vectors": nv, "game_ticks": total, "clocked": bool(d.clock), "free_run": bool(d.free), "period": d.period,
             "high": getattr(d, "high", None), "in_lead": getattr(d, "lead", None), "step": getattr(d, "step", None),
-            "slack": d.slack, "read_slack": read_slack, "size": list(d.size), "forceload": len(rects), "wait_columns": len(xs) * len(zs),
+            "slack": d.slack, "read_slack": read_slack, "size": list(d.size), "forceload": len(rects), "wait_columns": len(xs) * len(zs), "build_id": d.sid,
             "free": None if not d.free else {"run": d.free["run"], "reset": d.free["reset"], "release": d.release, "high": d.high,
                                              "clk_wire": list(d.clk_wire), "max_cycles": d.max_cycles,
                                              "first_rise": d.first_rise, "rest_wait": d.rest_wait, "seek_max": d.seek_max,
@@ -765,10 +811,12 @@ def gen_common(designs, fns, offsets):
     fns["zz/go"] = [f"function {NS}:zz/go1 with storage {NS}:t"]
     fns["zz/go1"] = [f"$execute positioned $(x).0 $(y) $(z).0 run function {NS}:zz/$(d)/$(s)"]
     fns["zz/stop1"] = [f"$execute positioned $(x).0 $(y) $(z).0 run function {NS}:zz/$(d)/abort"]
+    # zz/init, go, go1, stop1, stop_run and test_stop are the same text in every pack this
+    # generator writes, so two packs in one world (the designs, and the tests of a large build)
+    # do not differ on a name they share. A run-all that was stopped ends at its own guard
+    # (zz/all_next and zz/pall_next look at #all and #pall), not at a `schedule clear` here.
     fns["zz/stop_run"] = [
         f"schedule clear {NS}:zz/go",
-        f"schedule clear {NS}:zz/all_next",
-        f"schedule clear {NS}:zz/pall_next",
         f"execute if score #saved {OBJ} matches 0 if score #forced {OBJ} matches 0 run " + say(("agni: stopped", "yellow")),
         f"execute unless score #saved {OBJ} matches 0 run function {NS}:zz/stop1 with storage {NS}:t",
         f"execute if score #saved {OBJ} matches 0 unless score #forced {OBJ} matches 0 run function {NS}:zz/stop1 with storage {NS}:t",
@@ -779,12 +827,13 @@ def gen_common(designs, fns, offsets):
         f"execute if score #busy {OBJ} matches 1 run function {NS}:zz/stop_run",
         f"execute unless score #busy {OBJ} matches 1 run " + say(("agni: nothing is running", "yellow")),
         # a stopped latch clock may still be coming to rest (its design's `rest`): busy until then
-        (f"execute unless score #rest {OBJ} matches 1 run scoreboard players set #busy {OBJ} 0"
-         if any(d.free and d.first_rise is not None for d in designs) else f"scoreboard players set #busy {OBJ} 0"),
+        f"execute unless score #rest {OBJ} matches 1 run scoreboard players set #busy {OBJ} 0",
         f"scoreboard players set #all {OBJ} 0",
         f"scoreboard players set #pall {OBJ} 0",
         f"scoreboard players set #saved {OBJ} 0",
     ]
+    if offsets is None:
+        return   # a pack of tests alone: test_<design>, site_<design> and test_stop, nothing by another name
     fns["test_all"] = [
         "# agni: test every design of the pack in turn",
         f"function {NS}:zz/init",
@@ -805,7 +854,8 @@ def gen_common(designs, fns, offsets):
     nxt = [f"scoreboard players add #ai {OBJ} 1", f"scoreboard players operation #aj {OBJ} = #ai {OBJ}"]
     nxt += [f"execute if score #aj {OBJ} matches {i + 1} run function {NS}:zz/{n}/start1" for i, n in enumerate(names)]
     nxt += [f"execute if score #aj {OBJ} matches {len(names) + 1} run function {NS}:zz/all_done"]
-    fns["zz/all_next"] = nxt
+    fns["zz/all_next"] = [f"execute if score #all {OBJ} matches 1 run function {NS}:zz/all_next1"]   # not after a stop
+    fns["zz/all_next1"] = nxt
     done = [f"scoreboard players set #np {OBJ} 0", f"scoreboard players set #nf {OBJ} 0", f"scoreboard players set #ns {OBJ} 0"]
     for d in designs:
         n, nv = d.name, d.nv
@@ -832,8 +882,6 @@ def gen_common(designs, fns, offsets):
     ]
     fns["zz/all_done"] = done
 
-    if offsets is None:
-        return
     # agni:all: the place of every design follows from the player's block; then one design at a time
     fns["all"] = [
         "# agni-pnr: every design, in rows starting at ~2 ~1 ~2",
@@ -841,9 +889,14 @@ def gen_common(designs, fns, offsets):
         f"execute if score #busy {OBJ} matches 1 run " + BUSY,
         f"execute unless score #busy {OBJ} matches 1 run function {NS}:zz/pall_start",
     ]
-    ps = ['execute align xyz run summon minecraft:marker ~ ~ ~ {Tags:["agni_site"]}'] + [
-        f"execute store result score #p{ax} {OBJ} run data get entity @e[type=minecraft:marker,tag=agni_site,sort=nearest,limit=1] Pos[{i}]"
-        for i, ax in enumerate("xyz")] + ["kill @e[type=minecraft:marker,tag=agni_site]"]
+    fns["zz/pall_start"] = marker_cmds() + [
+        f"execute if score #site {OBJ} matches 1 store result score #p{ax} {OBJ} run data get entity {MARKER} Pos[{i}]"
+        for i, ax in enumerate("xyz")] + [
+        "kill @e[type=minecraft:marker,tag=agni_site]",
+        f"execute if score #site {OBJ} matches 1 run function {NS}:zz/pall_start1",
+        f"execute if score #site {OBJ} matches 0 run " + say(("agni: nothing is placed: " + NOT_LOADED, "red")),
+    ]
+    ps = []
     for n in names:
         ps.append(f"data modify storage {NS}:site {n} set value {{x:0,y:0,z:0}}")
         for ax, off in zip("xyz", offsets[n]):
@@ -857,11 +910,12 @@ def gen_common(designs, fns, offsets):
         say((f"agni: placing {len(names)} designs ({', '.join(names)})", "aqua")),
         f"function {NS}:zz/pall_next",
     ]
-    fns["zz/pall_start"] = ps
+    fns["zz/pall_start1"] = ps
     nxt = [f"scoreboard players add #ai {OBJ} 1", f"scoreboard players operation #aj {OBJ} = #ai {OBJ}"]
     nxt += [f"execute if score #aj {OBJ} matches {i + 1} run function {NS}:zz/{n}/pbegin" for i, n in enumerate(names)]
     nxt += [f"execute if score #aj {OBJ} matches {len(names) + 1} run function {NS}:zz/pall_done"]
-    fns["zz/pall_next"] = nxt
+    fns["zz/pall_next"] = [f"execute if score #pall {OBJ} matches 1 run function {NS}:zz/pall_next1"]   # not after a stop
+    fns["zz/pall_next1"] = nxt
     fns["zz/pall_done"] = [
         say(("agni: placed every design. Green labels = input levers, aqua = clock, gold = outputs. /function agni:test_all tests them.", "yellow")),
         f"scoreboard players set #busy {OBJ} 0",
@@ -890,14 +944,14 @@ def main():
     else:
         sys.exit("give --jar or --version-json")
     fmt, data_version = v["pack_version"]["data_major"], v["world_version"]
-    man = json.load(open(a.manifest))
+    man = json.load(open(a.manifest, encoding="utf-8"))
     sites = man.get("sites", {})
     designs = [Design(e, sites.get(e["name"])) for e in man["designs"]]
 
     os.makedirs(a.out, exist_ok=True)
     what = "self-test of agni-pnr builds" if a.tests_only else "agni-pnr redstone designs and their self-test"
-    json.dump({"pack": {"description": f"{what} ({v['id']})", "min_format": fmt, "max_format": fmt}},
-              open(os.path.join(a.out, "pack.mcmeta"), "w"), indent=2)
+    with open(os.path.join(a.out, "pack.mcmeta"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"pack": {"description": f"{what} ({v['id']})", "min_format": fmt, "max_format": fmt}}, f, indent=2)
     fns, report = {}, []
     offsets = None if a.tests_only else {}
     x, z, row_depth = 2, 2, 0
@@ -906,6 +960,9 @@ def main():
         if not a.tests_only:
             size, tiles, ports, labels = sp.write_design(a.out, d.name, d.schem, data_version)
             place = sp.place_cmds(d.name, size, tiles, ports, 0, 0, 0, labels)
+            # after the last tile: the blocks whose support came with a later tile (schem2pack.seam_blocks)
+            tl = [c for c in place if c.startswith("place template ")]
+            place = tl + sp.seam_cmds(d.schem, tiles, 0, 0, 0) + [c for c in place if not c.startswith("place template ")]
             if x > 2 and x + size[0] > a.row_width:
                 x, z, row_depth = 2, z + row_depth + 20, 0
             offsets[d.name] = (x, 1, z)
@@ -930,10 +987,6 @@ def main():
             f'tellraw @s {{"text":"agni: /function agni:<design> places one design next to you ({names}); /function agni:all places them all; '
             f'/function agni:test_<design> and /function agni:test_all test them in the game; /function agni:test_stop stops a test; '
             f'/function agni:clear_labels removes the labels.","color":"yellow"}}']
-    else:
-        fns["test_help"] = [
-            f'tellraw @s {{"text":"agni: /function agni:test_<design> ({names}), /function agni:test_all, /function agni:test_stop. '
-            f'A build the test cannot find: /execute positioned X Y Z run function agni:site_<design> (its lowest corner).","color":"yellow"}}']
     fn_dir = os.path.join(a.out, "data", NS, "function")
     n_lines = 0
     for name, lines in fns.items():
@@ -942,8 +995,15 @@ def main():
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
         n_lines += len(lines)
-    json.dump({"pack_format": fmt, "data_version": data_version, "tests_only": a.tests_only, "offsets": offsets, "designs": report},
-              open(os.path.join(a.out, "agni_selftest.json"), "w"), indent=1)
+    # a pack written over an older one: no function of the older generator may stay behind
+    keep = {os.path.normpath(os.path.join(fn_dir, name + ".mcfunction")) for name in fns}
+    for cur, _, files in os.walk(fn_dir):
+        for f in files:
+            q = os.path.normpath(os.path.join(cur, f))
+            if f.endswith(".mcfunction") and q not in keep and (a.tests_only or os.sep + "zz" + os.sep in q or f.startswith("test_") or f.startswith("site_")):
+                os.remove(q)
+    with open(os.path.join(a.out, "agni_selftest.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"pack_format": fmt, "data_version": data_version, "tests_only": a.tests_only, "offsets": offsets, "designs": report}, f, indent=1)
     print(f"{len(fns)} functions, {n_lines} lines, pack format {fmt}: {a.out}")
 
 
