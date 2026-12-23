@@ -405,7 +405,9 @@ from D]. A gate that launches one group only would bring that to about 0.02 G, l
 today's ROM; inside the 3-column group pitch that gate is an open layout problem (a subtract
 gate needs a full-strength level at its side, and a ladder gives a decaying one).
 
-T2 is not built and was not modelled. What it reuses is proven here: the cell, the planes,
+**Built since as section 12, in a simpler arrangement** (a word stays one slot of all groups; what
+follows is the paper design). When this was written T2 was not built and not modelled. What it
+reuses is proven here: the cell, the planes,
 the ladders, the plane gate, the latch and its window. What is new: the group select on the
 roof, the exit line, the 64-latch capture row and the merge of a lane's stacks. Layout notes
 from the paper design, for whoever builds it [E]:
@@ -548,6 +550,9 @@ As boxes of 1024 x 64 macros (198 x 273 footprint, 12 levels):
 
 ## 9. Options and recommendation
 
+*(As written before the decision. C was chosen, with 32-bit words, an output register and a read
+enable; section 12 has what came of it.)*
+
 This is a real trade-off, so the work stops here with options. The cell meets the target; how
 to organise it for the weight stream is a choice between flow work and redstone work.
 
@@ -592,6 +597,12 @@ or 32 bits (16 lanes, access about half a clock).
 cargo test --profile fast -- wave_ dense_ --nocapture
 # the 64 kbit macro, every word, and the 256 x 64 shape
 cargo test --profile fast -- wave_rom_ --ignored --nocapture
+# the tape bank: small shapes, tier, floor sweep, the shape table; then the full banks
+cargo test --profile fast -- bank_ --nocapture
+cargo test --profile fast -- bank_default bank_latency1 --ignored --nocapture
+# the routed tape designs (RTL, vectors and netlist first: examples/tape/run.sh tapesum | tape32)
+agni-pnr flow --config farm/designs/tapesum.yaml --set macros.cache=DIR
+agni-pnr flow --config farm/designs/tape32.yaml --set macros.cache=DIR [--set macros.tape_out=early]
 ```
 
 A design opts in with `macros.rom_wave: 4` (1, 2 or 4 planes) in its `design.yaml`; unset, every
