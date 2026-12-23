@@ -211,6 +211,11 @@ section!(Macros {
     /// ROM words per row (log2) for every ROM, clamped to the shape; 0 = the
     /// 1-D layout; auto = the lowest estimated access (`rom::pick_mux`). AGNI_ROM_MUX
     rom_mux: Option<i32> = None,
+    /// wave ROM (docs/dense_rom.md): every ROM it fits (up to 64 bits wide, 4 or more
+    /// words per plane) is built as a wave ROM with this many planes (1, 2 or 4): 6
+    /// blocks³ per bit in the array instead of 48, access 3 rt per word of a plane.
+    /// unset = the classic ROM
+    rom_wave: Option<i32> = None,
     /// stacked layers (3 or more): macros whose bodies go inside the stack instead of under
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)

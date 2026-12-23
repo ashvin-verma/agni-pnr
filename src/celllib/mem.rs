@@ -196,7 +196,8 @@ impl Builder {
         for p in need {
             match self.get(p) {
                 None => self.solid(p.x, p.y, p.z),
-                Some(s) if is_solid(s) => {}
+                // dust may also rest on glass (the one-way ladders of `wave.rs`)
+                Some(s) if is_solid(s) || s == "minecraft:glass" => {}
                 Some(s) => panic!("mem builder: support cell {:?} holds {}", p, s),
             }
         }

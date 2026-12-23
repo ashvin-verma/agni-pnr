@@ -6,11 +6,14 @@ mod complex;
 pub mod comparator;
 pub mod mem;
 pub mod rom;
+pub mod wave;
 pub mod macro_sta;
 #[cfg(test)]
 mod mem_tests;
 #[cfg(test)]
 mod rom_tests;
+#[cfg(test)]
+mod wave_tests;
 #[cfg(test)]
 mod primitives_tests;
 
@@ -192,9 +195,24 @@ impl CellLibrary {
         let tier = rom::ROM_TIER_D;
         let words = 1usize << abits;
         let data = rom::contents_from_init(init, words, bits as usize);
-        let mux = rom::pick_mux(abits, bits);
-        let timing = rom::timing(abits, bits, tier, mux).unwrap_or_else(|e| panic!("{}: ROM timing failed: {:#}", t, e));
-        let (mut def, meta) = rom::rom(&rom::RomSpec { abits, bits, tier, mux }, &data);
+        // opt-in dense body (`macros.rom_wave`, docs/dense_rom.md); the pins
+        // and the read protocol are the classic ROM's
+        let wave_planes = crate::config::get().macros.rom_wave.filter(|&p| wave::fits(abits, bits, p));
+        let mux = if wave_planes.is_some() { 0 } else { rom::pick_mux(abits, bits) };
+        let (timing, mut def, meta) = match wave_planes {
+            Some(planes) => {
+                let spec = wave::WaveSpec { abits, bits, planes, tier };
+                let timing = wave::timing(&spec, &data).unwrap_or_else(|e| panic!("{}: wave ROM proof failed: {:#}", t, e));
+                let (def, meta, _) = wave::rom(&spec, &data);
+                log::info!("macro {}: wave ROM body, {} planes", t, planes);
+                (timing, def, meta)
+            }
+            None => {
+                let timing = rom::timing(abits, bits, tier, mux).unwrap_or_else(|e| panic!("{}: ROM timing failed: {:#}", t, e));
+                let (def, meta) = rom::rom(&rom::RomSpec { abits, bits, tier, mux }, &data);
+                (timing, def, meta)
+            }
+        };
         def.name = t.to_string();
         def.delay_ticks = timing.access as u32;
         for port in def.ports.iter_mut() {

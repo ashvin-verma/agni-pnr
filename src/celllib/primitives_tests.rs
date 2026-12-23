@@ -1282,3 +1282,7 @@ fn prim_piston_push() {
     r.set(0, true);
     assert_eq!(r.trace((4, 0, 1), 3), lamp, "redpiler piston push");
 }
+
+// Cell prototypes of the dense weight store study (docs/dense_rom.md).
+#[path = "dense_tests.rs"]
+mod dense_tests;
