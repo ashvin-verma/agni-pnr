@@ -559,85 +559,123 @@ fn abacus_legalize(
     // to the nearest free slot. With one macro this is the old rule exactly.
     // Macros inside the stack (layer >= 1) are a second plane: only macros of
     // the same plane have to stay apart (`macro_layers`).
+    //
+    // Where the macros of a plane overlap at their targets there are two
+    // rules (`place.macro_legal`). The slot search (`macro_pack::slots`):
+    // the largest macro first, a macro that meets an earlier one moves to the
+    // nearest free slot; the first macros then decide where the room is and a
+    // later one can find none in a die that holds them all. The packing
+    // (`macro_pack::Plane::pack`): every macro gives way a little, under the
+    // arrangement the placer left. Unset: the packing in the stack, and on one
+    // layer the slot search with the packing where it finds no room (routes
+    // made before the packing existed stay as they are).
     let mut blocked: Vec<Vec<(i32, i32)>> = vec![Vec::new(); nrows * tiers];
-    let mut placed: Vec<(i32, i32, i32, i32, bool)> = Vec::new();
     let mut by_size: Vec<usize> = (0..macros.len()).collect();
     by_size.sort_by_key(|&mi| {
         let c = state.cells[macros[mi]];
         (std::cmp::Reverse(i64::from(c.width) * i64::from(c.depth)), mi)
     });
+    let rule = crate::config::get().place.macro_legal;
+    let pack_first = match rule {
+        Some(crate::config::MacroLegal::Pack) => true,
+        Some(crate::config::MacroLegal::Slots) => false,
+        None => tiers > 1,
+    };
+    let mut at: Vec<(i32, i32)> = vec![(0, 0); macros.len()];
+    let mut near: Vec<(i32, i32)> = vec![(0, 0); macros.len()];
+    for inside in [false, true] {
+        // the plane's macros, the largest first (the slot search's order)
+        let members: Vec<usize> = by_size.iter().copied().filter(|&mi| (state.tier[macros[mi]] >= 1) == inside).collect();
+        let mut items: Vec<macro_pack::Item> = Vec::with_capacity(members.len());
+        for &mi in &members {
+            let m = macros[mi];
+            let c = state.cells[m];
+            let (tx, tz) = target[m];
+            let x_hi = (state.max_x - c.width - sx).max(sx);
+            let mx = (tx.round() as i32).clamp(sx, x_hi);
+            let layer = usize::from(state.tier[m]);
+            // the row starts the macro may take, north to south, and the one
+            // nearest its target
+            let (row_zs, mz): (Vec<i32>, i32) = if uniform {
+                let max_r = ((state.max_z - c.depth - sz) / pitch).max(1);
+                let mr = ((tz / f64::from(pitch)).round() as i32).clamp(1, max_r);
+                ((1..=max_r).map(|r| r * pitch).collect(), mr * pitch)
+            } else {
+                let v: Vec<i32> =
+                    plans[layer].z.iter().skip(1).copied().filter(|&z| z + c.depth + sz <= state.max_z).collect();
+                let near = v
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| (f64::from(*a) - tz).abs().partial_cmp(&(f64::from(*b) - tz).abs()).unwrap());
+                let Some(near) = near else {
+                    return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
+                };
+                (v, near)
+            };
+            if mz + c.depth > state.max_z || mx + c.width > state.max_x {
+                return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
+            }
+            near[mi] = (mx, mz);
+            let zs = row_zs.into_iter().filter(|&z| z + c.depth <= state.max_z).collect();
+            items.push(macro_pack::Item { w: c.width, d: c.depth, tx, tz, near: (mx, mz), xlo: sx, xhi: x_hi, zs });
+        }
+        if members.is_empty() {
+            continue;
+        }
+        let mut plane = macro_pack::Plane::new(items, sx, sz);
+        let no_room = |i: usize| {
+            let c = state.cells[macros[members[i]]];
+            AreaTooSmall(format!(
+                "no room for macro {} ({}x{}) beside the other macros in the {}x{} die",
+                macros[members[i]], c.width, c.depth, state.max_x, state.max_z
+            ))
+        };
+        let which = if inside { "inside" } else { "under" };
+        let packed = |plane: &mut macro_pack::Plane| {
+            let (got, how) = plane.pack()?;
+            if how != "at the targets" {
+                let d: Vec<i32> =
+                    (0..got.len()).map(|i| (got[i].0 - near[members[i]].0).abs() + (got[i].1 - near[members[i]].1).abs()).collect();
+                log::info!(
+                    "placement-init: macro packing, {} macros {} the stack: {}; {} moved, {} blocks in all, {} at most",
+                    got.len(), which, how, d.iter().filter(|&&v| v > 0).count(), d.iter().sum::<i32>(), d.iter().max().unwrap()
+                );
+            }
+            Some(got)
+        };
+        let got = match (pack_first, macro_pack::slots(&plane)) {
+            (false, Ok(got)) => got,
+            (false, Err(i)) if rule.is_some() => return Err(no_room(i).into()),
+            (_, sl) => match packed(&mut plane) {
+                Some(got) => {
+                    if let (false, Err(i)) = (pack_first, &sl) {
+                        let c = state.cells[macros[members[*i]]];
+                        log::info!(
+                            "placement-init: the slot search found no room for macro {} ({}x{}); the macros {} the stack are packed instead",
+                            macros[members[*i]], c.width, c.depth, which
+                        );
+                    }
+                    got
+                }
+                None => return Err(no_room(sl.err().unwrap_or(0)).into()),
+            },
+        };
+        for (i, &mi) in members.iter().enumerate() {
+            at[mi] = got[i];
+        }
+    }
     for mi in by_size {
         let m = macros[mi];
         let c = state.cells[m];
-        let (tx, tz) = target[m];
-        let x_hi = (state.max_x - c.width - sx).max(sx);
-        let mx = (tx.round() as i32).clamp(sx, x_hi);
         let layer = usize::from(state.tier[m]);
-        // the row starts the macro may take, north to south, and the one
-        // nearest its target
-        let (row_zs, mz): (Vec<i32>, i32) = if uniform {
-            let max_r = ((state.max_z - c.depth - sz) / pitch).max(1);
-            let mr = ((tz / f64::from(pitch)).round() as i32).clamp(1, max_r);
-            ((1..=max_r).map(|r| r * pitch).collect(), mr * pitch)
-        } else {
-            let v: Vec<i32> =
-                plans[layer].z.iter().skip(1).copied().filter(|&z| z + c.depth + sz <= state.max_z).collect();
-            let near = v
-                .iter()
-                .copied()
-                .min_by(|a, b| (f64::from(*a) - tz).abs().partial_cmp(&(f64::from(*b) - tz).abs()).unwrap());
-            let Some(near) = near else {
-                return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
-            };
-            (v, near)
-        };
-        if mz + c.depth > state.max_z || mx + c.width > state.max_x {
-            return Err(AreaTooSmall(format!("macro {} ({}x{}) does not fit the {}x{} die", m, c.width, c.depth, state.max_x, state.max_z)).into());
-        }
         let inside = layer >= 1;
-        let clear = |x: i32, z: i32| {
-            placed.iter().all(|&(ox, oz, ow, od, oin)| {
-                oin != inside || !(x < ox + ow + sx && ox < x + c.width + sx && z < oz + od + sz && oz < z + c.depth + sz)
-            })
-        };
-        let (mx, mz) = if clear(mx, mz) {
-            (mx, mz)
-        } else {
-            // nearest free slot: x at the target, abutting an earlier macro
-            // on either side, or at a die edge; any row
-            let mut xs = vec![mx, sx, x_hi];
-            for &(ox, _, ow, _, oin) in &placed {
-                if oin == inside {
-                    xs.push(ox - c.width - sx);
-                    xs.push(ox + ow + sx);
-                }
-            }
-            xs.retain(|&x| (sx..=x_hi).contains(&x));
-            xs.sort_unstable();
-            xs.dedup();
-            let mut best: Option<(f64, i32, i32)> = None;
-            for &z in &row_zs {
-                if z + c.depth > state.max_z {
-                    break;
-                }
-                for &x in xs.iter().filter(|&&x| clear(x, z)) {
-                    let cost = (f64::from(x) - tx).powi(2) + (f64::from(z) - tz).powi(2);
-                    if best.map_or(true, |(bc, _, _)| cost < bc) {
-                        best = Some((cost, x, z));
-                    }
-                }
-            }
-            let Some((_, x, z)) = best else {
-                return Err(AreaTooSmall(format!(
-                    "no room for macro {} ({}x{}) beside the other macros in the {}x{} die",
-                    m, c.width, c.depth, state.max_x, state.max_z
-                ))
-                .into());
-            };
-            log::info!("placement-init: macro {} moved from ({}, {}) to ({}, {}), clear of the other macros", m, mx, mz, x, z);
-            (x, z)
-        };
-        placed.push((mx, mz, c.width, c.depth, inside));
+        let (mx, mz) = at[mi];
+        if at[mi] != near[mi] {
+            log::info!(
+                "placement-init: macro {} moved from ({}, {}) to ({}, {}), clear of the other macros",
+                m, near[mi].0, near[mi].1, mx, mz
+            );
+        }
         state.positions[m] = (mx, mz);
         let whole = [[0, 0, c.width - 1, c.depth - 1]];
         let mut close = |rects: &[[i32; 4]], t: usize| {

@@ -354,15 +354,18 @@ def main():
                     help="--wall-w: a connection counts as inside a footprint until it reaches this far out of it")
     ap.add_argument("--wall-start-it", type=int, default=100,
                     help="--wall-w: first iteration with the term (the first placement STA is at 100)")
-    ap.add_argument("--macro-place", choices=["sa", "push"], default="push",
+    ap.add_argument("--macro-place", choices=["sa", "push", "pack"], default="push",
                     help="two or more tier macros: 'push' (default) = push overlapping footprints apart "
                          "(the Rust legalizer moves macros that still meet); 'sa' (opt-in) = once placement "
                          "converges, legalize the macros (abacus_legalize's rules), refine them by annealing "
                          "over HPWL + timing, pin them and keep placing the standard cells "
                          "(tools/gpl/macro.py). Opt-in until the cost has a skew term from routed clock "
-                         "arrival (docs/macro_placement.md)")
+                         "arrival (docs/macro_placement.md); 'pack' = once placement converges, the macros of "
+                         "each plane (under / inside the stack) give way a little under the arrangement gpl "
+                         "left until they are legal (tools/gpl/pack.py), are pinned there, and the standard "
+                         "cells keep being placed (docs/routing_3d.md 5.9)")
     ap.add_argument("--macro-refine-it", type=int, default=300,
-                    help="--macro-place sa: standard-cell iterations after the macros are pinned")
+                    help="--macro-place sa / pack: standard-cell iterations after the macros are pinned")
     ap.add_argument("--macro-sa-moves", type=int, default=0, help="macro SA moves (0 = 800 per macro, >= 4000)")
     ap.add_argument("--macro-sa-secs", type=float, default=90.0, help="macro SA time budget")
     ap.add_argument("--macro-hold-w", type=float, default=0.0,
@@ -450,8 +453,8 @@ def main():
     # them all independently. K = 1 is the single placement, operation for operation.
     K = max(1, a.starts)
     keep_best = K > 1 or a.restarts > 0
-    if keep_best and a.macro_place == "sa":
-        ap.error("--macro-place sa places one placement: not with --starts or --restarts")
+    if keep_best and a.macro_place != "push":
+        ap.error(f"--macro-place {a.macro_place} places one placement: not with --starts or --restarts")
     W, Z = float(P["area"]["x"]), float(P["area"]["z"])
     sx, sz = float(P["spacing"]["x"]), float(P["spacing"]["z"])
     pitch = float(P["row_pitch"])
@@ -826,7 +829,7 @@ def main():
             return any_moved
     # macro legalization + refinement (tools/gpl/macro.py): only with two or
     # more macros, all on the tier (edge macros keep their edge snap)
-    mp_on = a.macro_place == "sa" and len(all_mac) >= 2 and all(i in tier_keep for i in all_mac)
+    mp_on = a.macro_place != "push" and len(all_mac) >= 2 and all(i in tier_keep for i in all_mac)
     mp_fix = None  # pinned macro centres once placed
     mp_end = None  # last iteration once the macros are pinned
 
@@ -834,13 +837,22 @@ def main():
         with torch.no_grad():
             px, pz = pins_xy(pos)
             org = (pos[all_mac] - half[all_mac]).cpu().double().numpy()
-        mp = MacroPlacer(P, all_mac, W, Z, sx, sz, pitch, log=lambda m: print(m, flush=True))
-        leg = mp.legalize(org[:, 0], org[:, 1])
+        mp = MacroPlacer(P, all_mac, W, Z, sx, sz, pitch, log=lambda m: print(m, flush=True), plane=plane)
+        # pack: the macros give way a little under gpl's arrangement, plane by plane, and are
+        # pinned there; sa: the slots (one plane) or the packing, then the anneal
+        leg = mp.legalize(org[:, 0], org[:, 1]) if a.macro_place == "sa" and len(set(plane)) == 1 else None
+        if leg is None:
+            leg = mp.pack(org[:, 0], org[:, 1])
         if leg is None:
             print(f"[gpl] it {it}: macro legalization found no slot; macros left to the Rust legalizer", flush=True)
             return None
         X, R = leg
         disp = np.abs(X - org[:, 0]) + np.abs(R * pitch - org[:, 1])
+        if a.macro_place == "pack":
+            print(f"[gpl] it {it}: {len(all_mac)} macros packed (mean displacement {disp.mean():.0f}, max "
+                  f"{disp.max():.0f}); pinned", flush=True)
+            cen = np.stack([X + mp.w / 2.0, R * pitch + mp.d / 2.0], 1)
+            return torch.tensor(cen, dtype=pos.dtype, device=pos.device)
         arcs = None
         if timing is not None:
             run_sta(True)
