@@ -121,6 +121,8 @@ python tools/mc/selftest_check.py --exe agni-pnr --pack out/pack --manifest mani
   broken ones must fail.
 - `--tests-only` writes the tests without tiles, to lay beside the pack a build was placed from. A
   manifest entry with `free_run` tests a design on its own clock (the CPU): clock period and high
-  time every cycle, the displayed values and how many cycles each stays.
+  time every cycle, the displayed values and how many cycles each stays, every pad lamp against
+  its pad. It pauses the clock with the `run` lever, waits for the generator to rest and starts it
+  again; `selftest_check_free.py` checks such a pack (a light job also for the CPU).
 - In this pack `agni:<design>` and `agni:all` force-load the area before placing and record where
   each build stands; the tests need that record.

@@ -1016,10 +1016,26 @@ an interpreter of the pack's commands on MCHPRS.
 - **`tools/mc/selftest_timing.py`** takes P, H, in_lead from `sim-mc-clocked --sta` and requires that
   run's settled schematic to equal the pack's, block for block. pack1: xor 7, counter4 27/13/11,
   adder4 49, sevenseg 33, alu4 65, shift8 35/17/13, mult4 87, calc 65 (needs `--anneal`).
-- **`free_run` entry** (a design on its own clock, `clockgen.py`): stop the clock and wait P + H, start
-  it, find the rise, four clock reads a cycle against the sidecar's P and H, release reset, follow the
-  pads once a cycle through the runs of equal outputs of the RTL vectors; each value must stay exactly
-  its cycles. `"release": 0` for an active-high reset. The test leaves the design stopped and in reset.
+- **`free_run` entry** (a design on its own clock, `clockgen.py`): pause the clock and hold reset, wait
+  for the generator to rest (latch generator, sidecar `clock.lockout`: P + lockout + 16; the first
+  generator without a latch: P + H + 8), start it, find the rise (latch: it must come 2 x `first_rise`
+  - 4 .. + 8 game ticks after the lever), four clock reads a cycle against the sidecar's P and H, release
+  reset, follow the pads once a cycle through the runs of equal outputs of the RTL vectors; each value
+  must stay exactly its cycles. `"release": 0` for an active-high reset. The test leaves the clock
+  paused and reset held.
+- **Pads decide, lamps are checked** (`export.output_lamps`, sidecar `lamps`): the verdict is read at
+  the pad wires; at the same read every lamp must show its pad (`lamps:` line), and a missing lamp
+  fails the preflight. A lamp turns off 2 rt after its pad: never time a test by lamps.
+- **Never remove force-loading from a latch generator that is not at rest** (a ring that loses its
+  pulse with the latch set does not restart): the end of a test and `agni:test_stop` wait
+  `rest_wait` first when the test added the force-loading (`#fnew`, functions `rest` / `unrest`, the
+  pack stays busy). The lamp CPU installed in `redstone2`: `D:/agni-ops/selftest/pack_cpu_lamps_test`
+  (tests only, 64 functions, no name of `D:/agni-ops/cpudisp/pack_final`), 28,632 game ticks.
+- **`selftest_check_free.py`** compares the placed world with the schematic level by level and has
+  `--mem-limit`: the lamp CPU check is 0.43 GB (0.12 python + 0.31 world-serve), 10 min, a light job.
+  A small latch testbed needs no queue slot at all: `D:/agni-ops/selftest/free_latch` (counter4 with
+  lamps, generator of 90 rt; 3 s). In a lamp build the pads of one segment touch: a cut-wire check
+  must not take a neighbouring pad for the feeder.
 - **`agni-pnr world-serve`** (`src/serve_cmd.rs`): an MCHPRS world on a stdin/stdout line protocol
   (`new`, `template`, `schem`, `put`, `setblock [strict] [lag]`, `use`, `get`, `dump`, `tick`, `burn`).
   `setblock` updates the block and its six neighbours only: the documented minimum.

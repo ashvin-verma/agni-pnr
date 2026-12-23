@@ -238,6 +238,21 @@ class Design:
         if c is None or not self.block(tuple(c)).startswith("minecraft:redstone_wire"):
             raise ValueError(f"{self.name}: no wire to read the clock from (outputs.{self.tv_clock} or beside clock.pad)")
         self.clk_wire = tuple(c)
+        # The latch generator (docs/vanilla_clock.md) publishes its numbers: the lever is a pause
+        # switch, a stopped ring is at rest `lockout` after its last pulse was killed (at most a
+        # period after the lever), and from rest the first rise comes `first_rise` after the lever.
+        # The first generator had no latch: its ring had to run empty for P + H before a restart.
+        ck = self.ports.get("clock", {})
+        self.first_rise = ck.get("first_rise") if "lockout" in ck else None
+        if self.first_rise is not None:
+            self.rest_wait = self.period + int(ck["lockout"]) + 16
+            self.seek_max = max(self.period, int(ck["lockout"]) + int(self.first_rise)) + 32
+        else:
+            self.rest_wait = self.period + self.high + 8
+            self.seek_max = 2 * self.period + 64
+        for n, q in self.lamps.items():
+            if not self.block(q).startswith("minecraft:redstone_lamp"):
+                raise ValueError(f"{self.name}: lamp of {n} at {q} is {self.block(q)}")
         # cycles: the release at cycle 3, the reset state (an edge or two more than its run), the values
         self.max_cycles = 3 + self.states[0][1] + 3 + sum(n for _, n in self.states[1:-1]) + 3
 
@@ -278,7 +293,8 @@ class Design:
 
     def duration(self):
         if self.free:
-            return 2 * (self.period + self.high + 8) + 2 * self.period * (self.max_cycles + 1)
+            end = self.rest_wait if self.first_rise is not None else self.period + GUARD_RT + LAMP_RT
+            return 2 * self.rest_wait + 2 * self.seek_max + 2 * self.period * self.max_cycles + 2 * end
         return self.timeline()[-1][0]
 
 
@@ -338,6 +354,11 @@ def gen_design(d, fns, place):
         # was it forced before? Then it stays forced after
         force.append(f"execute store success score #fl{i} {OBJ} run forceload query ~{x0} ~{z0}")
         force.append(f"forceload add ~{x0} ~{z0} ~{x1} ~{z1}")
+    latch = bool(d.free) and d.first_rise is not None
+    if latch:
+        # did this run add force-loading? Then a stop keeps it until the clock is at rest
+        force += [f"scoreboard players set #fnew {OBJ} 0"] + [
+            f"execute if score #fl{i} {OBJ} matches 0 run scoreboard players set #fnew {OBJ} 1" for i in range(len(rects))]
     fns[f"{base}/force"] = force + [f"scoreboard players set #forced {OBJ} 1", f"scoreboard players set #warned {OBJ} 0"]
     fns[f"{base}/unforce"] = [
         f"execute if score #forced {OBJ} matches 1 if score #fl{i} {OBJ} matches 0 run forceload remove ~{x0} ~{z0} ~{x1} ~{z1}"
@@ -433,8 +454,9 @@ def gen_design(d, fns, place):
     pre += [f"execute unless block {rel(v[0])} minecraft:lever run scoreboard players add #bad {OBJ} 1" for v in d.levers.values()]
     pre += [f"execute unless block {rel(p)} minecraft:redstone_wire run scoreboard players add #bad {OBJ} 1" for p in pads]
     if d.free:
-        pads = pads + [d.clk_wire]
+        pads = pads + [d.clk_wire] + list(d.lamps.values())
         pre.append(f"execute unless block {rel(d.clk_wire)} minecraft:redstone_wire run scoreboard players add #bad {OBJ} 1")
+        pre += [f"execute unless block {rel(q)} minecraft:redstone_lamp run scoreboard players add #bad {OBJ} 1" for q in d.lamps.values()]
     pre += [f"execute unless score #bad {OBJ} matches 0 run function {fq}/nobuild",
             f"execute if score #bad {OBJ} matches 0 run function {fq}/first"]
     fns[f"{base}/pre"] = pre
@@ -455,8 +477,9 @@ def gen_design(d, fns, place):
         restore.append(f"execute if score #L{i} {OBJ} matches 0 run setblock {rel(v[0])} {v[1]}")
         restore.append(f"execute if score #L{i} {OBJ} matches 1 run setblock {rel(v[0])} {v[2]}")
     if d.free:
-        # The clock ring remembers a pulse for a period: a lever put back on too soon doubles the
-        # clock. The test leaves the design stopped and in reset, whatever it was doing before.
+        # The test leaves the design paused and in reset, whatever it was doing before: a clock that
+        # runs must not lose part of its chunks when the force-loading goes, and the first
+        # generator's ring doubled its clock when the lever came back on too soon.
         restore = [f"setblock {rel(d.levers[d.free['reset']][0])} {d.levers[d.free['reset']][2 - d.release]}",
                    f"setblock {rel(d.levers[d.free['run']][0])} {d.levers[d.free['run']][1]}"]
     fns[f"{base}/restore"] = restore
@@ -530,13 +553,22 @@ def gen_design(d, fns, place):
             s.append(f"function {fq}/done")
         fns[f"{base}/t{i}"] = s
     settle = 2 * (d.period + GUARD_RT + LAMP_RT)
+    if d.free and d.first_rise is not None:
+        # the generator is at rest before the force-loading goes: a ring that loses its pulse while
+        # its latch is set (chunks that stop ticking at different moments) does not start again
+        settle = 2 * d.rest_wait
     clock_verdict = [] if not d.free else [
         f"execute unless score #cbad {OBJ} matches 0 run scoreboard players add #fail {OBJ} 1",
         f"execute unless score #cbad {OBJ} matches 0 run " + say((f"agni test {n}: clock: ", "red"), ("score", "#cbad", "red"),
             (f" reads off a clock of period {d.period} rt, high {d.high} rt, in ", "red"), ("score", "#cyc", "red"), (" cycles", "red")),
         f"execute if score #cbad {OBJ} matches 0 if score #cyc {OBJ} matches 1.. run " + say((f"agni test {n}: clock: period {d.period} rt and high {d.high} rt exact in each of ", "gray"),
             ("score", "#cyc", "gray"), (" cycles", "gray")),
-    ]
+    ] + ([] if not (d.free and d.lamps) else [
+        f"execute unless score #lbad {OBJ} matches 0 run scoreboard players add #fail {OBJ} 1",
+        f"execute unless score #lbad {OBJ} matches 0 run " + say((f"agni test {n}: lamps: ", "red"), ("score", "#lbad", "red"),
+            (" reads where a lamp did not show its pad (pad wire powered and lamp dark, or the reverse)", "red")),
+        f"execute if score #lbad {OBJ} matches 0 if score #rel {OBJ} matches 1 run " + say((f"agni test {n}: lamps: each of the {len(d.lamps)} lamps showed its pad in every cycle", "gray")),
+    ]) + ([] if not d.free else [say((f"agni test {n}: the clock is paused and reset is held", "gray"))])
     fns[f"{base}/done"] = clock_verdict + [
         f"function {fq}/restore",
         f'data modify storage {NS}:t s set value "fin"',
@@ -562,12 +594,38 @@ def gen_design(d, fns, place):
         f"function {fq}/unforce",
         say((f"agni: stopped {n}; levers and force-loading are as they were", "yellow")),
     ]
+    if latch:
+        # A generator whose chunks stop ticking with a pulse in the ring and the latch set may not
+        # start again (docs/vanilla_clock.md). Force-loading that this run added therefore goes
+        # only when the paused clock has come to rest; until then the pack stays busy.
+        rest = 2 * d.rest_wait
+        fns[f"{base}/abort"] = [
+            f"execute if score #saved {OBJ} matches 1 run function {fq}/restore",
+            f"scoreboard players set #rest {OBJ} 0",
+            f"execute if score #forced {OBJ} matches 1 if score #fnew {OBJ} matches 1 run function {fq}/rest",
+            f"execute if score #rest {OBJ} matches 0 run function {fq}/unforce",
+            f"execute if score #rest {OBJ} matches 0 run " + say((f"agni: stopped {n}; the clock is paused, reset is held, the force-loading is as it was", "yellow")),
+        ]
+        fns[f"{base}/rest"] = [
+            f"scoreboard players set #rest {OBJ} 1",
+            f'data modify storage {NS}:t s set value "unrest"',
+            f"schedule function {NS}:zz/go {rest}t",
+            say((f"agni: stopped {n}; the clock is paused and reset is held. The force-loading this test added goes in {rest} game ticks, "
+                 f"when the clock is at rest; no test starts until then", "yellow")),
+        ]
+        fns[f"{base}/unrest"] = [
+            f"function {fq}/unforce",
+            f"scoreboard players set #rest {OBJ} 0",
+            f"scoreboard players set #busy {OBJ} 0",
+            say((f"agni: {n}: the clock is at rest, the force-loading is as it was", "yellow")),
+        ]
     read_slack = d.period - d.lead - int(d.entry["clk2out"]) if d.clock and d.entry.get("clk2out") is not None else None
     return {"name": n, "vectors": nv, "game_ticks": total, "clocked": bool(d.clock), "free_run": bool(d.free), "period": d.period,
             "high": getattr(d, "high", None), "in_lead": getattr(d, "lead", None), "step": getattr(d, "step", None),
             "slack": d.slack, "read_slack": read_slack, "size": list(d.size), "forceload": len(rects), "wait_columns": len(xs) * len(zs),
             "free": None if not d.free else {"run": d.free["run"], "reset": d.free["reset"], "release": d.release, "high": d.high,
                                              "clk_wire": list(d.clk_wire), "max_cycles": d.max_cycles,
+                                             "first_rise": d.first_rise, "rest_wait": d.rest_wait, "seek_max": d.seek_max,
                                              "states": [[d.state_text(i), c, list(ev)] for i, (ev, c) in enumerate(d.states)]},
             "outs": d.outs, "levers": {k: list(v[0]) for k, v in d.levers.items()}, "pads": {k: (list(v) if v else None) for k, v in d.pads.items()},
             "lamps": {k: list(v) for k, v in d.lamps.items()}, "audit": d.audit}
@@ -580,15 +638,15 @@ def gen_free(d, fns, fq, base, reads, actual_line):
     run, rst = d.free["run"], d.free["reset"]
     clk = rel(d.clk_wire)
     low = f"block {clk} minecraft:redstone_wire[power=0]"
-    off_wait = 2 * (p + h + 8)
-    seek_max = 2 * (2 * p + 64)
+    off_wait = 2 * d.rest_wait
+    seek_max = 2 * d.seek_max
 
     def step(name, dt):
         return [f'data modify storage {NS}:t s set value "{name}"', f"schedule function {NS}:zz/go {dt}t"]
 
     fns[f"{base}/t0"] = lever_cmds(d, rst, 1 - d.release) + lever_cmds(d, run, 0) + [
-        f"scoreboard players set #{v} {OBJ} 0" for v in ("cyc", "st", "n", "to", "cbad", "rel", "end")
-    ] + [say((f"agni test {n}: clock stopped, reset held; the clock starts in {off_wait} game ticks", "gray"))] + step("fr_on", off_wait)
+        f"scoreboard players set #{v} {OBJ} 0" for v in ("cyc", "st", "n", "to", "cbad", "lbad", "rel", "end")
+    ] + [say((f"agni test {n}: clock paused, reset held; the clock starts in {off_wait} game ticks", "gray"))] + step("fr_on", off_wait)
     fns[f"{base}/fr_on"] = lever_cmds(d, run, 1) + step("fr_seek", 1)
     # every game tick until the clock wire goes high: the rise was in the tick before
     fns[f"{base}/fr_seek"] = [
@@ -598,9 +656,16 @@ def gen_free(d, fns, fq, base, reads, actual_line):
         f"execute if score #c {OBJ} matches 0 if score #to {OBJ} matches ..{seek_max} run schedule function {NS}:zz/go 1t",
         f"execute if score #c {OBJ} matches 0 if score #to {OBJ} matches {seek_max + 1}.. run function {fq}/fr_noclk",
     ]
-    fns[f"{base}/fr_lock"] = [
-        say((f"agni test {n}: the clock runs (first rise ", "gray"), ("score", "#to", "gray"), (" game ticks after the lever)", "gray")),
-    ] + step("fr_e", 2 * p - 1)
+    lock = [say((f"agni test {n}: the clock runs (first rise ", "gray"), ("score", "#to", "gray"), (" game ticks after the lever)", "gray"))]
+    if d.first_rise is not None:
+        # from rest the generator answers `first_rise` after the lever; a command is up to a tick late
+        w0, w1 = 2 * d.first_rise - 4, 2 * d.first_rise + 8
+        lock += [
+            f"execute unless score #to {OBJ} matches {w0}..{w1} run scoreboard players add #fail {OBJ} 1",
+            f"execute unless score #to {OBJ} matches {w0}..{w1} run " + say(
+                (f"agni test {n}: a generator at rest answers {w0} to {w1} game ticks after the lever: the pause did not bring it to rest", "red")),
+        ]
+    fns[f"{base}/fr_lock"] = lock + step("fr_e", 2 * p - 1)
     fns[f"{base}/fr_noclk"] = [
         say((f"agni test {n}: no rise at the clock pad within {seek_max} game ticks of the {run} lever", "red")),
         f"scoreboard players add #fail {OBJ} 1",
@@ -635,7 +700,15 @@ def gen_free(d, fns, fq, base, reads, actual_line):
         f"scoreboard players add #fail {OBJ} 1",
         f"scoreboard players set #end {OBJ} 1",
     ]
-    fns[f"{base}/fr_chk"] = reads + [
+    lamp_reads = []
+    for j, name in enumerate(d.outs):
+        if name in d.lamps and d.pads[name] is not None:
+            q = rel(d.lamps[name])
+            lamp_reads += [
+                f"execute if score #o{j} {OBJ} matches 1 unless block {q} minecraft:redstone_lamp[lit=true] run scoreboard players add #lbad {OBJ} 1",
+                f"execute if score #o{j} {OBJ} matches 0 unless block {q} minecraft:redstone_lamp[lit=false] run scoreboard players add #lbad {OBJ} 1",
+            ]
+    fns[f"{base}/fr_chk"] = reads + lamp_reads + [
         f"scoreboard players add #n {OBJ} 1",
         f"execute store result storage {NS}:t i int 1 run scoreboard players get #st {OBJ}",
         f"function {fq}/fr_cmp with storage {NS}:t",
@@ -705,7 +778,9 @@ def gen_common(designs, fns, offsets):
         f"function {NS}:zz/init",
         f"execute if score #busy {OBJ} matches 1 run function {NS}:zz/stop_run",
         f"execute unless score #busy {OBJ} matches 1 run " + say(("agni: nothing is running", "yellow")),
-        f"scoreboard players set #busy {OBJ} 0",
+        # a stopped latch clock may still be coming to rest (its design's `rest`): busy until then
+        (f"execute unless score #rest {OBJ} matches 1 run scoreboard players set #busy {OBJ} 0"
+         if any(d.free and d.first_rise is not None for d in designs) else f"scoreboard players set #busy {OBJ} 0"),
         f"scoreboard players set #all {OBJ} 0",
         f"scoreboard players set #pall {OBJ} 0",
         f"scoreboard players set #saved {OBJ} 0",

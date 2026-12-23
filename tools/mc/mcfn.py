@@ -298,9 +298,31 @@ class Ctx:
 
 
 # --- the game ------------------------------------------------------------------------------------
+# A block that needs another block to stay: where that block is, seen from it. The Minecraft Wiki:
+# a redstone torch "is removed if its attachment block is moved, removed, or destroyed"; dust,
+# repeaters, comparators and levers likewise need the block they stand on or hang on. `place
+# template` and `setblock` run block and shape updates unless `strict` ("place blocks as-is
+# without triggering block updates and shape updates"), so a block that arrives before its
+# support does not stay. A wall torch's `facing` points away from its support.
+WALL_SUPPORT = {"north": (0, 0, 1), "south": (0, 0, -1), "west": (1, 0, 0), "east": (-1, 0, 0)}
+FLOOR_SUPPORTED = ("minecraft:redstone_wire", "minecraft:repeater", "minecraft:comparator", "minecraft:redstone_torch")
+
+
+def support_of(name, props):
+    """The offset of the block this one needs, or None."""
+    if name == "minecraft:redstone_wall_torch":
+        return WALL_SUPPORT[props.get("facing", "north")]
+    if name in FLOOR_SUPPORTED:
+        return (0, -1, 0)
+    if name == "minecraft:lever":
+        face = props.get("face", "wall")
+        return (0, -1, 0) if face == "floor" else (0, 1, 0) if face == "ceiling" else WALL_SUPPORT[props.get("facing", "north")]
+    return None
+
+
 class Game:
     def __init__(self, world, pack, phase=0, cmd_lag=True, load_delay=3, sim_distance=4, view_distance=8,
-                 spawn=(0.5, -59.0, 0.5), click=False, log=None):
+                 spawn=(0.5, -59.0, 0.5), click=False, log=None, supports=True):
         self.world, self.pack = world, pack
         self.phase, self.cmd_lag, self.load_delay, self.sim_distance = phase, cmd_lag, load_delay, sim_distance
         # Chunks within the view distance hold blocks a command can read and write; only those
@@ -331,6 +353,9 @@ class Game:
         self.lever_writes = 0
         self.unloaded_writes = 0
         self.depth = 0
+        self.supports = supports  # model blocks that lose their support when they are placed
+        self.dropped = []  # (game tick, position, state, command)
+        self.load_delay_of = None  # (cx, cz) -> ticks until a force-loaded chunk is ready; default load_delay
 
     # ---- chunks
     def loaded(self, cx, cz):
@@ -350,6 +375,24 @@ class Game:
 
     def block_reachable(self, p):
         return self.reachable(p[0] >> 4, p[2] >> 4)
+
+    def drop_if_unsupported(self, p, state, why, tile=None):
+        """Removes the block at p when the block it needs is air. `tile`: the blocks of the template
+        just placed, to look the support up without asking the world."""
+        name, props = split_state(state.split(" ")[0])
+        off = support_of(norm_id(name), props)
+        if off is None:
+            return False
+        q = (p[0] + off[0], p[1] + off[1], p[2] + off[2])
+        if tile is not None and q in tile:
+            return False
+        if self.world.inside(q) and self.world.get(q)[0] != "minecraft:air":
+            return False
+        self.world.setblock(p, "minecraft:air")
+        self.dropped.append((self.gt, p, state, why))
+        if self.log:
+            self.log(f"[{self.gt}] DROPPED {state} at {p}: no block at {q} ({why})")
+        return True
 
     def soft(self, what):
         self.soft_fails.append((self.gt, what))
@@ -684,13 +727,18 @@ class Game:
             raise CommandError(f"setblock {rest}")
         p = self.block_pos(t, ctx)
         mode = t[4] if len(t) == 5 else "replace"
-        if mode not in ("replace", "strict"):
+        if mode not in ("replace", "strict", "keep"):
             raise CommandError(f"setblock mode {mode} is not modelled")
         name, props = split_state(t[3])
         if not self.block_reachable(p):
             self.unloaded_writes += 1
             self.soft(f"setblock at {p}: the position is not loaded, the command fails")
             return 0, 0
+        if mode == "keep":
+            # only into air; a block that is there already is the normal case, not a failure to report
+            if self.world.get(p)[0] != "minecraft:air":
+                return 0, 0
+            mode = "replace"
         if norm_id(name) == "minecraft:lever":
             self.lever_writes += 1
             self.check_build_loaded(p, "lever write")
@@ -705,6 +753,8 @@ class Game:
             self.world.use(p, lag)
             return 1, 1
         ok = self.world.setblock(p, t[3], strict=mode == "strict", lag=lag)
+        if ok and self.supports and mode != "strict":
+            self.drop_if_unsupported(p, t[3], f"setblock {rest}")
         return (1, 1) if ok else (0, 0)
 
     def c_forceload(self, rest, ctx):
@@ -722,7 +772,7 @@ class Game:
                 new = [c for c in chunks if c not in self.forced]
                 for c in new:
                     # chunks load asynchronously: not in the tick of the command
-                    self.forced[c] = self.gt + self.load_delay
+                    self.forced[c] = self.gt + (self.load_delay_of(*c) if self.load_delay_of else self.load_delay)
                 return (1, len(new)) if new else (0, 0)
             old = [c for c in chunks if c in self.forced]
             for c in old:
@@ -751,8 +801,14 @@ class Game:
         if any(not self.reachable(*c) for c in chunks):
             self.soft(f"place template {tid} at {p}: a chunk it covers is not loaded, the command fails")
             return 0, 0
-        # the file is the settled state; placement writes every block of the box and nothing re-evaluates
+        # the file is the settled state; placement writes every block of the box. Without `strict`
+        # the game then runs shape updates: a block whose support is not there yet does not stay.
         self.world.template(self.pack.structures[tid], p)
+        if self.supports and len(t) == 5:
+            tile = self.world.dump(p, hi)
+            for q, state in tile.items():
+                if "torch" in state or "lever" in state or q[1] == p[1]:
+                    self.drop_if_unsupported(q, state, f"place template {tid}", tile)
         design = tid.split(":", 1)[1].rsplit("/", 1)[0]
         # a tile placed over an older one replaces it
         self.tiles = [t for t in self.tiles if any(t[1][i] < p[i] or t[0][i] > hi[i] for i in range(3))]
