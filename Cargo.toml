@@ -45,8 +45,8 @@ panic = "unwind"
 # that commit. Once the branch is on GitHub: set `rev` on the five lines above to this commit
 # and delete this section.
 [patch."https://github.com/ashvin-verma/MCHPRS.git"]
-mchprs_world = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "67904c8681c88d939425af2164fbdba12fb2a8fb" }
-mchprs_blocks = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "67904c8681c88d939425af2164fbdba12fb2a8fb" }
-mchprs_redstone = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "67904c8681c88d939425af2164fbdba12fb2a8fb" }
-mchprs_schematic = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "67904c8681c88d939425af2164fbdba12fb2a8fb" }
-mchprs_redpiler = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "67904c8681c88d939425af2164fbdba12fb2a8fb" }
+mchprs_world = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
+mchprs_blocks = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
+mchprs_redstone = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
+mchprs_schematic = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
+mchprs_redpiler = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }

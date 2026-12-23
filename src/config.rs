@@ -1061,6 +1061,9 @@ impl Config {
                 bail!("macros.{} = {}: expected a fraction in [0, 1)", k, v);
             }
         }
+        if self.diag.burn_compare && (self.signoff.burnout.mode == BurnMode::Off || self.signoff.engine.backend()? != "redpiler") {
+            bail!("diag.burn_compare compares redpiler's turn-off log with the interpreted engine: it needs signoff.burnout: window or full, and a redpiler signoff.engine");
+        }
         if self.signoff.burnout.mode == BurnMode::Window && self.signoff.burnout.window == 0 {
             bail!("signoff.burnout.window = 0: use signoff.burnout: off to skip the measurement");
         }
@@ -1304,6 +1307,10 @@ mod tests {
         assert_eq!(b(&["signoff.burnout.engine=interp"]).unwrap().engine, BurnEngine::Interp);
         assert_eq!(b(&["signoff.burnout=full"]).unwrap().engine, BurnEngine::Redpiler);
         assert!(b(&["signoff.burnout.engine=fast"]).is_err());
+        // the engine check needs two engines and a measurement
+        assert!(b(&["diag.burn_compare=true"]).is_ok());
+        assert!(b(&["diag.burn_compare=true", "signoff.burnout=off"]).is_err());
+        assert!(b(&["diag.burn_compare=true", "signoff.engine=mchprs-interp"]).is_err());
         assert!(b(&["signoff.burnout.window=0"]).is_err());
         let y = std::env::temp_dir().join("agni_cfg_burn.yaml");
         std::fs::write(&y, "signoff:

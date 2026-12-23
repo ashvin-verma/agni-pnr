@@ -557,6 +557,35 @@ impl McSim {
         &self.world.redstone.races
     }
 
+    /// Scheduled ticks that appear when every redstone block re-evaluates once, on a copy: 0 for
+    /// a world whose block states agree with each other (settled, or changed by block updates
+    /// only). In any other world a stale component wakes up at some block update near it on the
+    /// interpreted engine and only at a change of its inputs on redpiler, so the two engines, and
+    /// the torch turn-offs they see, can differ.
+    pub fn stale_ticks(&self) -> usize {
+        let mut w = self.world.clone();
+        let before = w.to_be_ticked.len();
+        let (first, last) = (BlockPos::new(0, 0, 0), BlockPos::new(w.x_size * 16 - 1, w.y_size * 16 - 1, w.z_size * 16 - 1));
+        let mut at = Vec::new();
+        mchprs_world::for_each_block_optimized(&w, first, last, |p| {
+            if matches!(
+                w.get_block(p),
+                Block::RedstoneWire(_)
+                    | Block::Repeater(_)
+                    | Block::Comparator(_)
+                    | Block::RedstoneTorch { .. }
+                    | Block::RedstoneWallTorch { .. }
+                    | Block::RedstoneLamp { .. }
+            ) {
+                at.push(p);
+            }
+        });
+        for p in at {
+            mchprs_redstone::update(w.get_block(p), &mut w, p);
+        }
+        w.to_be_ticked.len() - before
+    }
+
     /// Tick until no pending scheduled ticks remain, up to `max` ticks.
     /// Returns ticks executed.
     pub fn settle(&mut self, max: u32) -> u32 {

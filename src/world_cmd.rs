@@ -128,6 +128,16 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     };
     // no --interp: redpiler throughout, its turn-off log measures every tick (a world it
     // cannot log, one with pistons, runs unmeasured as before)
+    if a.interp.is_none() {
+        let n = mc.stale_ticks();
+        if n > 0 {
+            println!(
+                "WARNING: {} components of {} do not agree with their inputs before the first tick: redpiler and the interpreted engine can differ on this world; settle it (--settle-out) or measure with --interp all",
+                n,
+                schem.display()
+            );
+        }
+    }
     let mut eng = if a.interp.is_none() {
         Engine::with_torch_log(mc, vec![(0, u64::MAX)], Vec::new())?
     } else if windows.is_empty() {

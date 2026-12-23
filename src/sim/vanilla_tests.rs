@@ -251,3 +251,71 @@ fn torch_log_falls_back_to_interp() {
     assert!(got.same_as(&want) && got.offs >= 10 && got.offs < 40, "{} vs {}", got.line("fallback window"), want.line("interp window"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The same in vanilla parity mode (`signoff.parity`, `signoff.engine: mchprs-fork-vanilla`):
+/// torches burn out in the world itself and come back 80 rt later, and the log still equals the
+/// interpreted engine, as do the outputs and the scheduled ticks.
+#[test]
+fn torch_log_matches_interp_in_parity_mode() {
+    use super::clocked::{Backend, Engine};
+    let steps = 2400u64;
+    let all = vec![(0, u64::MAX)];
+    let mut burned = 0;
+    for design in ["counter4", "adder4", "alu4"] {
+        let schem = routed(design, "torchlog_parity");
+        let load = |on: bool| {
+            let mut mc = McSim::load(&schem).unwrap();
+            if on {
+                mc.world.redstone.parity = mchprs_world::Parity::VANILLA;
+            }
+            mc
+        };
+        let (want, outs, _) = hammer(Engine::new(load(true), Backend::Interp).unwrap(), steps);
+        let (got, outs_log, log) = hammer(Engine::with_torch_log(load(true), all.clone(), all.clone()).unwrap(), steps);
+        println!("TORCHLOG| {design} parity: {}", want.line("interpreted, every tick"));
+        println!("TORCHLOG| {design} parity: {}", got.line("redpiler log, every tick"));
+        assert!(log, "{design}");
+        assert!(got.same_as(&want), "{design}: {} vs {}; {}", got.line("log"), want.line("interp"), parted(&got, &want));
+        assert_eq!(got.sched, want.sched, "{design}: scheduled ticks per redstone tick");
+        assert_eq!(outs_log, outs, "{design}: outputs at the end");
+        // a torch that burnt out stays off for 80 rt: no torch passes the limit in the world
+        assert!(want.max_in_window <= 8, "{design}: {}", want.line("interp"));
+        burned += want.burnouts;
+        let _ = std::fs::remove_file(&schem);
+    }
+    assert!(burned > 10, "torches must burn out in the world for this test: {burned}");
+}
+
+/// `McSim::stale_ticks`: nothing in the settled world a sign-off loads, something in the raw
+/// export (all torches lit, all dust at 0) and in a world with a torch flipped by hand.
+#[test]
+fn stale_ticks_finds_an_unsettled_world() {
+    use mchprs_blocks::blocks::Block;
+    use mchprs_world::World;
+    for design in ["counter4", "alu4"] {
+        let schem = routed(design, "stale");
+        let mut mc = McSim::load(&schem).unwrap();
+        assert_eq!(mc.stale_ticks(), 0, "{design}: settled");
+        assert!(mc.world.to_be_ticked.is_empty(), "the check runs on a copy");
+        let (first, last) =
+            (mchprs_blocks::BlockPos::new(0, 0, 0), mchprs_blocks::BlockPos::new(mc.world.x_size * 16 - 1, 255.min(mc.world.y_size * 16 - 1), mc.world.z_size * 16 - 1));
+        let mut torch = None;
+        mchprs_world::for_each_block_optimized(&mc.world, first, last, |p| {
+            if let Block::RedstoneTorch { lit } = mc.world.get_block(p) {
+                torch.get_or_insert((p, lit));
+            }
+        });
+        let (p, lit) = torch.unwrap();
+        mc.world.set_block(p, Block::RedstoneTorch { lit: !lit });
+        assert!(mc.stale_ticks() > 0, "{design}: a torch against its input");
+        let _ = std::fs::remove_file(&schem);
+    }
+    let nl = crate::netlist::parse_yosys_json(&std::fs::read_to_string("examples/counter4_synth.json").unwrap()).unwrap();
+    let lib = CellLibrary::for_netlist(&nl);
+    let pl = crate::placer::place(&nl, &lib, &Default::default()).unwrap();
+    let rt = crate::router::route(&nl, &lib, &pl, &Default::default()).unwrap();
+    let raw = std::env::temp_dir().join(format!("agni_stale_raw_{}.schem", std::process::id()));
+    crate::export::export_schem(&raw, &nl, &lib, &pl, &rt).unwrap();
+    assert!(McSim::load_unprimed(&raw).unwrap().stale_ticks() > 0, "a raw export is not settled");
+    let _ = std::fs::remove_file(&raw);
+}

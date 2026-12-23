@@ -418,7 +418,11 @@ the scheduler's overflow list, and redpiler ran such ticks after the ticks of th
 that were scheduled later, where the interpreted engine runs the older one first. The wall-torch
 NOR then lit for one tick that the interpreted engine does not have (549 turn-offs against 548).
 Fixed in the fork (`TickScheduler::take_far`, commit a05667d); legacy mode, the default that
-sign-off runs in, has no tick that far ahead and was equal before the fix.
+sign-off runs in, has no tick that far ahead and was equal before the fix. The hand-back had the
+same mistake: `reset` gave the world the overflow ticks last, so leaving redpiler for the
+interpreted engine in parity mode (`signoff.burnout.engine: interp` with windows) could light the
+same torch for one tick. Fixed in f6a82d6
+(`leaving_redpiler_keeps_the_order_of_a_re_light_check`, which fails without it).
 
 **Measured: equality (2026-12-23).** Every comparison made came out equal. "Digest" is the
 monitor's hash over the position and tick of every turn-off.
