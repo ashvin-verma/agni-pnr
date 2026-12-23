@@ -488,7 +488,9 @@ def main():
     ap.add_argument("--keep-tiles", action="store_true",
                     help="the structure files are in OUT already (an earlier run on the same schematics): write the functions only")
     ap.add_argument("--jar", help="the game's versions/<v>/<v>.jar: pack format, DataVersion and palette keys")
-    ap.add_argument("--version-json", help="the game's version.json, without --jar (palette keys Name/Properties)")
+    ap.add_argument("--version-json", help="the game's version.json, without --jar; then --palette-keys or --keep-tiles is needed")
+    ap.add_argument("--palette-keys", choices=("id", "Name"),
+                    help="structure palette keys without --jar: `id` for 26.4, which places air for a Name palette (README.md)")
     ap.add_argument("--row-width", type=int, default=260, help="agni:all wraps to a new row past this many blocks")
     ap.add_argument("--strict", action="store_true",
                     help="place templates with `strict` (no block/shape updates); in 26.4 the client did not show them")
@@ -498,8 +500,14 @@ def main():
     STRICT = a.strict
     if a.jar:
         v, KEYS = detect(a.jar)
+    elif a.version_json:
+        v = json.load(open(a.version_json, encoding="utf-8"))
+        if a.palette_keys:
+            KEYS = ("id", "properties") if a.palette_keys == "id" else ("Name", "Properties")
+        elif not a.keep_tiles:
+            sys.exit("without --jar, say which palette keys the game reads: --palette-keys id (26.4) or Name")
     else:
-        v = json.load(open(a.version_json))
+        sys.exit("give --jar or --version-json")
     fmt = v["pack_version"]["data_major"]
     data_version = v["world_version"]
     os.makedirs(a.out, exist_ok=True)
@@ -535,7 +543,7 @@ def main():
     write_fn(os.path.join(fn_dir, "help.mcfunction"), [
         f'tellraw @s {{"text":"agni: /function agni:<design> places one design next to you ({names}); '
         f'/function agni:all places them all; /function agni:clear_labels removes the labels.","color":"yellow"}}'])
-    print(f"pack format {fmt}, DataVersion {data_version}, palette keys {KEYS}: {a.out}")
+    print(f"pack format {fmt}, DataVersion {data_version}, " + ("the tiles that were there" if a.keep_tiles else f"palette keys {KEYS}") + f": {a.out}")
 
 
 if __name__ == "__main__":

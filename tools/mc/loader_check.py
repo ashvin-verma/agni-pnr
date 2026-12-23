@@ -191,10 +191,11 @@ def main():
         g.load_delay_of = lambda cx, cz: late if cx >= cxm else 20
         lines, ticks = run(g, f"function agni:{a.name}")
         n_tiles, fails = len(g.tiles), len(g.soft_fails)
+        n_all = sum(1 for k in g.pack.structures if k.startswith(f"agni:{design}/"))
         red = [x for x in lines if "only " in x or "missing" in x or "not in place" in x]
         row(f"agni:{a.name} with the eastern half of the chunks never loaded: no closing message, a message that tiles are missing",
-            not placed(lines) and red and 0 < n_tiles < len(g.pack.structures) and ticks is not None,
-            f"{ticks} game ticks, {n_tiles} of {len(g.pack.structures)} tiles placed, {fails} commands failed silently | " + " | ".join(x[:110] for x in lines[-2:]))
+            not placed(lines) and red and 0 < n_tiles < n_all and ticks is not None,
+            f"{ticks} game ticks, {n_tiles} of {n_all} tiles placed, {fails} commands failed silently | " + " | ".join(x[:110] for x in lines[-2:]))
         # the chunks arrive; the repair command of the message
         for c in list(g.forced):
             g.forced[c] = min(g.forced[c], g.gt)

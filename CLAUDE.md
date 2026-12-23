@@ -1008,7 +1008,15 @@ an interpreter of the pack's commands on MCHPRS.
   `agni:test_<design>`, `agni:test_all`, `agni:test_stop`. A test force-loads the build (rectangles of
   240 blocks: at most 256 chunks a command), waits for the chunks (`execute unless loaded`), checks the
   pads, saves the levers, runs the vectors of the `.tv` on the sign-off's schedule, restores, prints
-  `PASS n/n` or the failing vectors with inputs, expected and actual bits. `--tests-only`: no tiles.
+  `PASS n/n` or the failing vectors with inputs, expected and actual bits. `--tests-only`: no tiles,
+  and only `test_<design>`, `site_<design>`, `test_stop` (no `test_all`): `test_stop` and `zz/init`,
+  `go`, `go1`, `stop1`, `stop_run` are the same text in every pack, so a designs pack and a tests pack
+  can share a world. Regenerate every pack of a world when the generator changes.
+- **Build id**: `schem2pack.schem_id(schem)` (31 bits of a SHA-256 of the content). The pack that
+  places a build writes it into the world (score `#id_<design>`, objective `agni`) with the corner
+  (storage `agni:site`); the test refuses another id and prints one gray line when there is none.
+  `agni:site_<design>` records only a position it could read back (a marker in an unloaded chunk
+  cannot be selected). Force-loading is asked and restored chunk by chunk.
 - **One scheduled function** (`agni:zz/go`) dispatches by macro from storage `agni:t {x,y,z,d,s}`: a
   scheduled function runs as the server at world spawn, so every step is `execute positioned`. The
   place of a build is in storage `agni:site`, recorded by `agni:<design>` / `agni:all` (which here
@@ -1038,7 +1046,22 @@ an interpreter of the pack's commands on MCHPRS.
   pulse with the latch set does not restart): the end of a test and `agni:test_stop` wait
   `rest_wait` first when the test added the force-loading (`#fnew`, functions `rest` / `unrest`, the
   pack stays busy). The lamp CPU installed in `redstone2`: `D:/agni-ops/selftest/pack_cpu_lamps_test`
-  (tests only, 64 functions, no name of `D:/agni-ops/cpudisp/pack_final`), 28,632 game ticks.
+  (tests only, 60 functions, no name of `D:/agni-ops/cpudisp/pack_final`, `pack_final_fix1` or
+  `pack_final_v2`), 28,632 game ticks.
+- **Tile seams: `place template` without `strict` runs shape updates** (and `strict` blocks are not
+  shown by 26.4's client). A block whose support is in a tile placed later is removed by the game: 23
+  wall torches of the lamp CPU. `schem2pack.seam_blocks` finds them (any direction);
+  `loader.py` sets the support blocks before the first tile, sets and counts the seam blocks at the
+  end (`NAME_seam`), counts one block per tile (`NAME_finish`) and only then says "placed"
+  (`NAME_done`). It waits for the chunks by polling (`NAME_wait`, `execute unless loaded`), since
+  `place template` fails silently on an unloaded chunk, and leaves no function that places every
+  tile at the player. `mcfn.py` removes a block whose support is air when its tile lands;
+  `tools/mc/loader_check.py --no-drops` is the check (light: 0.53 GB, 7 min for the CPU). Not
+  modelled: wires and torches at a seam between two batches (a flip-flop may come up differently:
+  reset after placing).
+- **`/forceload` takes 256 chunks a command and a relative rectangle of 256 blocks is 17 x 17 chunks**
+  unless its corner is on a chunk border: 240 blocks a rectangle (`selftest.py`, `clockgen.py merge`,
+  `export-vanilla`), or chunk coordinates (`loader.py`).
 - **`selftest_check_free.py`** compares the placed world with the schematic level by level and has
   `--mem-limit`: the lamp CPU check is 0.43 GB (0.12 python + 0.31 world-serve), 10 min, a light job.
   A small latch testbed needs no queue slot at all: `D:/agni-ops/selftest/free_latch` (counter4 with

@@ -18,9 +18,22 @@ in chat. Nothing here has run in the real game yet; what was checked, and how, i
 | `/execute positioned X Y Z run function agni:site_<design>` | records by hand where a build stands (its lowest corner) |
 
 A test needs the place of the build. `agni:<design>` and `agni:all` record it (command storage
-`agni:site`); a manifest can give a fixed place (the CPU of `pack_final` stands at 16 -59 16). Builds
-that were placed with the pack of `schem2pack.py` have no recorded place: place them again with this
-pack, or record the corner by hand. A test of a design that has no place says so and does nothing.
+`agni:site`), and so does a loader pack when its build stands (`loader.py`, `agni:cpu`); a manifest
+can give a fixed place (the CPU stands at 16 -59 16). Builds that were placed with the pack of
+`schem2pack.py` have no recorded place: place them again with this pack, or record the corner by
+hand. A test of a design that has no place says so and does nothing. `agni:site_<design>` records
+a place only if it could read it back: for a position in a chunk that is not loaded it prints a red
+line and keeps the earlier record.
+
+**Which build stands there.** A pack that places a build also writes the build's id into the world:
+the score `#id_<design>` of objective `agni`, a number from the schematic's content
+(`schem2pack.schem_id`). The test carries the id of the schematic its vectors belong to. Another id
+in the world: `FAIL, the build in this world is not the one this test was made for`, and nothing is
+touched. No id (a build pack from before 2026-12-23, or a place given by hand): one gray line, and
+the test goes on with the check that the pads are where its build has them.
+
+A pack made with `--tests-only` (the tests of a build that another pack placed) has
+`test_<design>`, `site_<design>` and `test_stop` only: no `test_all`.
 
 Everything runs in the overworld: a scheduled function runs there, whatever dimension you are in.
 
@@ -58,10 +71,12 @@ Per design, `"max_vectors": N` takes N evenly spaced vectors (combinational desi
 
 ## How a test runs
 
-1. **Find the build**: its corner from storage, into `agni:t {x, y, z, d, s}`.
+1. **Find the build**: the id in the world must be the test's or absent; its corner from storage,
+   into `agni:t {x, y, z, d, s}`.
 2. **Force-load it**: `forceload add` in rectangles of at most 240 x 240 blocks, so one command never
    covers more than 16 x 16 = 256 chunks wherever the build stands. Chunks that were forced before
-   the test stay forced after it (`forceload query` first).
+   the test stay forced after it: `forceload query` asks every chunk of the footprint before the
+   first is added, and the end removes exactly the others, one by one.
 3. **Wait for the chunks**: loading is asynchronous. The test polls `execute unless loaded` on one
    column per chunk of the footprint, every 5 ticks, and goes on when all are loaded. There is no
    time limit; `agni:test_stop` ends a wait that never ends.
@@ -75,7 +90,10 @@ storage and runs `execute positioned <x>.0 <y> <z>.0 run function agni:zz/<desig
 line). A scheduled function runs as the server at world spawn, so every position in a step is
 relative to that `positioned`; nothing depends on where the player is. Each step ends by naming the
 next step and scheduling `go` again. `agni:test_stop` is `schedule clear agni:zz/go` and the
-design's restore.
+design's restore. `test_stop`, `zz/init`, `zz/go`, `zz/go1`, `zz/stop1` and `zz/stop_run` are the same
+text in every pack of one generator version (a run of `test_all` that was stopped ends at a guard
+in `zz/all_next`, not at a `schedule clear` that names it), so a designs pack and a tests pack in
+one world never differ on a name they share. Regenerate both when the generator changes.
 
 ### The schedule
 
@@ -230,13 +248,14 @@ lamp and pad must agree there, and a lamp that is missing, dark or stuck fails t
 the latch set may not start again (docs/vanilla_clock.md: the one state with no way out). The test
 therefore pauses the clock and lets it come to rest before it removes force-loading, also on
 `agni:test_stop`: if the test had added force-loading, the pack says so and stays busy for 930 game
-ticks. In the installed world `agni:cpu` has force-loaded the whole build for good; the test finds
-its 9 rectangles forced already, adds nothing and removes nothing.
+ticks. In the installed world `agni:cpu` has force-loaded the whole build for good; the test asks
+each of its chunks, finds them forced already, adds nothing and removes nothing.
 
 The comparison is cycle for cycle against the RTL without knowing which edge took reset in, and
 it does not depend on when the levers moved. `values` sets the length: 3 values are 44 cycles of
 302 rt, 28,632 game ticks on a good build (32,124 at most): 24 minutes at 20 ticks per second.
-The area is probed on 1,190 columns per wait. `"release": 0` in `free_run` is for a reset that is
+The area is asked on 1,190 columns (35 x 34: every chunk of the footprint holds one, wherever the
+corner lies in its chunk), for the force-loading and at every wait. `"release": 0` in `free_run` is for a reset that is
 active high (the lever on holds the design).
 
 ## Checked without the game
@@ -252,10 +271,17 @@ Minecraft was not run. The pack's functions were executed by an interpreter with
   score/block/loaded/data, store, positioned, align; setblock, forceload, place template, summon,
   kill, tellraw, title, tp). A command it does not know is an error, not a skip. It models the
   game's order within a tick (scheduled functions, block ticks, the player's commands), the 256
-  chunks per `forceload`, 65,536 commands per chain, asynchronous chunk loading, a view distance
-  and a simulation distance around the player, and it records every command that would fail
-  silently in the game (a write into a chunk that is not loaded, a read of a build whose chunks do
-  not all tick).
+  chunks per `forceload`, 65,536 commands per chain, asynchronous chunk loading (also chunk by
+  chunk), a view distance and a simulation distance around the player, and it records every
+  command that would fail silently in the game (a write into a chunk that is not loaded, a read of
+  a build whose chunks do not all tick).
+- **Supports** (since 2026-12-23): `place template` without `strict` runs shape updates, and the
+  game removes a block whose support is gone (the Wiki on the redstone torch: removed when "its
+  attachment block is moved, removed, or destroyed"). The interpreter therefore removes a wall
+  torch, a lever, dust, a repeater or a comparator whose support is air when its tile or its
+  `setblock` lands (`mcfn.support_of`), and lists it. A tile is still placed as it stands
+  otherwise: wire shapes and power at a seam between two tiles that land some ticks apart are not
+  modelled.
 - **Timing models**: the MCHPRS tick on even or on odd game ticks, and a command's change seen by
   the block ticks of its own game tick or one redstone tick later (the Wiki's order). Four models;
   the test must pass in all of them. The models bite: with the margins taken out (a combinational
@@ -264,7 +290,9 @@ Minecraft was not run. The pack's functions were executed by an interpreter with
   8/11 and shift8 4/8.
 
 `tools/mc/selftest_check.py` on the pack of the seven suite designs and the calculator
-(`D:/agni-ops/selftest/pack1`, 40 checks, all ok, 2 minutes; log in `D:/agni-ops/selftest/check_full`):
+(`D:/agni-ops/selftest/pack1_v2`, 40 checks, all ok, 3 minutes; log in
+`D:/agni-ops/selftest/check_full_v2`; `pack1` is the pack of the generator before 2026-12-23, same
+tiles, same 40 checks):
 
 - `agni:all` places 28 tiles; the blocks in the world equal the eight schematics, also with a view
   distance of 2 chunks and chunks that take 300 ticks to load.
@@ -283,13 +311,45 @@ Minecraft was not run. The pack's functions were executed by an interpreter with
   design that is not placed, a place without the build, force-loading from before the test, a place
   recorded by hand.
 
-`tools/mc/selftest_check_free.py` on the installed CPU (`D:/agni-ops/selftest/check_cpu_lamps`, 19
-checks, all ok, 10 minutes, 0.43 GB), with the installed pack `D:/agni-ops/cpudisp/pack_final` as
-the base pack and the tests-only pack `D:/agni-ops/selftest/pack_cpu_lamps_test` over it:
+`tools/mc/loader_check.py` on the three packs of the lamp CPU (the schematic
+`D:/agni-ops/cpudisp/lamps_l8_s2/pico_disp.schem`, corner 16 -59 16; the tiles of the three packs
+are the same files):
 
-- `pack_final`'s own `agni:cpu` places 132 tiles in 400 game ticks; the 1,409,348 blocks in the
-  world equal the merged schematic (`D:/agni-ops/cpudisp/lamps_l8_s2/pico_disp.schem`); 1,190
+| pack | result |
+|---|---|
+| `D:/agni-ops/cpudisp/pack_final` (the loader before 2026-12-23) | **fails**: the closing message comes, 23 wall torches are gone (all `facing=west` in the last x column of their tile, the sandstone they hang on in the next tile), 69 blocks differ from the schematic |
+| `D:/agni-ops/cpudisp/pack_final_fix1` (a hand patch of it) | 6 of 6: the 23 torches are removed when their tiles land and set again by its last function; 46 blocks differ at the closing message and none 600 game ticks later; `agni:test_pico_disp` on that world: `PASS 3/3` |
+| `D:/agni-ops/cpudisp/pack_final_v2` (`loader.py` now) | 9 of 9 with `--no-drops`: no block is ever without its support, the world equals the schematic at the closing message |
+
+The rows of `pack_final_v2` (`D:/agni-ops/selftest/check_v2`, 7 minutes, 0.53 GB):
+
+- `agni:cpu` typed 5,000 blocks away in an empty world: 1,122 chunks forced, the closing message
+  after 130 game ticks, 1,409,348 blocks equal the schematic, the glass block under the viewpoint,
+  no command that fails silently, at most 1,265 commands in one chain.
+- The build's id (99623097) and corner are in the world; `agni:test_pico_disp` of
+  `D:/agni-ops/selftest/pack_cpu_lamps_test` on that world: `PASS 3/3`.
+- Every chunk 700 game ticks late, and the chunks one after another over 1,500 game ticks: the
+  same result, after 810 and 1,570 game ticks.
+- The eastern half of the chunks never loaded: after 90 looks `Placing anyway`, 55 of 132 tiles
+  land, `agni: only 55 of 132 tiles of pico_disp are in place ... Run /function agni:cpu_build_0
+  again`, no closing message. With the chunks loaded, `agni:cpu_build_0`: the closing message, the
+  world equal to the schematic.
+- A seam torch taken away, then `agni:cpu_finish`: it is back and the closing message comes. One
+  tile's counted block taken away: `only 131 of 132 tiles`, no closing message.
+
+`tools/mc/selftest_check_free.py` on the lamp CPU (`D:/agni-ops/selftest/check_cpu_lamps_v2`, 22
+checks, all ok, 10 minutes, 0.43 GB), with `D:/agni-ops/cpudisp/pack_final_v2` as the base pack and
+the tests-only pack `D:/agni-ops/selftest/pack_cpu_lamps_test` over it. (The same pack of tests
+before the build id, on `pack_final` placed as it stands: 19 of 19,
+`D:/agni-ops/selftest/check_cpu_lamps`.)
+
+- `pack_final_v2`'s own `agni:cpu` places 132 tiles in 130 game ticks; the 1,409,348 blocks in the
+  world equal the merged schematic (`D:/agni-ops/cpudisp/lamps_l8_s2/pico_disp.schem`); 1,122
   chunks stay force-loaded.
+- The world has the build's id and the test knows it. With another id in the world the test
+  refuses at once and touches nothing. `agni:site_pico_disp` for a place that is not loaded prints
+  the red line and keeps the record; at the build's corner it records the corner and clears the
+  id, and the last run of the check then prints the gray line and passes.
 - `agni:test_pico_disp`, the player 9,000 blocks away, in each of the four timing models: `PASS
   3/3` (0000 for 14 cycles, 0001 and 0002 for 8), `clock: period 302 rt and high 54 rt exact in each
   of 44 cycles`, `lamps: each of the 85 lamps showed its pad in every cycle`, 28,632 game ticks,
@@ -306,17 +366,21 @@ the base pack and the tests-only pack `D:/agni-ops/selftest/pack_cpu_lamps_test`
   lamp lit under a dark pad, FAIL with `lamps: 41 reads where a lamp did not show its pad`.
 - `agni:test_stop` in the middle of a run: the clock paused, reset held, force-loading as before.
   Repaired: PASS again.
+- On the world that the installed `pack_final_fix1` places (`D:/agni-ops/selftest/check_fix1_newtests`):
+  the gray line (that pack writes no id), then `PASS 3/3` in 28,632 game ticks.
 
 The same checks on two small designs made for it (counter4 with a clock generator from
 `clockgen.py`, reset active high): `D:/agni-ops/selftest/free_latch` has the latch generator (90 rt,
-with output lamps) and passes 19 of 19, also with every row run in each timing model and with the
+with output lamps) and passes 22 of 22, also with every row run in each timing model and with the
 test started at 180 moments of a running clock (first rise 47 to 49 game ticks for a `first_rise`
 of 24); there the test adds the force-loading itself, and `agni:test_stop` keeps it until the clock
 is at rest and refuses a new test meanwhile. `D:/agni-ops/selftest/free` has the first generator
-(60 rt, no latch) and passes 17 of 17.
+(60 rt, no latch) and passes 20 of 20.
 
 The port-row CPU of before (`final_l8_s1`, 324 rt, first generator) passed the same check with 6 of
-6 (`PASS 3/3`, 44 cycles, 30,110 game ticks); that build is no longer the one in the world.
+6 (`PASS 3/3`, 44 cycles, 30,110 game ticks); that build is no longer the one in the world. Its
+test pack would have started on the lamp CPU's world and failed at the preflight; with the build id
+it is refused at the first line.
 
 `cargo test serve_cmd`: the world server's `setblock` powers the wire beside a lever like a click,
 `lag` delays what it schedules by one redstone tick, an identical state changes nothing, `strict`
@@ -343,14 +407,23 @@ second, of which the calculator's 256 vectors are 29.
    MCHPRS differ. This is what the test is for. A FAIL with `harness:` 0 on a build MCHPRS passes
    is such a difference; its failing vector is where to look.
 6. **The CPU's clock generator** at the game's own tick order (the four reads per cycle and the
-   first-rise window answer it), whether a 1,190-chunk build keeps ticking as one piece under
+   first-rise window answer it), whether a 1,122-chunk build keeps ticking as one piece under
    `/tick sprint`, and how fast the game runs it there (`/tick sprint` reports its rate at the end).
-7. **`/tick freeze`** is not covered.
+7. **Tile seams.** Whether the game really removes a wall torch whose block comes with a later
+   tile (`pack_final_v2` does not depend on it: the block is set first, and the last pass sets
+   and counts the torches anyway). And what a build does between two batches of tiles, ten ticks
+   apart: wires and torches at a seam see half a circuit for a moment. MCHPRS places a tile as it
+   stands, so this is not modelled; a flip-flop may come up in another state than in the
+   schematic. The CPU's first step is its reset for that reason, and the test holds reset before
+   it reads anything.
+8. **`/tick freeze`** is not covered.
 
 ## In the game, step by step
 
-1. Copy `D:/agni-ops/selftest/pack1` to `<world>/datapacks/agni_selftest` and remove (or disable) the
-   old `agni` pack of that world: both define `agni:<design>`. A new flat creative world is simplest.
+1. Copy `D:/agni-ops/selftest/pack1_v2` to `<world>/datapacks/agni_selftest` and remove (or disable)
+   the old `agni` pack of that world: both define `agni:<design>`. A new flat creative world is
+   simplest. (Not into the CPU's world while `pack_final_fix1` is its pack: the two share `all`,
+   `help` and `clear_labels`. `pack_final_v2` shares no name with it.)
 2. `/reload`. Look at the log (`logs/latest.log`) for errors that name `agni:`; type
    `/function agni:test_` and check that tab completion offers the eight designs, `test_all` and
    `test_stop`.
@@ -360,14 +433,22 @@ second, of which the calculator's 256 vectors are 29.
 5. `/function agni:test_all`; `/tick sprint 42000` to skip the half hour. The last line is
    `agni test_all: PASS 8/8 designs`.
 6. To see a failure: break one wire next to an output pad and run that design's test again.
-7. The CPU (world `redstone2`, placed by the installed pack's `agni:cpu` at 16 -59 16): copy
-   `D:/agni-ops/selftest/pack_cpu_lamps_test` to `<world>/datapacks/agni_selftest`, a folder of its
-   own beside `datapacks/agni`. It has no tiles and 64 functions (`agni:test_pico_disp`,
-   `agni:test_all`, `agni:test_stop`, `agni:test_help`, `agni:site_pico_disp` and 59 under
-   `agni:zz/`), none with a name of the installed pack. `/reload`, `/function agni:test_pico_disp`:
-   24 minutes at normal speed, or `/tick sprint 29000`. The levers may be in any position when the
-   test starts; it leaves `run` and `resetn` off. Do not type the installed pack's `agni:pico_disp`
-   or `agni:all` near the build: they paste a second copy at your feet, over the CPU.
+7. The CPU (world `redstone2`, placed at 16 -59 16 by `agni:cpu` of the installed pack
+   `pack_final_fix1`): copy `D:/agni-ops/selftest/pack_cpu_lamps_test` to
+   `<world>/datapacks/agni_selftest`, a folder of its own beside `datapacks/agni`. It has no tiles
+   and 60 functions: `agni:test_pico_disp`, `agni:test_stop`, `agni:site_pico_disp` and 57 under
+   `agni:zz/`, none with a name of `pack_final`, `pack_final_fix1` or `pack_final_v2`. `/reload`,
+   `/function agni:test_pico_disp`: 24 minutes at normal speed, or `/tick sprint 29000`. The levers
+   may be in any position when the test starts; it leaves `run` and `resetn` off. On a world
+   placed by `pack_final_fix1` the test first prints a gray line (that pack records no build id);
+   on one placed by `pack_final_v2` it checks the id (99623097).
+8. `pack_final_v2` in place of `pack_final_fix1` (same tiles, same corner): replace the folder
+   `datapacks/agni`, `/reload`. The build that stands need not be placed again;
+   `/function agni:cpu_finish` checks one block of each of the 132 tiles and the 119 seam torches,
+   writes the id and prints the closing message. `agni:cpu` on an empty world does the whole job.
+   The labels of the older pack carry the tag `agni` only: `/kill
+   @e[type=minecraft:text_display,tag=agni]` once before `agni:cpu` places the build again, or
+   they stay beside the new ones.
 
 ## Files
 
@@ -378,5 +459,6 @@ second, of which the calculator's 256 vectors are 29.
 | `tools/mc/mcfn.py` | the command interpreter |
 | `tools/mc/selftest_check.py` | the checks of a pack of vector-tested designs |
 | `tools/mc/selftest_check_free.py` | the checks of a design on its own clock |
+| `tools/mc/loader.py`, `tools/mc/loader_check.py` | the loader of a large build and its checks (`tools/mc/README.md`) |
 | `src/serve_cmd.rs` | `agni-pnr world-serve` |
 | `<pack>/agni_selftest.json` | what the generator decided: periods, pads, levers, game ticks |

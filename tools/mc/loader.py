@@ -204,7 +204,7 @@ def main():
     for x0 in range(cx0, cx1 + 1, 16):
         for z0 in range(cz0, cz1 + 1, 16):
             head.append(f"forceload add {16 * x0} {16 * z0} {16 * min(x0 + 15, cx1) + 15} {16 * min(z0 + 15, cz1) + 15}")
-    secs = a.gap * len(batches) / 20
+    secs = max(1, -(-a.gap * len(batches) // 20))
     head += [say(f"agni: force-loading the area of {design}. The {len(tiles)} tiles follow when every chunk is loaded, about {secs:.0f} s "
                  "of placing. Keep the tick rate normal until the placed message.", "yellow"),
              f"scoreboard objectives add {obj} dummy",
@@ -314,6 +314,11 @@ def main():
                 kept.append(ln)
         if others:
             sp.write_fn(allf, kept)
+            # the pack's help named this design among those that agni:<design> places
+            rest_names = sorted({m.group(1) for ln in kept for m in [re.match(r"place template agni:([a-z0-9_]+)/", ln)] if m})
+            sp.write_fn(os.path.join(fn, "help.mcfunction"), [say(
+                f"agni: /function agni:<design> places one design next to you ({', '.join(rest_names)}); /function agni:all places them all; "
+                f"/function agni:{name} places {design} at {cx} {cy} {cz}; /function agni:clear_labels removes the labels.", "yellow", "@s")])
         else:
             os.remove(allf)
     if not others:
