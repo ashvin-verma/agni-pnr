@@ -1,0 +1,26 @@
+{
+ "title": "4-bit ALU",
+ "desc": "op 00 = A+B, 01 = A-B, 10 = A AND B, 11 = A OR B",
+ "groups": {
+  "a": "A (4 bits)",
+  "b": "B (4 bits)",
+  "op": "OPERATION",
+  "y": "RESULT"
+ },
+ "ports": {
+  "a[0]": "A 1s",
+  "a[1]": "A 2s",
+  "a[2]": "A 4s",
+  "a[3]": "A 8s",
+  "b[0]": "B 1s",
+  "b[1]": "B 2s",
+  "b[2]": "B 4s",
+  "b[3]": "B 8s",
+  "op[0]": "op bit 0",
+  "op[1]": "op bit 1",
+  "y[0]": "1s",
+  "y[1]": "2s",
+  "y[2]": "4s",
+  "y[3]": "8s"
+ }
+}

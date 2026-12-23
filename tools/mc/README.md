@@ -28,3 +28,73 @@ python tools/mc/schem2pack.py out/pack --jar "%APPDATA%/.minecraft/versions/26.4
   `strict`, placement runs the normal updates. The file is the settled state, so they change
   nothing. `--strict` restores the old behaviour.
 - **Tested** on 26.4 (data pack format 129, DataVersion 5136) with the 7 suite designs.
+
+## Labels and worlds
+
+- **Labels file:** `<design>.labels.json` next to the schematic (examples in `labels/`) can hold
+  `title`, `desc`, `groups` (bus name -> label), `ports` (port bit -> label) and `areas` (label ->
+  globs of port names). The pack shows a large title and description over the design, a group label
+  over each bus, and one label per port bit. An area gets one big label just north of its pads, and
+  those pads get no label of their own (for lamp digits, `place.pads` + `export.output_lamps`).
+- **`make_world.py TEMPLATE NEW [floor_block]`** creates a flat creative world with commands on and
+  the `file/agni` pack enabled. It copies an existing world's `level.dat` and `data/minecraft/*.dat`
+  and rewrites the overworld generator in `world_gen_settings.dat` to `minecraft:flat` (bedrock,
+  3 stone, a white concrete floor at y -60). Copy the pack to `<world>/datapacks/agni` afterwards.
+  `nbtedit.py` is the lossless NBT reader/writer both scripts use.
+
+## A clock for a clocked design
+
+A clocked design's `clk` pad is a lever that sign-off flips at the published period and high time.
+`clockgen.py` builds the vanilla clock generator that does it in the world (a repeater ring holding
+one pulse, and a latch through which the lever starts and stops it between pulses only; ten
+torches, one lever) and attaches it to the pad. Circuit, timing, the checks and the MCHPRS proof:
+`docs/vanilla_clock.md`.
+
+```sh
+python tools/mc/clockgen.py gen --period P --high H --design RUN/X_maze_clocked.vanilla.schem -o clock.raw.schem
+agni-pnr sim-world --schem clock.raw.schem --settle-out clock.schem
+python tools/mc/clockgen.py merge RUN/X_maze_clocked.vanilla.schem clock.schem -o X.schem
+```
+
+- `P` and `H` are `qor.period` and `qor.high` of the run's `metrics.json`.
+- `X.schem` + `X.ports.json` go to `schem2pack.py` like any design. The levers are `run` (the clock)
+  and the design's other inputs; `clk` is listed as an output (gold label) where the clock enters.
+- `clockgen.py wave TRACE --period P --high H --ports clock.ports.json` checks a `sim-world --watch
+  clk` trace tick by tick: every pulse H wide, two rises P apart or more, never less, whatever the
+  lever did.
+- `clockgen.py torture clock.schem --bin agni-pnr -o DIR` moves the lever at every phase of the
+  period (off or on for 1 tick up to more than P + H, and toggled eight times in a row), runs each
+  case in MCHPRS on the interpreted engine and checks it that way, with vanilla's burnout rule.
+  A minute for a 300 rt clock; run it on every generator you ship.
+- `examples/rom/free_run.sh RUN OUT` does all of it for `pico_disp` and proves the result in MCHPRS
+  (`labels/pico_disp.labels.json` is copied next to the merged schematic).
+- In the world: `run` on, wait three clock periods, then `resetn` on. `run` is a pause switch: off
+  stops the clock after at most one more whole pulse, on continues it. There is no rule about when
+  or how fast to flip it.
+- The merged sidecar's `clock` entry has the generator's numbers (`first_rise`: lever to the first
+  edge at the pad; `box`: its blocks, which `loader.py` places in one tick).
+
+## Loading a large design (`loader.py`)
+
+`/function agni:<design>` places every tile in one tick at the player's feet. For a design of a
+hundred tiles and more that stalls the game, and a tile whose chunks are not loaded is not placed.
+`loader.py` writes a loader into a pack that `schem2pack.py` made:
+
+```sh
+python tools/mc/schem2pack.py PACK --jar .../26.4.jar OUT/pico_disp.schem
+python tools/mc/loader.py PACK pico_disp --corner 16 -59 16 --name cpu \
+    --forceload OUT/pico_disp.forceload.mcfunction --ports OUT/pico_disp.ports.json --view-lamps
+```
+
+- `/function agni:cpu` force-loads the design's chunks, waits `--start` ticks (300), then places
+  `--batch` tiles (12) every `--gap` ticks (10) from `cpu_build_0`, `cpu_build_1`, ...; the last
+  batch adds the labels. Everything is placed at fixed world coordinates (`--corner` = where the
+  schematic's minimum corner goes; chunk-aligned x and z), so it works from anywhere, and
+  running `cpu_build_0` again repairs a tile that did not land.
+- `--ports PORTS.json --view-lamps` (a design with `export.output_lamps`): the player is moved
+  north of the lamps, looking south and down at them, to the lowest of a few viewpoints from which
+  every lamp is in plain sight (rays cast through the schematic). `pico_disp`'s digits are laid
+  out for that reader (`examples/rom/pico_disp_pads.py --view north`).
+- With `--ports` and a clock generator in the design, the tiles the generator touches all go into
+  the first batch, so the generator is placed in one tick in its settled state.
+- `--done TEXT` is said in chat when the last tile is placed (which levers to flip).

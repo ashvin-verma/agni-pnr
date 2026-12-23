@@ -1,0 +1,21 @@
+{
+ "title": "LM chip: a neural network writes text",
+ "desc": "picorv32 + a ternary character model (65536 weights in ROM). Levers: CLOCK on, wait 12 clocks, then RESET on. The lamps show the last 8 symbols: stand west of the lamp line and face east. Prompt \"alice \", then it writes on, one symbol per 42 clocks. CLOCK off pauses it.",
+ "groups": {
+  "out": "OUT (check points)",
+  "nstores": "stores",
+  "tok": "symbol (5 bits)",
+  "ntok": "symbols written"
+ },
+ "areas": {
+  "the last 8 symbols": [
+   "px[[]*"
+  ]
+ },
+ "ports": {
+  "run": "CLOCK (on = run, off = pause)",
+  "clk": "clock: one on/off = one step",
+  "resetn": "RESET (on = go, off = reset)",
+  "trap": "CPU trap"
+ }
+}

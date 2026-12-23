@@ -135,7 +135,7 @@ impl Micro {
             clock_pins: Vec::new(),
             now: 0,
             burn: Default::default(),
-            consts: Default::default(),
+            consts: Default::default(), lamps: Default::default(),
         };
         sim.settle(300);
         let off = sim.read_output("y").unwrap();
@@ -314,7 +314,7 @@ fn gt_support_mchprs_insensitive() {
         clock_pins: Vec::new(),
         now: 0,
         burn: Default::default(),
-        consts: Default::default(),
+        consts: Default::default(), lamps: Default::default(),
     };
     sim.set_input("a", true).unwrap();
     sim.settle(100);
