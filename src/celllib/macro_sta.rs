@@ -444,3 +444,49 @@ impl Graph {
         Some(set)
     }
 }
+
+impl Graph {
+    /// Add an edge the block scan does not create (a repeater LOCK: the
+    /// locking repeater at `from` decides when the latch at `to` can follow
+    /// its input). False if either block is missing.
+    pub fn add_edge(&mut self, from: Pos3, to: Pos3) -> bool {
+        let (Some(a), Some(b)) = (self.node_at(from), self.node_at(to)) else { return false };
+        if a != b && !self.succ[a].contains(&b) {
+            self.succ[a].push(b);
+            self.pred[b].push(a);
+        }
+        true
+    }
+
+    /// (shortest, longest) arrival at every node on a path from the block at
+    /// `from` to any block in `to` (each entered node's own delay included,
+    /// as `delays`); `i32::MAX` / `i32::MIN` for every other node. A loop on
+    /// such a path is an error (`sub`).
+    pub fn arrivals(&self, from: Pos3, to: &[Pos3]) -> Result<(Vec<i32>, Vec<i32>)> {
+        let (s, order, _) = self.sub(from, to)?;
+        let n = self.delay.len();
+        let mut on = vec![false; n];
+        for &u in &order {
+            on[u] = true;
+        }
+        let mut lo = vec![i32::MAX; n];
+        let mut hi = vec![i32::MIN; n];
+        if !on[s] {
+            return Ok((lo, hi));
+        }
+        lo[s] = self.delay[s];
+        hi[s] = self.delay[s];
+        for &u in &order {
+            if hi[u] == i32::MIN {
+                continue;
+            }
+            for &v in &self.succ[u] {
+                if on[v] {
+                    lo[v] = lo[v].min(lo[u] + self.delay[v]);
+                    hi[v] = hi[v].max(hi[u] + self.delay[v]);
+                }
+            }
+        }
+        Ok((lo, hi))
+    }
+}

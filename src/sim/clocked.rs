@@ -468,7 +468,9 @@ pub fn build_probes(
                 });
                 let flop = drv
                     .as_ref()
-                    .filter(|(_, t, _)| t.contains("DFF") || t.starts_with("$__AGNI_RF_") || t.starts_with("$__AGNI_ROM_"))
+                    .filter(|(_, t, _)| {
+                        t.contains("DFF") || t.starts_with("$__AGNI_RF_") || t.starts_with("$__AGNI_ROM_") || t.starts_with("$__AGNI_RAM_")
+                    })
                     .map(|(name, _, _)| name.clone());
                 let label = match (&n.name, &drv) {
                     (Some(nm), _) => nm.clone(),
