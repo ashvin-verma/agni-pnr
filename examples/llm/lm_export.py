@@ -116,6 +116,10 @@ def firmware(prompt, steps, n, sample, seed):
     mode = 256 if sample else 0
 
     def gen(count, lab):
+        # GEN: wdata[7:0] = how many symbols, wdata[8] = the sampler. A count past 8 bits would
+        # land in the mode bit (300 arg-max symbols would become 44 sampled ones).
+        if not 1 <= count <= 255:
+            raise ValueError(f"one GEN writes 1 .. 255 symbols, not {count}")
         a.li(5, mode | count)
         a.sw(5, 1, 8)
         a.label(lab)
@@ -227,6 +231,10 @@ def main():
     ap.add_argument("--nch", type=int, default=NCH)
     ap.add_argument("--pad-x", type=int, default=PAD_X, help="west end of the chip's lamp field (placement x)")
     a = ap.parse_args()
+    if not 0 <= a.n <= 255:
+        ap.error(f"--n {a.n}: 0 .. 255 (GEN's count is 8 bits; bit 8 is the sampler switch)")
+    if a.steps < 0:
+        ap.error(f"--steps {a.steps}: 0 or more")
     ref = lm_ref.Ref(a.model)
     ra = write_roms(ref)
     noise = lm_ref.noise_table(ref.alpha, a.temp)

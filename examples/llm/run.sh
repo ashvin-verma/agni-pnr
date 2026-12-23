@@ -18,9 +18,13 @@ case $D in
   pico_lm) SRC="lm.v ${PICORV32_V:?set PICORV32_V to picorv32.v}"; NMEM=$((2 * NR + 3)) ;;
   *) echo "usage: run.sh [pico_lm|lmdisp]"; exit 2 ;;
 esac
+# only vvp's own "$finish called at ..." line is dropped: every line of the testbench is shown
+# (a plain `grep -v finish` hid "FAIL: program did not finish cleanly"). The verdict is the
+# "TB PASS" line, looked for in the log, never a pipeline's exit status.
+NOFIN='[$]finish called at'
 iverilog -g2012 -s ${D}_tb -o $T/${D}_rtl.vvp ${D}_tb.v $SRC
-vvp -n $T/${D}_rtl.vvp | grep -v finish | tee $T/${D}_rtl.log
-grep -q "TB PASS" $T/${D}_rtl.log
+vvp -n $T/${D}_rtl.vvp | grep -v "$NOFIN" | tee $T/${D}_rtl.log
+grep -q "TB PASS" $T/${D}_rtl.log || { echo "RTL testbench: FAIL"; exit 1; }
 OUT=${D}_synth; [ $D = pico_lm ] && OUT=${D}_rf_synth
 # SYNTH=depth: map with the depth-aware recipe (../synth/depth.abc, docs/synth_depth.md) instead of
 # Yosys' default area script, and write <design>[_rf]_depth_synth.json. Same RTL, vectors and checks.
@@ -36,9 +40,12 @@ grep -E "^ +[0-9]+ +cells$|mem_v2|DFF_P" ${OUT}.stat | head -4
 # the synthesized netlist (memories as yosys' behavioural model) under the same testbench
 iverilog -g2012 -s ${D}_tb -o $T/${D}_gate.vvp ${D}_tb.v ${OUT}.v
 if [ $D = pico_lm ]; then
-  vvp -n $T/${D}_gate.vvp +tv=$T/${D}_gate.tv | grep -v finish | tail -2
+  vvp -n $T/${D}_gate.vvp +tv=$T/${D}_gate.tv | grep -v "$NOFIN" > $T/${D}_gate.log || true
+  tail -2 $T/${D}_gate.log
+  grep -q "TB PASS" $T/${D}_gate.log || { echo "synthesized netlist: testbench FAIL"; grep FAIL $T/${D}_gate.log | head -5; exit 1; }
   cmp -s $T/${D}_gate.tv $D.tv && echo "synthesized netlist: vectors equal the RTL" || { echo "synthesized netlist: vectors DIFFER"; exit 1; }
 else
-  vvp -n $T/${D}_gate.vvp | grep -v finish | tee $T/${D}_gate.log
-  grep -q "TB PASS" $T/${D}_gate.log && echo "synthesized netlist: passes the same vectors"
+  vvp -n $T/${D}_gate.vvp | grep -v "$NOFIN" | tee $T/${D}_gate.log
+  grep -q "TB PASS" $T/${D}_gate.log || { echo "synthesized netlist: testbench FAIL"; exit 1; }
+  echo "synthesized netlist: passes the same vectors"
 fi
