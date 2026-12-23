@@ -59,6 +59,12 @@ pub struct ClockArgs {
     /// Spend half of --burnout-window at the busiest stretch of the workload
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub burnout_hot: bool,
+    /// Fault injection: the lamp under this port bit (`export.output_lamps` /
+    /// `input_lamps`) is a plain solid block in the simulated world. It
+    /// conducts as before and never lights, so the run must fail its lamp
+    /// check (docs/pads.md)
+    #[arg(long)]
+    pub break_lamp: Option<String>,
 }
 
 #[derive(clap::Args, Clone)]
@@ -985,11 +991,35 @@ pub(crate) struct Worlds {
     schem: PathBuf,
     breaks: Vec<celllib::Pos3>,
     origin: celllib::Pos3,
+    lamp: Option<String>,
+}
+
+/// `--break-lamp`: turn the lamp under port bit `name` into a plain solid. The
+/// world was loaded and checked with the lamp in place; from here on the block
+/// conducts as before and never lights.
+pub(crate) fn break_lamp(mc: &mut sim::mc::McSim, name: Option<&str>) -> Result<()> {
+    use mchprs_world::World;
+    let Some(name) = name else { return Ok(()) };
+    let Some(&pos) = mc.lamps.at.get(name) else {
+        anyhow::bail!(
+            "--break-lamp {}: no lamp under that port bit (lamps: {})",
+            name,
+            mc.lamps.at.keys().map(|k| k.as_str()).collect::<Vec<_>>().join(" ")
+        );
+    };
+    println!("FAULT INJECTED: the lamp of {} at {:?} is now {:?}", name, pos, mchprs_blocks::blocks::Block::Sandstone {});
+    mc.world.set_block(pos, mchprs_blocks::blocks::Block::Sandstone {});
+    Ok(())
 }
 
 impl Worlds {
     pub fn new(mc: sim::mc::McSim, schem: &Path, breaks: Vec<celllib::Pos3>, origin: celllib::Pos3) -> Self {
-        Self { first: Some(mc), schem: schem.to_path_buf(), breaks, origin }
+        Self { first: Some(mc), schem: schem.to_path_buf(), breaks, origin, lamp: None }
+    }
+    /// `--break-lamp` for every world handed out.
+    pub fn break_lamp(mut self, name: &Option<String>) -> Self {
+        self.lamp = name.clone();
+        self
     }
     pub fn next(&mut self) -> Result<sim::mc::McSim> {
         use mchprs_world::World;
@@ -1007,12 +1037,34 @@ impl Worlds {
             println!("FAULT INJECTED: removed {:?} at {:?}", mc.world.get_block(at), p);
             mc.world.set_block(at, mchprs_blocks::blocks::Block::Air);
         }
+        break_lamp(&mut mc, self.lamp.as_deref())?;
         Ok(mc)
     }
 }
 
 /// Metrics the sign-off runs record; a sweep run leaves them as they were.
-const SIGNOFF_METRICS: &[&str] = &["lockstep_wrong", "state_wrong", "vectors", "burnouts"];
+const SIGNOFF_METRICS: &[&str] =
+    &["lockstep_wrong", "state_wrong", "vectors", "burnouts", "lamps", "lamp_errors", "lamp_samples", "lamps_toggled"];
+
+/// Pad lamps over a clocked run (`export.output_lamps` / `input_lamps`): every
+/// lamp was judged against its pad at each output sample
+/// (`Engine::advance_to_sample`). Prints the count, records the metrics
+/// `lamps`, `lamp_errors`, `lamp_samples`, `lamps_toggled`, and returns whether
+/// every judged lamp was right (true without lamps). A wrong lamp fails the run.
+pub fn lamp_verdict(eng: &Engine) -> bool {
+    let l = &eng.mc.lamps;
+    let Some(line) = l.line("output samples") else { return true };
+    println!("{}", line);
+    l.metrics();
+    if l.samples == 0 {
+        println!("SIGN-OFF FAIL: pad lamps: the run took no output sample, so no lamp was checked");
+        return false;
+    }
+    if l.wrong_n > 0 {
+        println!("SIGN-OFF FAIL: pad lamps: {} lamp states differ from their pad", l.wrong_n);
+    }
+    l.wrong_n == 0
+}
 
 /// Run the sign-off runs, then the sweeps (each on a fresh world). `once`
 /// returns whether a run passed. The sweeps never change the verdict; a
@@ -1193,7 +1245,8 @@ fn run_wb_mc(
     let bp = BurnPlan::new(&a.clk, dynb.as_ref())?.after(rounds);
     drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
-    let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
+    let mut worlds =
+        Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin).break_lamp(&a.clk.break_lamp);
     let ok = drive_runs(plan, apply, &mut worlds, |run, mc| {
         let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period.saturating_sub(apply) };
@@ -1227,7 +1280,7 @@ fn run_wb_mc(
             }
         }
         bp.verdict(run, &eng, &cx)?;
-        Ok(report.pass() && same && ls_ok)
+        Ok(lamp_verdict(&eng) && report.pass() && same && ls_ok)
     })?;
     if ok {
         hold_verdict(&nl, hold)?;
@@ -1347,7 +1400,9 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
     } else {
         None
     };
-    let mut eng = Engine::new(prep.mc, backend)?;
+    let mut mc = prep.mc;
+    break_lamp(&mut mc, a.clk.break_lamp.as_deref())?;
+    let mut eng = Engine::new(mc, backend)?;
     let rep = clocked::run_clocked_vectors(&mut eng, &tb, cfg, gate.as_mut(), 24, a.verbose)?;
     println!(
         "{}/{} passed (clocked, {:?}, {} rt in {:.2}s = {:.0} rt/s)",
@@ -1371,7 +1426,8 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
             ),
         }
     }
-    if rep.passed < rep.total || rep.first_div.is_some() {
+    let lamps_ok = lamp_verdict(&eng);
+    if rep.passed < rep.total || rep.first_div.is_some() || !lamps_ok {
         crate::run::exit(1);
     }
     hold_verdict(&prep.nl, &hold)
@@ -1440,7 +1496,8 @@ fn cpu_mc_signoff(a: &CpuMcArgs, prep: McPrep, rounds: &BurnRounds) -> Result<()
     let bp = BurnPlan::new(&a.clk, dynb.as_ref())?.after(rounds);
     drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
-    let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
+    let mut worlds =
+        Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin).break_lamp(&a.clk.break_lamp);
     let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
         let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
@@ -1479,7 +1536,7 @@ fn cpu_mc_signoff(a: &CpuMcArgs, prep: McPrep, rounds: &BurnRounds) -> Result<()
             }
         }
         bp.verdict(run, &eng, &cx)?;
-        Ok(report.pass() && same && ls_ok)
+        Ok(lamp_verdict(&eng) && report.pass() && same && ls_ok)
     })?;
     if ok {
         hold_verdict(&nl, &hold)?;
@@ -1550,7 +1607,8 @@ fn run_cpu_programs(
     };
     let bp = BurnPlan::new(&a.clk, dynb.as_ref())?.after(rounds);
     drop(dynb);
-    let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
+    let mut worlds =
+        Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin).break_lamp(&a.clk.break_lamp);
     let swept;
     let cp = if a.sweep_rt.is_empty() {
         cp
@@ -1618,7 +1676,7 @@ fn run_cpu_programs(
             if ok { "OK" } else { "FAIL" }
         );
         bp.verdict(run, &eng, &cx)?;
-        Ok(ok)
+        Ok(lamp_verdict(&eng) && ok)
     })?;
     if ok_all {
         hold_verdict(&nl, hold)?;

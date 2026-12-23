@@ -654,6 +654,8 @@ pub(crate) fn do_pnr(
     cli: &Cli,
 ) -> Result<(placer::Placement, router::RoutingResult)> {
     let celllib = celllib::CellLibrary::for_netlist(netlist);
+    // a lamp key with an output no lamp can show: say so before the route, not at the export
+    export::check_lamp_constants(netlist, export::ExportOpts::from_config())?;
     // Diagnostic overrides for the capacity fast loop (never set in normal
     // runs). AGNI_VIA_PENALTY tunes the A* staircase cost — lowering it lets
     // routes spread into the empty upper layers instead of jamming y=0.
@@ -807,7 +809,12 @@ fn run_lvs(
         anyhow::ensure!(v.len() == 3, "--edit position wants x,y,z");
         edits.push((celllib::Pos3::new(v[0], v[1], v[2]), b.to_string()));
     }
-    let opts = lvs::Opts { max_examples: config::get().signoff.drc_examples, extract: extract_out.is_some(), edits };
+    let opts = lvs::Opts {
+        max_examples: config::get().signoff.drc_examples,
+        extract: extract_out.is_some(),
+        edits,
+        lamps: export::ExportOpts::from_config(),
+    };
     let rep = lvs::check_file(&nl, &lib, schem, &opts)?;
     print!("{}", rep.summary());
     if let Some(p) = extract_out {
@@ -1186,10 +1193,6 @@ fn run_sim_mc(
     let tb = sim::parse_test_vectors(testbench_path)?;
     let mut total = 0;
     let mut passed = 0;
-    // pad lamps (export.output_lamps / input_lamps): wrong states, and which
-    // lamps the vectors showed lit and dark
-    let mut lamp_wrong = 0usize;
-    let mut lamp_seen: std::collections::BTreeMap<String, (bool, bool)> = Default::default();
 
     for (i, tv) in tb.vectors.iter().enumerate() {
         let inputs: Vec<(&str, bool)> = tv.inputs.iter().map(|(n, v)| (n.as_str(), *v)).collect();
@@ -1201,12 +1204,6 @@ fn run_sim_mc(
         total += 1;
         if pass {
             passed += 1;
-        }
-        for (name, on, lit) in mc.lamp_states() {
-            lamp_wrong += (on != lit) as usize;
-            let e = lamp_seen.entry(name).or_insert((false, false));
-            e.0 |= lit;
-            e.1 |= !lit;
         }
 
         let status = if pass { "PASS" } else { "FAIL" };
@@ -1236,18 +1233,11 @@ fn run_sim_mc(
 
     println!("{}", mc.burn.line("sim-mc run, interpreted engine"));
     println!("{}/{} passed (in MCHPRS)", passed, total);
-    if !lamp_seen.is_empty() {
-        let both = lamp_seen.values().filter(|v| v.0 && v.1).count();
-        println!(
-            "pad lamps: {} lamps, {} wrong states over {} vectors (a wrong lamp fails its vector); {} seen both lit and dark",
-            lamp_seen.len(),
-            lamp_wrong,
-            total,
-            both
-        );
-        run::metric("lamps", lamp_seen.len());
-        run::metric("lamp_errors", lamp_wrong);
-        run::metric("lamps_toggled", both);
+    // pad lamps (export.output_lamps / input_lamps): judged against their pads
+    // after every vector (`McSim::run_test_vector`); a wrong lamp fails its vector
+    if let Some(line) = mc.lamps.line("vectors") {
+        println!("{}", line);
+        mc.lamps.metrics();
     }
     run::metric("vectors", format!("{}/{}", passed, total));
     run::metric("burnouts", mc.burn.burnouts);

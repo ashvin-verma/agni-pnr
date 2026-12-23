@@ -201,7 +201,7 @@ impl Srv {
                     outputs: HashMap::new(),
                     clock_pins: Vec::new(),
                     consts: HashMap::new(),
-                    lamps: HashMap::new(),
+                    lamps: Default::default(),
                     now: 0,
                     burn: Default::default(),
                 });
