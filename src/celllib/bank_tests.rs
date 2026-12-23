@@ -179,8 +179,8 @@ fn bank_shapes() {
             }
             let nb = (s.words() as i64) * bits as i64;
             println!(
-                "BANK|shape|{}|bits {}|box {}x{}x{}|{:.2} blocks3 per bit|placed {} ({:.2} per bit)|head {} rows|access {} setup {} hold {} high {}|d_min {}|first row {}..{}|output row open {}..{}, hold {}|floor {} raw, x 1.10 = {}|ticks per game tick <= {}",
-                name(&s), nb, w, h, d, (w * h * d) as f64 / nb as f64, def.blocks.len(), def.blocks.len() as f64 / nb as f64, info.z_head,
+                "BANK|shape|{}|tw {} pad {} trim {}|bits {}|box {}x{}x{}|{:.2} blocks3 per bit|placed {} ({:.2} per bit)|head {} rows|access {} setup {} hold {} high {}|d_min {}|first row {}..{}|output row open {}..{}, hold {}|floor {} raw, x 1.10 = {}|ticks per game tick <= {}",
+                name(&s), info.tw, info.pad, info.trim, nb, w, h, d, (w * h * d) as f64 / nb as f64, def.blocks.len(), def.blocks.len() as f64 / nb as f64, info.z_head,
                 t.rf.access, t.rf.setup, t.rf.hold, t.rf.min_high, t.d_min, t.row1_min, t.row1_ready, t.out_open, t.out_close, t.out_hold,
                 t.period_floor, (t.period_floor as f64 * 1.10).ceil(), t.tick_peak
             );

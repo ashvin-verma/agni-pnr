@@ -587,7 +587,8 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
 
     // ---- rows
     let z_lk2 = 12;
-    let zr0 = (xr + 2).max(z_lk2 + 3);
+    // the rows pass over the X1 chain (y 0): they start behind LK2's crossing
+    let zr0 = z_lk2 + 3;
     let rail_row = |i: i32| zr0 + ROW_Z * (sb - 1 - i);
     let zd = zr0 + ROW_Z * sb;
     // the band's stages, and the rows free over their repeater chains (after
@@ -607,7 +608,7 @@ fn layout(spec: &BankSpec, data: Option<&[u64]>, tw: i32, pad: i32, trim: i32) -
     // others), the last ones over the band
     let n_dec = if planes > 1 { planes } else { 0 };
     let late = n_dec.min(free.len() as i32);
-    let zlt = zd + ROW_Z * (n_dec - late) - 1; // the launch line's crossing to column 0
+    let zlt = (zd + ROW_Z * (n_dec - late) - 1).max(xr + 1); // the launch line's crossing to column 0
     let zs0 = zlt + 1;
     for z in stage_z.iter_mut() {
         *z += zs0;

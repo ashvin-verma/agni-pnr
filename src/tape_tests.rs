@@ -13,8 +13,8 @@ use std::collections::HashMap;
 
 const DESIGN: &str = "examples/tape/tapesum_synth.json";
 
-/// A 32 x 3,584 bank's timing as estimated in docs/dense_rom.md (not
-/// measured: the tests only need numbers of the right size).
+/// Made-up numbers of a slow bank: a long inner path and a first row that is
+/// ready only just before the next fall, the hard case for the windows.
 fn timing() -> BankTiming {
     BankTiming {
         rf: RfTiming { access: 49, setup: 4, hold: 10, min_high: 25 },
@@ -106,19 +106,23 @@ fn tape_lowering_rejects_what_the_macro_cannot_do() {
 fn tape_shape_choice() {
     let pick = |depth, lat, forced, target| CellLibrary::tape_shape_for(depth, 32, lat, 12, forced, target, 1.10).unwrap();
     let s = |slots, stacks, planes, latency| BankSpec { bits: 32, slots, stacks, planes, latency, tier: 12 };
-    // the default bank: 7 planes of 16 stacks of 32 words, floor estimate 219 rt -> 241 with the margin
-    assert_eq!(pick(3584, 2, None, None), s(32, 16, 7, 2));
-    assert_eq!(crate::celllib::bank::floor_of(&s(32, 16, 7, 2)), 219);
-    assert_eq!(pick(3584, 2, None, Some(263)), s(32, 16, 7, 2));
-    assert_eq!(pick(3584, 2, None, Some(241)), s(32, 16, 7, 2));
-    // a faster target: 16 words per plane (floor estimate 187 -> 206)
-    assert_eq!(crate::celllib::bank::floor_of(&s(16, 32, 7, 2)), 187);
-    assert_eq!(pick(3584, 2, None, Some(240)), s(16, 32, 7, 2));
+    // the default bank: 7 planes of 16 stacks of 32 words
+    let (dense, fast) = (s(32, 16, 7, 2), s(16, 32, 7, 2));
+    let need = |b: &BankSpec| (crate::celllib::bank::floor_of(b) as f64 * 1.10).ceil() as u32;
+    let (nd, nf) = (need(&dense), need(&fast));
+    assert!(nf < nd && nd < 200, "sign-off floors {} and {} rt", nd, nf);
+    assert_eq!(pick(3584, 2, None, None), dense);
+    assert_eq!(pick(3584, 2, None, Some(263)), dense);
+    assert_eq!(pick(3584, 2, None, Some(nd)), dense);
+    // a faster target: 16 words per plane
+    assert_eq!(pick(3584, 2, None, Some(nd - 1)), fast);
     // no shape meets it: the one with the lower floor
-    assert_eq!(pick(3584, 2, None, Some(150)), s(16, 32, 7, 2));
+    assert_eq!(pick(3584, 2, None, Some(nf - 1)), fast);
+    // too deep for 16 words per plane: the dense one, whatever the target
+    assert_eq!(pick(7168, 2, None, Some(50)), s(32, 32, 7, 2));
     // forced, and the bank without an output row
-    assert_eq!(pick(3584, 2, Some(16), None), s(16, 32, 7, 2));
-    assert_eq!(pick(3584, 2, Some(32), Some(100)), s(32, 16, 7, 2));
+    assert_eq!(pick(3584, 2, Some(16), None), fast);
+    assert_eq!(pick(3584, 2, Some(32), Some(100)), dense);
     assert_eq!(pick(1792, 1, None, None), s(16, 16, 7, 1));
     assert_eq!(pick(1792, 1, Some(32), None), s(32, 8, 7, 1));
     // the netlist's address pins (clog2 depth) are the macro's for every depth the lowering takes
