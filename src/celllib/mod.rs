@@ -167,9 +167,10 @@ impl CellLibrary {
         }
         // ROM macros register their address in falling-launch flops, so the
         // design's flops must launch on the fall too
-        if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_ROM_")) && !lib.dff_fall {
+        let tape = crate::netlist::tape::PREFIX;
+        if nl.cells.iter().any(|c| c.cell_type.starts_with("$__AGNI_ROM_") || c.cell_type.starts_with(tape)) && !lib.dff_fall {
             if matches!(dff, DffMode::Classic | DffMode::Pulse) {
-                panic!("ROM macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
+                panic!("ROM and tape macros need the falling-launch flops (synthesis.dff = {} was given)", dff.as_str());
             }
             lib.use_dff_fall();
         }
@@ -181,8 +182,164 @@ impl CellLibrary {
                 let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
                 lib.add_rom(&c.cell_type, init);
             }
+            if c.cell_type.starts_with(tape) && !lib.cells.contains_key(&c.cell_type) {
+                let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
+                lib.add_tape(&c.cell_type, init);
+            }
         }
         lib
+    }
+
+    /// The shape of a tape bank of `depth` words: `macros.tape_slots` if
+    /// set. Else, with an output row (LATENCY 2), the densest of 32 and 16
+    /// words per plane whose estimated period floor x the sign-off margin
+    /// is at or below the target period (`signoff.period.period_rt`; no
+    /// target: 32, and the floor enters the STA like any other path).
+    /// Without the output row the access is on the design's own paths: 16.
+    pub fn tape_shape(depth: usize, bits: i32, latency: i32, tier: i32) -> Result<bank::BankSpec, String> {
+        let cfg = crate::config::get();
+        Self::tape_shape_for(depth, bits, latency, tier, cfg.macros.tape_slots, cfg.signoff.period.period_rt, cfg.signoff.period.margin)
+    }
+
+    /// `tape_shape` with the three settings it reads given: `forced` =
+    /// `macros.tape_slots`, `target` = the target period, `margin`.
+    pub fn tape_shape_for(
+        depth: usize,
+        bits: i32,
+        latency: i32,
+        tier: i32,
+        forced: Option<i32>,
+        target: Option<u32>,
+        margin: f64,
+    ) -> Result<bank::BankSpec, String> {
+        let shape = |slots: i32| {
+            bank::shape(depth, bits, slots, latency, tier)
+                .ok_or_else(|| format!("no tape bank of {} words x {} bits with {} words per plane (latency {})", depth, bits, slots, latency))
+        };
+        if let Some(s) = forced {
+            return shape(s);
+        }
+        if latency < 2 {
+            return shape(16);
+        }
+        let dense = shape(32);
+        let (Ok(d), Some(target)) = (&dense, target) else { return dense.or_else(|_| shape(16)) };
+        let fits = |s: &bank::BankSpec| (bank::floor_estimate(s) as f64 * margin).ceil() <= target as f64;
+        if fits(d) {
+            return dense;
+        }
+        match shape(16) {
+            // 16 words per plane meet the target, or at least come closer
+            Ok(s) if fits(&s) || bank::floor_estimate(&s) < bank::floor_estimate(d) => Ok(s),
+            _ => dense,
+        }
+    }
+
+    /// Test library for a netlist whose only macros are tape banks: each
+    /// bank is a stand-in without blocks (pins in two rows, the first row's
+    /// bits under the D pins) with the given timing. For everything that
+    /// does not need the built macro: gate model, lockstep plan, STA.
+    #[cfg(test)]
+    pub(crate) fn with_fake_tapes(nl: &crate::netlist::Netlist, bt: bank::BankTiming) -> Self {
+        let mut lib = Self::new();
+        lib.use_dff_fall();
+        for c in nl.cells.iter().filter(|c| c.cell_type.starts_with(crate::netlist::tape::PREFIX)) {
+            if lib.cells.contains_key(&c.cell_type) {
+                continue;
+            }
+            let t = &c.cell_type;
+            let name = crate::netlist::tape::parse_name(t).unwrap();
+            let tier = rom::ROM_TIER_D;
+            let spec = Self::tape_shape(name.depth, name.bits, name.latency, tier).unwrap();
+            assert_eq!(spec.abits() as usize, crate::netlist::tape::addr_bits(name.depth));
+            let init = c.parameters.get("INIT").map(|s| s.as_str()).unwrap_or("");
+            let mut data = rom::contents_from_init(init, name.depth, name.bits as usize);
+            data.resize(spec.words(), 0);
+            let mut ports = vec![mem::in_port_at("C", 0, 0), mem::in_port_at("EN", 2, 0)];
+            for i in 0..spec.abits() {
+                ports.push(mem::in_port_at(&format!("A[{}]", i), 4 + 2 * i, 0));
+            }
+            for b in 0..spec.bits {
+                ports.push(mem::out_port_at(&format!("D[{}]", b), 2 * b, 8));
+            }
+            let width = (4 + 2 * spec.abits()).max(2 * spec.bits);
+            let def = CellDef { name: t.clone(), width, height: 4, depth: 9, delay_ticks: bt.rf.access as u32, ports, blocks: Vec::new() };
+            let meta = bank::BankMeta {
+                spec: spec.clone(),
+                data,
+                flop_c: Vec::new(),
+                flop_q: Vec::new(),
+                flop_d: Vec::new(),
+                row1: (0..spec.bits).map(|b| Pos3::new(2 * b, -3, 6)).collect(),
+                row2: if spec.latency >= 2 { (0..spec.bits).map(|b| Pos3::new(2 * b, 0, 8)).collect() } else { Vec::new() },
+            };
+            lib.cells.insert(t.clone(), def);
+            lib.macros.insert(
+                t.clone(),
+                mem::MacroInfo { timing: bt.rf, kind: mem::MacroKind::Tape(std::sync::Arc::new(meta), bt), tier, keepout: Vec::new() },
+            );
+        }
+        lib
+    }
+
+    /// Generate a tape bank macro (`bank::bank`) from the words the
+    /// lowering read from the image (`netlist::tape`). Timing and its
+    /// MCHPRS proof: `bank::timing`.
+    fn add_tape(&mut self, t: &str, init: &str) {
+        let name = crate::netlist::tape::parse_name(t).unwrap_or_else(|| panic!("bad tape macro name {}", t));
+        if mem::macro_tier() == 0 {
+            panic!("{}: tape macros are tier-only (macros.placement = edge is not supported)", t);
+        }
+        let tier = rom::ROM_TIER_D;
+        let spec = Self::tape_shape(name.depth, name.bits, name.latency, tier).unwrap_or_else(|e| panic!("{}: {}", t, e));
+        let pins = crate::netlist::tape::addr_bits(name.depth);
+        if spec.abits() as usize != pins {
+            panic!("{}: the shape has {} address pins, the netlist cell {}", t, spec.abits(), pins);
+        }
+        let mut data = rom::contents_from_init(init, name.depth, name.bits as usize);
+        data.resize(spec.words(), 0);
+        let bt = bank::timing(&spec, &data).unwrap_or_else(|e| panic!("{}: tape bank proof failed: {:#}", t, e));
+        let (mut def, meta, _) = bank::bank(&spec, &data);
+        def.name = t.to_string();
+        def.delay_ticks = bt.rf.access as u32;
+        for port in def.ports.iter_mut() {
+            match port.direction {
+                PortDirection::Input => port.min_strength = input_min_strength(&def.blocks, port.position),
+                PortDirection::Output => port.drive_strength = output_drive_strength(&def.blocks, port.position),
+            }
+        }
+        let keepout = mem::logic_keepout(&def);
+        log::info!(
+            "macro {}: tape bank {} words x {} bits ({} planes x {} stacks x {} words, latency {}), {}x{}x{} blocks ({} placed), D final {} rt and first moves {} rt after the fall, inputs setup {} / hold {} rt, high >= {} rt, period floor {} rt raw, at most {} scheduled ticks per game tick, tier {} below the logic",
+            t, name.depth, name.bits, spec.planes, spec.stacks, spec.slots, spec.latency, def.width, def.height, def.depth,
+            def.blocks.len(), bt.rf.access, bt.d_min, bt.rf.setup, bt.rf.hold, bt.rf.min_high, bt.period_floor, bt.tick_peak, tier
+        );
+        self.cells.insert(t.to_string(), def);
+        self.macros.insert(
+            t.to_string(),
+            mem::MacroInfo { timing: bt.rf, kind: mem::MacroKind::Tape(std::sync::Arc::new(meta), bt), tier, keepout },
+        );
+    }
+
+    /// Earliest change of a macro's outputs after C falls at its pin: what
+    /// the macro states (`MacroInfo::out_min`), else the clock-to-Q of the
+    /// falling-launch flop its inputs are registered in.
+    pub fn macro_out_min(&self, t: &str) -> i32 {
+        let c2q = self.get("$_DFF_P_").map_or(1, |d| d.delay_ticks as i32);
+        self.macros.get(t).and_then(|m| m.out_min()).map_or(c2q, |d| d.max(c2q))
+    }
+
+    /// Raw least period of the library's macros by themselves
+    /// (`MacroInfo::period_floor`); 0 without tape banks.
+    pub fn macro_period_floor(&self) -> i32 {
+        self.macros.values().map(|m| m.period_floor()).max().unwrap_or(0)
+    }
+
+    /// Bound on the scheduled block ticks of one cell of type `t` in one
+    /// game tick, where its generator states one (tape banks); a design
+    /// rule adds them over the cells that can fire in the same clock.
+    pub fn macro_tick_peak(&self, t: &str) -> u32 {
+        self.macros.get(t).map_or(0, |m| m.tick_peak())
     }
 
     /// Generate a ROM macro from its `$mem_v2` INIT bits. Timing: static

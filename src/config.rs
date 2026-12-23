@@ -216,6 +216,11 @@ section!(Macros {
     /// blocks³ per bit in the array instead of 48, access 3 rt per word of a plane.
     /// unset = the classic ROM
     rom_wave: Option<i32> = None,
+    /// tape banks (docs/dense_rom.md): words per plane of one stack, 16 or 32, for
+    /// every bank. unset = 32 with an output row (LATENCY 2) unless its period floor
+    /// x `signoff.period.margin` is above `signoff.period.period_rt` and 16 words
+    /// meet it; 16 without the output row (`CellLibrary::tape_shape`)
+    tape_slots: Option<i32> = None,
     /// stacked layers (3 or more): macros whose bodies go inside the stack instead of under
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)
@@ -1043,6 +1048,11 @@ impl Config {
         }
         if !(self.place.wall_weight >= 0.0) {
             bail!("place.wall_weight = {}: expected 0 (off) or a positive weight", self.place.wall_weight);
+        }
+        if let Some(s) = self.macros.tape_slots {
+            if s != 16 && s != 32 {
+                bail!("macros.tape_slots = {}: 16 or 32 words per plane", s);
+            }
         }
         for (k, v) in [("stack_step_gain", self.macros.stack_step_gain), ("stack_min_gain", self.macros.stack_min_gain)] {
             if !(0.0..1.0).contains(&v) {

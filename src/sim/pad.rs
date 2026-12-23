@@ -228,7 +228,7 @@ impl Graph {
                         g.r0[q] = g.r0[q].max(cl + delay);
                         if mac {
                             // a macro's outputs move after the fall, no earlier than its input flops' clock-to-Q
-                            g.e0[q] = g.e0[q].min(ce + c2q);
+                            g.e0[q] = g.e0[q].min(ce + c2q.max(lib.macro_out_min(&c.cell_type)));
                         } else if fall && p.name == "Q" {
                             g.e0[q] = g.e0[q].min(ce + delay);
                         }

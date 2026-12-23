@@ -832,6 +832,10 @@ pub enum MacroKind {
     Rf(std::sync::Arc<RfMeta>),
     /// ROM (`rom::rom`), contents in the metadata
     Rom(std::sync::Arc<super::rom::RomMeta>),
+    /// tape bank (`bank::bank`): a ROM with a read enable and, with LATENCY
+    /// 2, an output row; its own timing besides `MacroInfo::timing`
+    /// (= `BankTiming::rf`)
+    Tape(std::sync::Arc<super::bank::BankMeta>, super::bank::BankTiming),
 }
 
 /// A generated macro as the flow uses it.
@@ -843,6 +847,32 @@ pub struct MacroInfo {
     pub tier: i32,
     /// cell-relative (x0, z0, x1, z1) rectangles closed to the logic tier
     pub keepout: Vec<[i32; 4]>,
+}
+
+impl MacroInfo {
+    /// The tape bank's own timing (None for the other macros).
+    pub fn tape(&self) -> Option<&super::bank::BankTiming> {
+        match &self.kind {
+            MacroKind::Tape(_, t) => Some(t),
+            _ => None,
+        }
+    }
+    /// Raw (no margin) least period the macro works at by itself: a tape
+    /// bank with an output row takes the word launched by one fall of C at
+    /// the next fall (`BankTiming::period_floor`); 0 for every other macro.
+    pub fn period_floor(&self) -> i32 {
+        self.tape().map_or(0, |t| t.period_floor)
+    }
+    /// Earliest change of an output after C falls, if the macro states one
+    /// (else the caller's bound: the input flop's clock-to-Q).
+    pub fn out_min(&self) -> Option<i32> {
+        self.tape().map(|t| t.d_min)
+    }
+    /// Bound on the macro's scheduled block ticks in one game tick (0 =
+    /// not stated).
+    pub fn tick_peak(&self) -> u32 {
+        self.tape().map_or(0, |t| t.tick_peak)
+    }
 }
 
 /// Depth of the macro body below the pin layer in tier mode: the body's

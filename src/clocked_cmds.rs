@@ -152,7 +152,7 @@ pub struct McPrep {
 
 pub(crate) fn prepare_mc(netlist_path: &Path, cli: &Cli) -> Result<McPrep> {
     let json_str = std::fs::read_to_string(netlist_path)?;
-    let nl = netlist::parse_yosys_json(&json_str)?;
+    let nl = netlist::parse_yosys_json_at(&json_str, netlist_path)?;
     let celllib = if cli.fabric == "lattice" {
         celllib::CellLibrary::new()
     } else {
@@ -937,6 +937,7 @@ pub(crate) fn clock_plan(
         }
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
+    st.check_macro_floor(period, clk.sta_margin)?;
     let structural = period.max(obs);
     let run = |period, check| Run { period, check, frac: None, burn: false };
     let mut runs = if !lockstep_gate {
@@ -959,13 +960,14 @@ pub(crate) fn clock_plan(
         })
         .collect();
     println!(
-        "CLOCK: raw STA {} rt (reg2reg {} + launch {}, in2reg {} + apply {}, clk2out {}, in2out {}) x margin {} -> sign-off period {} rt ({}); every pin settled from {} rt (register paths {}, input paths {}){}; rule before 2026-12-03: max(raw x 1.25, settled) = {} rt",
-        raw, st.reg2reg, st.launch, st.in2reg, apply, st.clk2out, st.in2out, clk.sta_margin, period,
+        "CLOCK: raw STA {} rt (reg2reg {} + launch {}, in2reg {} + apply {}, clk2out {}, in2out {}{}) x margin {} -> sign-off period {} rt ({}); every pin settled from {} rt (register paths {}, input paths {}){}; rule before 2026-12-03: max(raw x 1.25, settled) = {} rt",
+        raw, st.reg2reg, st.launch, st.in2reg, apply, st.clk2out, st.in2out, st.macro_floor_note(raw), clk.sta_margin, period,
         if two { "state, macro contents and ports at speed" } else { "every pin" },
         obs, st.settle_l() + 2, apply as i32 + st.in_settle + 2,
         if lockstep_gate && two && structural > period { format!(", checked at {} rt", structural) } else { String::new() },
         classic
     );
+
     if st.port_lead > 0 {
         println!(
             "PORT clock: tree (source-synchronous I/O): inputs apply {} rt and outputs are sampled at {} rt after each lever rise (the I/O frame lags the lever by the earliest clock arrival, {} rt = the port latency)",
@@ -1292,6 +1294,10 @@ pub fn run_sim_mc_clocked(a: &ClockedArgs, cli: &Cli) -> Result<()> {
         }
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
+    st.check_macro_floor(period, a.clk.sta_margin)?;
+    if st.macro_floor > 0 {
+        println!("CLOCK: raw STA {} rt (paths{})", st.suggested_period(), st.macro_floor_note(st.suggested_period()));
+    }
     let in_lead = a.clk.in_lead_rt.unwrap_or(st.suggested_in_lead());
     let high = a
         .clk

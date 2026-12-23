@@ -120,7 +120,8 @@ pub fn analyze(
                 // outputs launch after the fall; the earliest possible change
                 // is bounded below by the input flop's clock-to-Q (the macro
                 // registers its inputs in falling-launch flops)
-                let c2q = lib.get("$_DFF_P_").map_or(1, |d| d.delay_ticks as i32);
+                // (a tape bank states the earliest change itself, `BankTiming::d_min`)
+                let c2q = lib.macro_out_min(&c.cell_type);
                 for p in def.ports.iter().filter(|p| p.direction == PortDirection::Output) {
                     if let Some(q) = conn(&p.name) {
                         flops.push((c.id, q, c2q + launch_offset, true));
@@ -326,7 +327,7 @@ pub fn dump(nl: &Netlist, lib: &CellLibrary, pl: &Placement, rt: &RoutingResult,
                 launch.push(json!([c.id, q, def.delay_ticks, fall, def.delay_ticks]));
             }
             if lib.macros.contains_key(&c.cell_type) {
-                let c2q = lib.get("$_DFF_P_").map_or(1, |d| d.delay_ticks as i32);
+                let c2q = lib.macro_out_min(&c.cell_type);
                 for p in def.ports.iter().filter(|p| p.direction == PortDirection::Output) {
                     if let Some(q) = net(&p.name) {
                         launch.push(json!([c.id, q, c2q, true, def.delay_ticks]));

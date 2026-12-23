@@ -70,6 +70,16 @@ fn bit_to_net_id(bit: &serde_json::Value) -> Option<NetId> {
 }
 
 pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
+    parse_at(json_str, None)
+}
+
+/// The same for a netlist read from `file`: a tape bank's image
+/// (`netlist::tape`) is taken relative to the file's directory.
+pub fn parse_yosys_json_at(json_str: &str, file: impl AsRef<std::path::Path>) -> Result<Netlist> {
+    parse_at(json_str, Some(file.as_ref()))
+}
+
+fn parse_at(json_str: &str, file: Option<&std::path::Path>) -> Result<Netlist> {
     let yosys: YosysJson = serde_json::from_str(json_str).context("failed to parse Yosys JSON")?;
 
     if yosys.modules.is_empty() {
@@ -80,6 +90,7 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
         yosys.modules.into_iter().next().unwrap()
     } else {
         // prefer module with "top" attribute, else first
+        // (a black box such as `agni_tape_bank` is a module without cells)
         yosys
             .modules
             .into_iter()
@@ -99,7 +110,7 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
     // otherwise randomize cell ids -> placement -> the entire routing
     // result run-to-run. Sort by cell name for a stable, reproducible flow.
     // `$scopeinfo` is yosys bookkeeping left by `flatten`, not hardware.
-    let lowered = lower_memories(&module.cells)?;
+    let lowered = lower_memories(&module.cells, file)?;
     let mut ordered_cells: Vec<(&String, &YosysCell)> =
         lowered.iter().filter(|(_, c)| c.cell_type != "$scopeinfo").collect();
     ordered_cells.sort_by(|a, b| a.0.cmp(b.0));
@@ -243,10 +254,16 @@ pub fn parse_yosys_json(json_str: &str) -> Result<Netlist> {
 /// (RD_COLLISION_X_MASK) - the macro is write-first.
 /// Without it (`synthesis.memories.regfile: none`), a `$mem_v2` cell is
 /// passed through unchanged and `CellLibrary::check_netlist` rejects it.
-fn lower_memories(cells: &HashMap<String, YosysCell>) -> Result<HashMap<String, YosysCell>> {
+fn lower_memories(cells: &HashMap<String, YosysCell>, file: Option<&std::path::Path>) -> Result<HashMap<String, YosysCell>> {
     let on = crate::config::get().synthesis.memories.regfile == crate::config::RegfileMap::Macro;
     let mut out = HashMap::with_capacity(cells.len());
+    // image files of the tape banks, read once each
+    let mut images: HashMap<std::path::PathBuf, Vec<Option<String>>> = HashMap::new();
     for (name, c) in cells {
+        if c.cell_type == super::tape::MODULE {
+            out.insert(name.clone(), lower_tape(name, c, file, &mut images)?);
+            continue;
+        }
         // a memory without write ports is a ROM: always lowered
         if c.cell_type == "$mem_v2" && param_int(c, "WR_PORTS").ok() == Some(0) {
             out.insert(name.clone(), lower_rom(name, c)?);
@@ -271,7 +288,85 @@ fn param_bits(c: &YosysCell, k: &str) -> String {
 
 fn param_int(c: &YosysCell, k: &str) -> Result<u64> {
     let b = param_bits(c, k);
-    u64::from_str_radix(&b, 2).with_context(|| format!("$mem_v2 parameter {} = {:?}", k, b))
+    u64::from_str_radix(&b, 2).with_context(|| format!("{} parameter {} = {:?}", c.cell_type, k, b))
+}
+
+/// An `agni_tape_bank` black box (`examples/tape/agni_tape_bank.v`) becomes
+/// one `$__AGNI_TAPE_{depth}x{bits}_L{latency}_{hash}` macro cell
+/// (`celllib::bank`) with ports C, EN, A[i], D[b] and its words in INIT.
+/// The lowering reads the image file (`netlist::tape`: path rule, format)
+/// and records it as an input of the run.
+fn lower_tape(
+    name: &str,
+    c: &YosysCell,
+    file: Option<&std::path::Path>,
+    images: &mut HashMap<std::path::PathBuf, Vec<Option<String>>>,
+) -> Result<YosysCell> {
+    use super::tape;
+    let fail = |why: String| -> Result<YosysCell> { bail!("tape bank {}: {}", name, why) };
+    let int = |k: &str| -> Result<usize> { Ok(param_int(c, k).with_context(|| format!("tape bank {}", name))? as usize) };
+    let (width, depth, latency) = (int("WIDTH")?, int("DEPTH")?, int("LATENCY")?);
+    let (offset, lsb, line_bits, lines) = (int("OFFSET")?, int("LSB")?, int("LINE_BITS")?, int("LINES")?);
+    if width == 0 || width > 64 {
+        return fail(format!("WIDTH {} (need 1..64)", width));
+    }
+    if !(1..=2).contains(&latency) {
+        return fail(format!("LATENCY {} (the macro has 1 or 2; agni_tape.v adds registers for more)", latency));
+    }
+    if depth < tape::MIN_DEPTH || depth > 7 << 11 {
+        return fail(format!("DEPTH {} (need {}..{})", depth, tape::MIN_DEPTH, 7 << 11));
+    }
+    if lsb + width > line_bits {
+        return fail(format!("LSB {} + WIDTH {} exceeds LINE_BITS {}", lsb, width, line_bits));
+    }
+    let image = match c.parameters.get("IMAGE") {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => return fail("no IMAGE parameter".into()),
+    };
+    let path = tape::image_path(&image, file).with_context(|| format!("tape bank {}", name))?;
+    if !images.contains_key(&path) {
+        let text = std::fs::read_to_string(&path).with_context(|| format!("tape bank {}: image {}", name, path.display()))?;
+        let img = tape::parse_image(&text).with_context(|| format!("tape bank {}: image {}", name, path.display()))?;
+        crate::run::add_input(&path);
+        images.insert(path.clone(), img);
+    }
+    let words = tape::bank_words(&images[&path], lines, line_bits, offset, depth, lsb, width)
+        .with_context(|| format!("tape bank {}: image {}", name, path.display()))?;
+    let conn = |k: &str| -> Vec<serde_json::Value> { c.connections.get(k).cloned().unwrap_or_default() };
+    let (clk, en, addr, q) = (conn("clk"), conn("en"), conn("addr"), conn("q"));
+    let ab = tape::addr_bits(depth);
+    if clk.len() != 1 || en.len() != 1 || addr.len() != ab || q.len() != width {
+        return fail(format!(
+            "port widths clk {} en {} addr {} q {} do not match DEPTH/WIDTH (need 1, 1, {}, {})",
+            clk.len(), en.len(), addr.len(), q.len(), ab, width
+        ));
+    }
+    let mut connections = HashMap::new();
+    let mut port_directions = HashMap::new();
+    let mut add = |k: String, v: &serde_json::Value, out: bool| {
+        port_directions.insert(k.clone(), if out { "output" } else { "input" }.to_string());
+        connections.insert(k, vec![v.clone()]);
+    };
+    add("C".into(), &clk[0], false);
+    add("EN".into(), &en[0], false);
+    for (i, a) in addr.iter().enumerate() {
+        add(format!("A[{}]", i), a, false);
+    }
+    for (b, d) in q.iter().enumerate() {
+        add(format!("D[{}]", b), d, true);
+    }
+    if let Some((k, _)) = connections
+        .iter()
+        .find(|(k, v)| port_directions[*k] == "input" && matches!(v[0], serde_json::Value::String(_)))
+    {
+        return fail(format!("input {} is a constant", k));
+    }
+    let init = tape::init_bits(&words, width);
+    let h = crate::celllib::rom::contents_hash(&init);
+    let mut parameters = HashMap::new();
+    parameters.insert("INIT".to_string(), serde_json::Value::String(init));
+    parameters.insert("IMAGE".to_string(), serde_json::Value::String(path.display().to_string()));
+    Ok(YosysCell { cell_type: tape::cell_type(depth, width, latency as u64, h), parameters, port_directions, connections })
 }
 
 /// A `$mem_v2` with no write port (`initial $readmemh(...)` + a clocked
