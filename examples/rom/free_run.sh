@@ -13,8 +13,12 @@
 #   BIN (agni-pnr binary), PY (python with numpy), SIDE (auto|north|west: where the generator
 #   comes to the clk pad from, clockgen.py gen --side), TORTURE_STEP (every n-th phase in the
 #   lever torture, default 1) from the environment.
-# Run from the repo root through tmp/heavy.sh. Exit 0 = every check passed.
-set -e
+# Run from the repo root through tmp/heavy.sh. Exit 0 = every stage ran and every check passed.
+#
+# pipefail: every sim-world call below is piped into a grep that keeps its summary lines.
+# sim-world prints its summary and its burnout line and only then exits non-zero on a burnout;
+# without pipefail the pipeline's status was grep's, and the script went on to check the trace.
+set -eo pipefail
 RUN=$1; O=$2; N=${3:-1100}
 BIN=${BIN:-./target/release/agni-pnr}; PY=${PY:-python}
 HERE=$(dirname "$0"); GEN="$PY $HERE/../../tools/mc/clockgen.py"
