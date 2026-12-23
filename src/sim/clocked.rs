@@ -60,6 +60,22 @@ pub struct Engine {
     pub compile_secs: f64,
     /// `mc.now` at construction (the torch monitor's clock runs on from it)
     mc_off: u64,
+    /// VAN.BURN.2 from redpiler's torch turn-off log (`with_torch_log`): the rt
+    /// ranges [start, end) whose turn-offs go to `mc.burn` (sorted, disjoint);
+    /// None = the log is off
+    torch_log: Option<Vec<(u64, u64)>>,
+    /// rt measured through the log
+    pub logged_rt: u64,
+    /// `now` at the last compile: redpiler counts its ticks from the compile
+    rp_t0: u64,
+    /// scheduled ticks redpiler had run at the last tick (VAN.TICK.1 counts the difference)
+    rp_ticks: u64,
+    offs_buf: Vec<(BlockPos, u64)>,
+    /// when the engine was built (wall time of a run, for the burnout report)
+    pub born: Instant,
+    /// the last output sample instant at which the pad lamps were judged
+    /// (`advance_to_sample`; a harness may ask for one instant several times)
+    lamp_t: Option<u64>,
 }
 
 /// Level checks scheduled at exact ticks: `advance_to` reads every probe
@@ -113,6 +129,13 @@ impl Engine {
             compiles: 0,
             compile_secs: 0.0,
             mc_off: 0,
+            torch_log: None,
+            logged_rt: 0,
+            rp_t0: 0,
+            rp_ticks: 0,
+            offs_buf: Vec::new(),
+            born: Instant::now(),
+            lamp_t: None,
         };
         e.mc_off = e.mc.now;
         for n in e.mc.input_names() {
@@ -136,6 +159,37 @@ impl Engine {
         Ok(e)
     }
 
+    /// Redpiler for the whole run, and VAN.BURN.2 measured by redpiler itself:
+    /// the backend logs every torch turn-off (MCHPRS fork,
+    /// `Compiler::log_torch_offs`) and the turn-offs of the ticks in `measure`
+    /// (rt ranges [start, end), sorted, disjoint) go to `mc.burn`, in the order
+    /// the interpreted engine reports them (by tick, then position). The log
+    /// only records: the run is the plain redpiler run.
+    ///
+    /// When the backend cannot report every torch (it says so: a region with
+    /// pistons, an optimized compile), the world goes back to the interpreted
+    /// engine as it was and `fallback` is measured there
+    /// (`with_interp_windows`); `torch_log_on` tells which one runs.
+    pub fn with_torch_log(mc: McSim, measure: Vec<(u64, u64)>, fallback: Vec<(u64, u64)>) -> Result<Self> {
+        let mut e = Self::new(mc, Backend::Redpiler)?;
+        if !e.rp.as_mut().map_or(false, |c| c.log_torch_offs(true)) {
+            e.to_interp();
+            return Self::with_interp_windows(e.mc, fallback);
+        }
+        e.torch_log = Some(measure.into_iter().filter(|w| w.1 > w.0).collect());
+        Ok(e)
+    }
+
+    /// Redstone ticks into this engine's run at the monitor's time `t`.
+    pub fn run_rt(&self, t: u64) -> u64 {
+        t.saturating_sub(self.mc_off)
+    }
+
+    /// Whether VAN.BURN.2 comes from redpiler's turn-off log (`with_torch_log`).
+    pub fn torch_log_on(&self) -> bool {
+        self.torch_log.is_some()
+    }
+
     fn bounds(&self) -> (BlockPos, BlockPos) {
         let w = &self.mc.world;
         (BlockPos::new(0, 0, 0), BlockPos::new(w.x_size * 16 - 1, w.y_size * 16 - 1, w.z_size * 16 - 1))
@@ -153,6 +207,12 @@ impl Engine {
         let ticks = std::mem::take(&mut self.mc.world.to_be_ticked);
         let mut c = Compiler::default();
         c.compile(&self.mc.world, bounds, CompilerOptions::default(), ticks, Arc::new(TaskMonitor::default()));
+        if self.torch_log.is_some() {
+            // the same world compiled the same way logged before
+            assert!(c.log_torch_offs(true), "redpiler stopped logging torch turn-offs");
+        }
+        self.rp_t0 = self.now;
+        self.rp_ticks = c.scheduled_ticks_run();
         self.rp = Some(c);
         self.dirty = false;
         self.compiles += 1;
@@ -219,6 +279,27 @@ impl Engine {
             Some(c) => {
                 c.tick();
                 self.dirty = true;
+                // VAN.TICK.1: the scheduled ticks of this redstone tick
+                let ran = c.scheduled_ticks_run();
+                self.mc.burn.sched.note(ran - self.rp_ticks, self.mc_off + self.now);
+                self.rp_ticks = ran;
+                if let Some(ranges) = &mut self.torch_log {
+                    // this tick's turn-offs, as `McSim::tick` reports them: by position
+                    let now = self.now;
+                    while ranges.first().map_or(false, |w| w.1 <= now) {
+                        ranges.remove(0);
+                    }
+                    self.offs_buf.clear();
+                    c.drain_torch_offs(&mut self.offs_buf);
+                    if ranges.first().map_or(false, |w| w.0 <= now) {
+                        self.logged_rt += 1;
+                        self.offs_buf.sort_unstable_by_key(|(p, _)| (p.x, p.y, p.z));
+                        for &(p, t) in &self.offs_buf {
+                            assert_eq!(t, now - self.rp_t0, "redpiler's turn-off log is not on the engine's clock");
+                            self.mc.burn.off((p.x, p.y, p.z), self.mc_off + now);
+                        }
+                    }
+                }
             }
             None => {
                 let t0 = Instant::now();
@@ -310,6 +391,31 @@ impl Engine {
             self.tick();
             self.now += 1;
         }
+    }
+
+    /// `advance_to(t)` for an output sample instant. With pad lamps in the
+    /// world (`export.output_lamps` / `input_lamps`) their pads are also read
+    /// 2 rt and 1 rt before `t`, and at `t` every lamp is judged against its
+    /// pad (`McSim::judge_lamps`: a lamp goes dark 2 rt after its pad, so a
+    /// dark pad counts only if it was dark at all three instants). The result
+    /// adds up in `mc.lamps`. Without lamps this is `advance_to`.
+    pub fn advance_to_sample(&mut self, t: u64) -> Result<()> {
+        if self.mc.lamps.is_empty() || self.lamp_t == Some(t) {
+            return self.advance_to(t);
+        }
+        self.lamp_t = Some(t);
+        let mut before: Vec<Vec<bool>> = Vec::new();
+        for back in [2u64, 1] {
+            if t >= back && self.now <= t - back {
+                self.advance_to(t - back)?;
+                self.sync();
+                before.push(self.mc.pad_levels());
+            }
+        }
+        self.advance_to(t)?;
+        self.sync();
+        self.mc.judge_lamps_at(self.now, false, &before);
+        Ok(())
     }
 
     /// Read the probes due now (state after the clock events of `now`,
@@ -468,7 +574,7 @@ pub fn build_probes(
                 });
                 let flop = drv
                     .as_ref()
-                    .filter(|(_, t, _)| t.contains("DFF") || t.starts_with("$__AGNI_RF_") || t.starts_with("$__AGNI_ROM_"))
+                    .filter(|(_, t, _)| crate::celllib::is_seq_type(t))
                     .map(|(name, _, _)| name.clone());
                 let label = match (&n.name, &drv) {
                     (Some(nm), _) => nm.clone(),
@@ -630,9 +736,11 @@ pub fn run_clocked_vectors(
 
     for k in 0..n {
         // sample previous vector right before this one's inputs change
-        eng.advance_to(apply_t(k))?;
         if k > 0 {
+            eng.advance_to_sample(apply_t(k))?;
             sample(eng, k - 1, &mut gate, &gate_outs, &gate_nets)?;
+        } else {
+            eng.advance_to(apply_t(k))?;
         }
         let tv = &tb.vectors[k];
         for (name, v) in &tv.inputs {
@@ -659,7 +767,7 @@ pub fn run_clocked_vectors(
         } else {
             start + p * n as u64
         };
-        eng.advance_to(end)?;
+        eng.advance_to_sample(end)?;
         sample(eng, n - 1, &mut gate, &gate_outs, &gate_nets)?;
     }
 
@@ -1144,10 +1252,11 @@ impl<'a> McCpuPort<'a> {
     pub fn next_edge(&self) -> u64 {
         self.edge(self.cycle)
     }
-    /// Advance to the output sample point of the current cycle.
+    /// Advance to the output sample point of the current cycle (pad lamps are
+    /// judged there, `Engine::advance_to_sample`).
     pub fn to_sample(&mut self) -> Result<()> {
         let t = self.sample_time();
-        self.eng.advance_to(t)
+        self.eng.advance_to_sample(t)
     }
     /// Output sample instant of the current cycle.
     pub fn sample_time(&self) -> u64 {

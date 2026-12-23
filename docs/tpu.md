@@ -289,11 +289,19 @@ a machine shared with other jobs. Run directories and logs: `D:/agni-ops/tpu/` (
 | tpu8 s1 (4 layers) | 5,636 (1,690) | 3 RF + 5 ROM | 768 x 768 | 774 x 57 x 772 | 2,031,053 | 27 -> 0 | 142 / 57 | **219 rt** (raw STA 199) | 0 failed nets, 0 HARD, 0 router / hold violations, 228 / 228 vectors, at-speed state 0 wrong, every-pin lockstep 0 of 229 cycles (17,808 pins, 268 rt), 0 burnouts (max 3 turn-offs per torch in 30 rt), LVS PASS, CHECK PASS | 536 s / 0.65 GB |
 | **tpu16 s1** (4 layers) | 19,357 (5,269) | 6 RF + 12 ROM | 1360 x 1360 | 1366 x 57 x 1363 | 6,211,166 (2.17M wire, 135k repeaters) | 117 -> 0 | 167 / 72 | **263 rt** (raw STA 239) | 0 failed nets, 0 HARD, 0 router / hold violations, 255 / 255 vectors, at-speed state 0 wrong of 4.7M reads, every-pin lockstep 0 of 256 cycles (60,286 pins, 385 rt), 0 burnouts (max 4), LVS PASS (39,950 connections), CHECK PASS | 2,097 s / 1.54 GB |
 | tpu16 s2 (4 layers) | 19,357 (5,269) | 6 RF + 12 ROM | 1360 x 1360 | 1368 x 57 x 1371 | 6,226,562 (2.18M wire, 136k repeaters) | 112 -> 0 | 168 / 67 | **259 rt** (raw STA 235) | 0 failed nets, 0 HARD, 0 router / hold violations, 255 / 255 vectors, at-speed state 0 wrong of 4.7M reads, every-pin lockstep 0 of 256 cycles (60,286 pins, 376 rt), 0 burnouts (max 4), LVS PASS (39,950 connections), CHECK PASS | 2,520 s / 1.63 GB |
+| tpu16b64 s1 (4 layers; batch of 64, 2026-12-23) | 19,422 (5,318) | 10 RAM (64 x 32) + 12 ROM | 1392 x 1392 | 1401 x 57 x 1392 | 7,289,567 | 83 -> 0 | 166 / 86 | **278 rt** (raw STA 252) | 0 failed nets, 0 HARD, 0 router / hold violations, 437 / 437 vectors, at-speed state 0 wrong, every-pin lockstep with macro contents 0 of 438 cycles (60,586 pins, 403 rt), 0 burnouts in the 200 cycles measured (max 4), LVS PASS (40,251 connections), CHECK PASS | 2,357 s / 1.71 GB |
 
 Everything in this table is measured. Both gpl seeds tried for tpu16 pass the full bar (2 of 2),
 4 rt apart. Each tpu16 box is 86 x 86 = 7,396 chunks; the wall time of s1 is 28 s of gpl, 773 s
 of place and route and 1,003 s of burnout measurement on the interpreted engine (s2 ran beside
 s1 and other jobs).
+
+**tpu16b64** doubles the batch: the unified buffer and the accumulators hold 64 rows in the RAM macros
+of docs/ram_macro.md instead of 32 in register files. 8% fewer rt per image for 17% more blocks: the
+batch pays the pipeline's fill and the weight loads once for 64 images instead of 32, and the longer
+clock (high time 86 rt against 72) takes back 6%. Its first route failed sign-off (1 HARD, 2 router
+violations) and exposed a router bug, fixed in 52a2d2b: a clock branch crossed itself at a repeater.
+This row is the same placement with the fixed router. Run: `D:/agni-ops/selfcross/tpu16b64_s1`.
 
 The period of s1 is register paths (167 rt: the clock arrives over 2..229 rt across the die) plus the
 clock high time that hold needs (72 rt); no input path and no controller path is near it.
@@ -306,6 +314,7 @@ clock high time that hold needs (72 rt); no input path and no controller path is
 | MNIST demo, fast (on-chip layer sequencer) | 64-8-10, 8501 | 380 | 832 rt | 316,160 | 1x | 0.0019 |
 | **tpu16** s1 | 64-16-16-10, **9137** | **7.72** (247 for 32 images) | **263 rt** | **2,030** | **156x** | **0.71** (peak 0.97) |
 | tpu16 s2 | the same | the same | 259 rt | 1,999 | 158x | 0.72 |
+| tpu16b64 s1 (RAM macros, batch of 64) | the same | **6.70** (429 for 64 images) | 278 rt | **1,863** | **170x** | 0.77 |
 
 - Measured: 247 clocks from reset release to `done` for the batch of 32 (RTL, gate level and the
   MCHPRS vectors agree with the cycle the reference predicts), the period, and so the rt per

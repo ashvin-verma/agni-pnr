@@ -72,6 +72,9 @@ pub(super) struct Dff {
 /// written (WE), then both read ports register the (new) contents - the
 /// write-first behaviour the macro has in MCHPRS (`celllib::mem`).
 /// A ROM macro is the same with no write port and one read port (A -> D).
+/// A shift loop (`celllib::shift`) is one write and one read port without
+/// addresses: WE is ADV, and an advance moves every word one place, the word
+/// on D into place 0 and the last one onto Q.
 pub(super) struct Mem {
     pub(super) cell: u32,
     pub(super) c: usize,
@@ -80,6 +83,7 @@ pub(super) struct Mem {
     /// (address, data out) per read port
     pub(super) reads: Vec<(Vec<usize>, Vec<usize>)>,
     pub(super) data: Vec<u64>,
+    pub(super) shift: bool,
     last_c: bool,
 }
 
@@ -190,6 +194,30 @@ impl PostPnrSim {
                             write: Some((pin("WE".into())?, bus("WA", ab)?, bus("WD", bits)?)),
                             reads: vec![(bus("RA1", ab)?, bus("RD1", bits)?), (bus("RA2", ab)?, bus("RD2", bits)?)],
                             data: vec![0; words],
+                            shift: false,
+                            last_c: false,
+                        });
+                    }
+                    crate::celllib::mem::MacroKind::Ram(meta) => {
+                        let ab = meta.words.trailing_zeros() as usize;
+                        mems.push(Mem {
+                            cell: cell.id,
+                            c: pin("C".into())?,
+                            write: Some((pin("WE".into())?, bus("WA", ab)?, bus("WD", meta.bits)?)),
+                            reads: vec![(bus("RA", ab)?, bus("RD", meta.bits)?)],
+                            data: vec![0; meta.words],
+                            shift: false,
+                            last_c: false,
+                        });
+                    }
+                    crate::celllib::mem::MacroKind::Shift(meta) => {
+                        mems.push(Mem {
+                            cell: cell.id,
+                            c: pin("C".into())?,
+                            write: Some((pin("ADV".into())?, Vec::new(), bus("D", meta.bits)?)),
+                            reads: vec![(Vec::new(), bus("Q", meta.bits)?)],
+                            data: vec![0; meta.len],
+                            shift: true,
                             last_c: false,
                         });
                     }
@@ -201,6 +229,7 @@ impl PostPnrSim {
                             write: None,
                             reads: vec![(bus("A", ab)?, bus("D", meta.bits)?)],
                             data: meta.data.clone(),
+                            shift: false,
                             last_c: false,
                         });
                     }
@@ -447,10 +476,16 @@ impl PostPnrSim {
                 if c_now && !m.last_c {
                     let word = |v: &[usize]| v.iter().enumerate().fold(0u64, |a, (i, &d)| a | (rd(d) as u64) << i);
                     let wr = m.write.as_ref().map(|(we, wa, wd)| (rd(*we), word(wa) as usize, word(wd)));
-                    let ra: Vec<usize> = m.reads.iter().map(|(a, _)| word(a) as usize).collect();
+                    let mut ra: Vec<usize> = m.reads.iter().map(|(a, _)| word(a) as usize).collect();
                     let m = &mut self.mems[mi];
+                    if m.shift {
+                        ra[0] = m.data.len() - 1;
+                    }
                     if let Some((true, wa, wd)) = wr {
-                        m.data[wa] = wd;
+                        if m.shift {
+                            m.data.rotate_right(1);
+                        }
+                        m.data[wa] = wd; // a shift loop has no address: word 0
                     }
                     for (p, (_, rdv)) in m.reads.iter().enumerate() {
                         let v = m.data[ra[p]];
@@ -496,7 +531,8 @@ impl PostPnrSim {
         Ok(())
     }
 
-    /// Contents of every register-file macro (not ROMs): (cell id, words).
+    /// Contents of every writable macro (not ROMs): (cell id, words; a shift
+    /// loop's by place: word i is in stage i).
     pub fn mem_contents(&self) -> Vec<(u32, &[u64])> {
         self.mems.iter().filter(|m| m.write.is_some()).map(|m| (m.cell, m.data.as_slice())).collect()
     }

@@ -40,6 +40,11 @@ pub struct LockstepArgs {
     /// hold analysis of the input paths, as sim-cpu-mc)
     #[arg(long)]
     pub apply_delay_rt: Option<u32>,
+    /// Fault injection: remove the storage repeater of one macro bit before
+    /// every run (`CELL:WORD:BIT`, CELL = the macro cell's name or id). The
+    /// pins stay right until that word is read; the contents check must fail.
+    #[arg(long)]
+    pub break_mem: Option<String>,
 }
 
 pub fn run(a: &LockstepArgs, cli: &Cli) -> Result<()> {
@@ -75,7 +80,11 @@ fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McP
     cp.metrics();
     let McPrep { nl, celllib, placement, routing, origin, mc, schem } = prep;
     let cx = Cx { nl: &nl, lib: &celllib, pl: &placement, rt: &routing, origin, hold: &hold };
-    let mut worlds = Worlds::new(mc, &schem, Vec::new(), origin);
+    let breaks = match &a.break_mem {
+        Some(s) => vec![mem_bit_pos(s, &nl, &celllib, &placement)?],
+        None => Vec::new(),
+    };
+    let mut worlds = Worlds::new(mc, &schem, breaks, origin).break_lamp(&a.clk.break_lamp);
     // vanilla torch burnout (VAN.BURN) at the published clock: the first sign-off run
     crate::clocked_cmds::burn_check(&nl, &celllib, &placement, &routing, cp.period, cp.high(cp.period), apply)?;
     // VAN.BURN.1 workload over the gate model's cycles; it also places the hot burnout window
@@ -83,11 +92,11 @@ fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McP
     workload(&cx, tb, clk, n, &mut dynb)?;
     let bp = BurnPlan::new(&a.clk, Some(&dynb))?.after(rounds);
     drop(dynb);
-    let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
+    let ok = drive_runs(&cp, apply, &mut worlds, bp.compares(), |run, mc| {
         let mut eng = bp.engine(run, mc, &cx)?;
         let ok = run_once(a, &cx, tb, clk, n, &mut eng, run.period, cp.high(run.period), apply, run.check, cp.launch_rt(), cp.port_lead)?;
         bp.verdict(run, &eng, &cx)?;
-        Ok(ok)
+        Ok(crate::clocked_cmds::lamp_verdict(&eng) && ok)
     })?;
     if !ok {
         println!("CHECK FAIL");
@@ -97,6 +106,34 @@ fn signoff(a: &LockstepArgs, tb: &sim::Testbench, clk: &str, n: usize, prep: McP
     println!("CHECK PASS");
     crate::run::metric("check", "PASS");
     Ok(())
+}
+
+/// Layout position of the storage repeater `CELL:WORD:BIT` (`--break-mem`).
+fn mem_bit_pos(
+    s: &str,
+    nl: &crate::netlist::Netlist,
+    lib: &crate::celllib::CellLibrary,
+    pl: &crate::placer::Placement,
+) -> Result<crate::celllib::Pos3> {
+    use crate::celllib::mem::MacroKind;
+    let v: Vec<&str> = s.rsplitn(3, ':').collect();
+    anyhow::ensure!(v.len() == 3, "--break-mem wants CELL:WORD:BIT");
+    let (bit, word): (usize, usize) = (v[0].parse().context("--break-mem bit")?, v[1].parse().context("--break-mem word")?);
+    let c = nl
+        .cells
+        .iter()
+        .find(|c| c.name == v[2] || c.id.to_string() == v[2])
+        .with_context(|| format!("--break-mem: no cell {}", v[2]))?;
+    let store = match lib.macros.get(&c.cell_type).map(|m| &m.kind) {
+        Some(MacroKind::Rf(meta)) => &meta.planes[0].store,
+        Some(MacroKind::Ram(meta)) => &meta.store,
+        Some(MacroKind::Shift(meta)) => &meta.store,
+        _ => anyhow::bail!("--break-mem: cell {} ({}) has no writable storage", c.name, c.cell_type),
+    };
+    let rel = store.get(word).and_then(|w| w.get(bit)).with_context(|| format!("--break-mem: {} has no word {} bit {}", c.name, word, bit))?;
+    let at = pl.cell_positions.get(&c.id).with_context(|| format!("--break-mem: cell {} is not placed", c.name))?;
+    println!("FAULT INJECTED: storage repeater of {} ({}) word {} bit {}", c.name, c.cell_type, word, bit);
+    Ok(*at + *rel)
 }
 
 /// The vectors on the gate model alone, each cycle's settled values into
@@ -157,6 +194,9 @@ fn run_once(
     let t0 = std::time::Instant::now();
     let (mut wrong, mut first_wrong, mut gate_ok) = (0usize, None, 0usize);
     let (mut direct, mut direct_bad) = (0usize, 0usize);
+    // cycles with a wrong pin or port (what the run compared before the
+    // contents check), storage bits compared per cycle, cycles with wrong contents
+    let (mut pin_wrong, mut mem_bits, mut mem_wrong) = (0usize, 0usize, 0usize);
     // one extra cycle with the last inputs held, to see the last edge
     for k in 0..=n {
         let tv = &tb.vectors[k.min(n - 1)];
@@ -168,7 +208,7 @@ fn run_once(
         gate.propagate();
         // output sample: 1 rt before the I/O frame's next edge, which lags
         // the lever by `port_lead` (signoff.port_clock: tree)
-        eng.advance_to((k as u64 + 1) * p + port_lead as u64 - 1)?;
+        eng.advance_to_sample((k as u64 + 1) * p + port_lead as u64 - 1)?;
 
         let gv: HashMap<u32, bool> = gate.net_values().into_iter().collect();
         let g = |n: u32| gv.get(&n).copied().unwrap_or(false);
@@ -196,10 +236,46 @@ fn run_once(
                 bad_ports.push(name.clone());
             }
         }
+        // macro contents (register files, RAMs): every storage repeater
+        // against the gate model's memory, as `LockstepPort::check_mems`.
+        // The at-speed run has them in its state plan.
+        let mut bad_mem: Vec<(u32, usize, usize, usize, bool)> = Vec::new();
+        if state.is_none() && !pins.mems.is_empty() {
+            let data: HashMap<u32, &[u64]> = gate.mem_contents().into_iter().collect();
+            mem_bits = 0;
+            for (cid, planes) in &pins.mems {
+                let Some(d) = data.get(cid) else { continue };
+                for (pl, plane) in planes.iter().enumerate() {
+                    for (w, word) in plane.iter().enumerate() {
+                        for (bit, pos) in word.iter().enumerate() {
+                            mem_bits += 1;
+                            let want = d[w] >> bit & 1 == 1;
+                            if eng.level_at(*pos) != want {
+                                bad_mem.push((*cid, pl, w, bit, want));
+                            }
+                        }
+                    }
+                }
+            }
+            if !bad_mem.is_empty() {
+                mem_wrong += 1;
+                if mem_wrong <= a.verbose {
+                    println!(
+                        "cycle {}: {} macro storage bits differ from the gate model, first (cell, plane, word, bit, want) {:?}",
+                        k,
+                        bad_mem.len(),
+                        &bad_mem[..bad_mem.len().min(8)]
+                    );
+                }
+            }
+        }
         if !bad.is_empty() || !bad_ports.is_empty() {
+            pin_wrong += 1;
+        }
+        if !bad.is_empty() || !bad_ports.is_empty() || !bad_mem.is_empty() {
             wrong += 1;
             first_wrong.get_or_insert(k);
-            if wrong <= a.verbose {
+            if pin_wrong <= a.verbose && (!bad.is_empty() || !bad_ports.is_empty()) {
                 println!(
                     "cycle {}: {} pins, {} ports differ {:?}",
                     k,
@@ -271,12 +347,20 @@ fn run_once(
         ok &= state_verdict(eng, &pins);
     } else {
         println!(
-            "lockstep: {} of {} cycles differ ({} pins + {} ports each), first {:?}",
+            "lockstep: {} of {} cycles differ ({} pins + {} ports each), first {:?}{}",
             wrong,
             n + 1,
             n_pins,
             pins.ports.len(),
-            first_wrong
+            first_wrong,
+            if pins.mems.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; pins or ports differ in {} cycles, macro contents ({} storage bits per cycle) in {}",
+                    pin_wrong, mem_bits, mem_wrong
+                )
+            }
         );
     }
     println!("ran {} rt in {:.1}s = {:.0} rt/s", eng.now, secs, eng.now as f64 / secs.max(1e-9));

@@ -745,15 +745,18 @@ The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules
 - **Torch burnout** (vanilla: 8 turn-offs in 30 rt):
   - The static and per-cycle bounds (`sim::burnout`) are too loose to sign off. The per-cycle
     bound equals the static one on pico_soc.
-  - The measurement decides: VAN.BURN.2, the vanilla rule applied to MCHPRS torch turn-offs. It
-    is interpreted engine only.
+  - The measurement decides: VAN.BURN.2, the vanilla rule applied to MCHPRS torch turn-offs. Since
+    2026-12-23 redpiler logs them itself and every cycle is measured (section "Torch burnout
+    measured on redpiler" below); before, the interpreted engine only.
   - pico_soc measured max 3 turn-offs per 30 rt over the full testbench, 0 burnouts; the suite max 4.
-  - Sign-off policy `signoff.burnout` (2026-12-04, docs/vanilla_compat.md 3.1): `window` (default) runs
+  - Sign-off policy `signoff.burnout` on the interpreted engine (`signoff.burnout.engine: interp`, or a
+    world redpiler cannot log; 2026-12-04, docs/vanilla_compat.md 3.1): `window` (default) runs
     200 cycles of the published-period run on the interpreted engine (cycles 0-99 from reset + the 100
     hottest per the VAN.BURN.1 workload profile), the rest on redpiler (engine switch at the window edges:
     flush + `Compiler::reset` hands blocks and scheduled ticks back, a compile takes them); `full` = that
     whole run interpreted (release); `off` = UNVERIFIED (experiments). metrics `burnouts`, `burnout_window`.
-  - MCHPRS fork at f5cd320 (agni-parity; redpiler runs pistons) since 2026-12-04, was c682eec.
+  - MCHPRS fork at f6a82d6 (agni-torch-offs) since 2026-12-23; f5cd320 (agni-parity; redpiler runs pistons)
+    from 2026-12-04, c682eec before.
 - **Analog nets:** `(* agni_analog = L *)` on a wire. The router uses no repeater and keeps
   the strength budget to the sink. `RoutingResult.analog` predicts each sink strength. Test:
   predicted 3, MCHPRS 3.
@@ -975,7 +978,8 @@ generator, where it lives, its proof). One Rust change: the `sim-world` subcomma
   the pad row at the pad's tier); both fit from the west.
 - **`agni-pnr sim-world --schem X.schem --at T:lever=0|1,... [--watch ports] [--sample START:STEP:COUNT,...]
   [--interp all|A-B] --ticks N --out TRACE [--settle-out Y.schem]`** (`src/world_cmd.rs`): a schematic as it
-  stands, loaded unprimed, scripted levers, port levels to a trace; VAN.BURN.2 on the interpreted ticks.
+  stands, loaded unprimed, scripted levers, port levels to a trace; VAN.BURN.2 on the interpreted ticks
+  (since 2026-12-23, without `--interp`: on every tick, from redpiler's torch turn-off log).
   No netlist, no harness clock. `--watch` flushes redpiler every tick: small worlds only; use `--sample`
   on a design.
 - **Proof** (`examples/rom/free_run.sh RUN OUT`, `pico_disp_check.py`): the merged schematic on its own
@@ -1079,3 +1083,79 @@ an interpreter of the pack's commands on MCHPRS.
   in mid-test, mid-`test_all`, mid-placement. `selftest_check_free.py`: the same for a `free_run`.
 - **Durations**: `test_all` of pack1 is 39,642 game ticks (33 min at 20/s; the calculator's 256
   vectors are 29). Use `/tick sprint`; everything is counted in game ticks.
+
+## Torch burnout measured on redpiler; scheduled ticks per game tick (2026-12-23, branch burnfast)
+
+VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md` 3.3 (the log) and
+3.4 (VAN.TICK.1), `docs/rule_deck.md` (VAN.TICK.1).
+
+- **The log.** The MCHPRS fork (branch `agni-torch-offs` off `agni-parity`: a05667d, fd70521, 67904c8, f6a82d6)
+  logs torch turn-offs in redpiler's direct backend (`Compiler::log_torch_offs`, `drain_torch_offs`: a
+  list of (node, tick) pushed in the torch arm of `tick_node`; about 170 changed lines in the redpiler
+  crate for the log, the tick counter and the scheduler fix together). `Engine::with_torch_log`
+  drains it every tick, orders the tick's turn-offs by position as `McSim::tick` reports them and feeds the
+  same `TorchMonitor`: the rule, the limit, the hot-torch report and the repair are untouched.
+- **The fork revision**: `Cargo.toml` pins the five MCHPRS crates to f6a82d6 (branch `agni-torch-offs` of
+  ashvin-verma/MCHPRS, was f5cd320). Its `cargo test --workspace` has 2 known failures, both older than the
+  branch: `blocks::repeater_id_test` and `comparator_id_test` compare against outdated block-state ids.
+- **Default changed: `signoff.burnout.engine: redpiler`.** The first sign-off run stays on redpiler and
+  EVERY cycle is measured, in `window` mode too (the windows only rationed the interpreted engine).
+  `interp` is the old measurement. A design that burns only outside the old windows now fails or enters
+  the repair loop: that is what `full` always gave. Fallback: when `log_torch_offs` refuses (a world with
+  pistons, an optimized compile) the windows are measured on the interpreted engine and the report says so.
+  `diag.burn_probe` keeps the interpreted windows; `diag.burn_cycles` restricts the log too.
+- **Equality is measured, not proven.** Both engines run a tick's scheduled ticks by priority, then in
+  scheduling order, but the order in which one update schedules several ticks is each engine's own; a
+  race could come out one glitch different. `diag.burn_compare: true` runs the burnout run on both
+  engines over the same windows and fails unless the monitors are equal (it prints where they part).
+  Run it when a new cell or macro type goes in. Every comparison so far is equal, digest for digest:
+  p11 all 1,108 cycles (1,251,744 turn-offs), SHA-256 seed 2 before and after the burn repair (200 cycles,
+  2.3 M each, the 2 burnouts in both), SERV seed 1 (200 cycles, 511,379), romseq, rombank16, rombank32b (all
+  cycles), and the pico_tdma8n and vx_soc2 worlds in `sim-world` (table in 3.3).
+- **Speed** (measured, loaded machine): p11's burnout run 155.0 s -> 30.1 s; SHA-256 seed 2 every cycle
+  1,301.7 s -> 54 s, whole flow with a repair round 4,567 s -> 1,567 s; a 36k-cell world 157.0 s -> 2.9 s
+  for the same 15,400 rt.
+- **One real engine bug on the way** (fork a05667d): in parity mode redpiler ran overflow-list ticks (a
+  burnt-out torch's 80 rt re-light check) after later ticks of the same priority; the interpreted engine
+  runs the older first. `reset` handed them back to the world in the same wrong order (f6a82d6). Legacy
+  mode, the default, has no such tick.
+- **The window mode missed real burnouts.** The LM chip's sign-offs measured 200 of 2,983 cycles and saw at
+  most 7 turn-offs (l4a, 544 rt) and 6 (l4a_m7, 557 rt, 33 glitch filters). Every cycle measured: one torch at 8
+  in each, at cycles 1,609 and 2,120, both outside the windows (docs/vanilla_compat.md 3.3). A verdict from
+  `window` mode on the interpreted engine says nothing about the other cycles.
+- **The log equals the interpreted engine only on a world that agrees with itself.** Redpiler wakes a
+  component when an input changes, the interpreted engine at any block update beside it: a stale component
+  (a torch off on an unpowered block) can cost the log turn-offs. Never change a sign-off world with a bare
+  `set_block`: update the neighbours after it (`Worlds::next` does since this branch; before, 1 of 72 broken
+  worlds had fewer turn-offs in the log). `McSim::stale_ticks` finds such a world; `sim-world` warns.
+- **VAN.TICK.1** (new, sign-off error): Java Edition runs at most 65,536 scheduled ticks per game tick
+  [W: Tick#Scheduled_tick] and the page does not say what happens beyond; MCHPRS has no limit.
+  `sim::burnout::SchedPeak` counts every redstone tick of the first sign-off run on either engine
+  (`Compiler::scheduled_ticks_run` on redpiler), `sim-mc` and `sim-world` too; metrics `sched_ticks_peak`,
+  `sched_ticks`. All delays are even in game ticks, so a redstone tick's count is one game tick's count.
+  Measured peaks: p11 170, SHA-256 1,550, pico_lm 2,799, tpu16 1,294, vx_soc2 1,002 (all cycles): at most
+  4.3 % of the limit. It measures one workload; the static ceiling is the count of
+  repeaters, torches and comparators.
+- **`sim-world` measures by default now** (no `--interp`: every tick through the log; it measured nothing
+  before) and prints how many torches reached 5, 6, 7, ... turn-offs and `VAN.BURN.2 digest`: the same lever script with and without `--interp all` gives
+  the same digest when the engines agree. That checks any signed-off self-contained world (levers `clk`,
+  `resetn`) on both engines without the flow, in a minute or two.
+
+## Shift loop macro (branch shift-loop, 2026-12-23)
+
+`docs/ram_macro.md` section 8. A store written and scanned in a fixed order (a key/value cache): one
+chain of repeater latches per bit, one stage per word, moved one place per advance. 29.9 blocks^3 and
+13.1 placed blocks per bit at 512 x 64, against 448 and 91 for the RAM macro.
+- **Use**: RTL instances of `agni_shift #(.W, .L)` (or `agni_shift_bank`, which keeps all but one loop
+  still); synthesis reads `examples/shift/agni_shift_bb.v` (a black box, L must be set); then
+  `synthesis.memories.shift: macro`. Off by default. `examples/shift/demo.sh`, `farm/designs/shifttest.yaml`.
+- **One rule keeps a stage safe**: along a chain the next latch's lock switches at most 1 rt after this
+  latch's (`tl(next) <= tl(this) + d - 1`). Then no two ticks meet and nothing relies on a lock dropping
+  a scheduled tick; it still works at +3, is decided by tick order at +4 and fails at +5 (the window map
+  in 8.2). `shift::sta` checks every pair on the blocks. DRC reports VAN.PRI.2 (PRACTICE) on the
+  chains: the tie it warns about never happens under this rule.
+- **Ticks per game tick are the budget** (Java Edition runs 65,536 in the whole world): an advance of
+  512 x 64 runs 270,978 ticks, at most 4,050 in one game tick (static = measured). `macros.shift_ticks`
+  bounds the pick; a rail repeater at every stage is what spreads the wave. Never let two loops
+  advance in one clock without adding their peaks.
+- **Geometry change = bump `shift::GEOMETRY_VERSION`** (the timing cache is keyed by it).

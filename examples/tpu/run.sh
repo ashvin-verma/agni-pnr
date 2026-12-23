@@ -3,26 +3,29 @@
 # synthesis with the memories kept for the macros, gate-level vectors against the RTL.
 #   run.sh tpu16     the 16 x 16 TPU with the MNIST model (model.npz) on test images 0..31
 #   run.sh tpu8      the 8 x 8 build with a random model (flow smoke test)
+#   run.sh tpu16b64  tpu16 with a batch of 64 (test images 0..63): 64-row buffers in RAM macros
 # Needs yosys, iverilog, vvp and python (numpy) on PATH; tpu16 also needs TEST_NPZ, the processed
 # MNIST test set (tmp/codex-mnist/test.npz, not in git). SKIP_SYNTH=1 stops after the RTL testbench.
 set -e
 cd "$(dirname "$0")"
 D=${1:-tpu16}
 PY=${PY:-python}   # a python with numpy (oss-cad-suite ships a python3 without it)
+RB=5
 case $D in
   tpu16) N=16; $PY tpu_prog.py $D --model model.npz --test "${TEST_NPZ:?set TEST_NPZ to the processed MNIST test set (test.npz)}" ;;
   tpu8) N=8; $PY tpu_prog.py $D --synthetic 1 --n 8 --ncls 8 ;;
+  tpu16b64) N=16; RB=6; $PY tpu_prog.py $D --rb 6 --model model.npz --test "${TEST_NPZ:?set TEST_NPZ to the processed MNIST test set (test.npz)}" ;;
   *) echo "unknown design $D"; exit 1 ;;
 esac
 T=${TMPDIR:-/tmp}
 SRC="$D.v tpu.v"
-TBF="-DTOP=$D -DNAME=\"$D\" -DN=$N"
+TBF="-DTOP=$D -DNAME=\"$D\" -DN=$N -DRB=$RB"
 iverilog -g2012 $TBF -s tpu_tb -o $T/${D}_rtl.vvp tpu_tb.v $SRC
 vvp -n $T/${D}_rtl.vvp | grep -v finish | tee $T/${D}_rtl.log
 grep -q "TB PASS" $T/${D}_rtl.log
 [ -n "$SKIP_SYNTH" ] && exit 0
 # memories: N*N/32 weight ROMs, N/8 bias ROMs, the instruction ROM, the host ROM;
-# N/8 unified-buffer banks and N/4 accumulator RAMs (register-file macros).
+# N/8 unified-buffer banks and N/4 accumulator RAMs (register-file macros; RAM macros at RB > 5).
 # Case tables yosys turns into ROMs (memory_bmux2rom) are mapped back to gates.
 NMEM=$((N * N / 32 + N / 8 + 2 + N / 8 + N / 4)); OUT=${D}_synth
 # SYNTH=depth: map with the depth-aware recipe (../synth/depth.abc, docs/synth_depth.md) instead of
