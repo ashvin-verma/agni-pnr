@@ -524,6 +524,9 @@ impl McSim {
             .collect();
         due.sort_by_key(|p| (p.x, p.y, p.z));
         due.dedup();
+        // VAN.TICK.1: the tick entries due in this redstone tick are the scheduled ticks it runs
+        let n_due = self.world.to_be_ticked.iter().filter(|e| e.ticks_left <= 1).count() as u64;
+        self.burn.sched.note(n_due, self.now);
         mchprs_redstone::tick_world(&mut self.world);
         for p in due {
             if let Block::RedstoneTorch { lit: false } | Block::RedstoneWallTorch { lit: false, .. } = self.world.get_block(p) {

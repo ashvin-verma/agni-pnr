@@ -745,10 +745,12 @@ The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules
 - **Torch burnout** (vanilla: 8 turn-offs in 30 rt):
   - The static and per-cycle bounds (`sim::burnout`) are too loose to sign off. The per-cycle
     bound equals the static one on pico_soc.
-  - The measurement decides: VAN.BURN.2, the vanilla rule applied to MCHPRS torch turn-offs. It
-    is interpreted engine only.
+  - The measurement decides: VAN.BURN.2, the vanilla rule applied to MCHPRS torch turn-offs. Since
+    2026-12-23 redpiler logs them itself and every cycle is measured (section "Torch burnout
+    measured on redpiler" below); before, the interpreted engine only.
   - pico_soc measured max 3 turn-offs per 30 rt over the full testbench, 0 burnouts; the suite max 4.
-  - Sign-off policy `signoff.burnout` (2026-12-04, docs/vanilla_compat.md 3.1): `window` (default) runs
+  - Sign-off policy `signoff.burnout` on the interpreted engine (`signoff.burnout.engine: interp`, or a
+    world redpiler cannot log; 2026-12-04, docs/vanilla_compat.md 3.1): `window` (default) runs
     200 cycles of the published-period run on the interpreted engine (cycles 0-99 from reset + the 100
     hottest per the VAN.BURN.1 workload profile), the rest on redpiler (engine switch at the window edges:
     flush + `Compiler::reset` hands blocks and scheduled ticks back, a compile takes them); `full` = that
@@ -975,7 +977,8 @@ generator, where it lives, its proof). One Rust change: the `sim-world` subcomma
   the pad row at the pad's tier); both fit from the west.
 - **`agni-pnr sim-world --schem X.schem --at T:lever=0|1,... [--watch ports] [--sample START:STEP:COUNT,...]
   [--interp all|A-B] --ticks N --out TRACE [--settle-out Y.schem]`** (`src/world_cmd.rs`): a schematic as it
-  stands, loaded unprimed, scripted levers, port levels to a trace; VAN.BURN.2 on the interpreted ticks.
+  stands, loaded unprimed, scripted levers, port levels to a trace; VAN.BURN.2 on the interpreted ticks
+  (since 2026-12-23, without `--interp`: on every tick, from redpiler's torch turn-off log).
   No netlist, no harness clock. `--watch` flushes redpiler every tick: small worlds only; use `--sample`
   on a design.
 - **Proof** (`examples/rom/free_run.sh RUN OUT`, `pico_disp_check.py`): the merged schematic on its own

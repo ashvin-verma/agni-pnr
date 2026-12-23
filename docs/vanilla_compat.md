@@ -49,6 +49,7 @@ rule or an assumption; **broken** = differs today, fixed on this branch.
 | 20 | neighbour-update chain limit | none | server property `max-chained-neighbor-updates`, default 1,000,000: further updates are skipped [W: Server.properties#Keys] | dust components are bounded by strength 15 between diodes (a few hundred blocks at most) | safe | — |
 | 21 | simulation speed | redpiler, ~10^5-10^6 rt/s | 20 game ticks per second at most [U]; picorv32's 145k repeaters and 25k+ dust will lag (a slow server only slows time) | | not a correctness issue | `/tick sprint` (1.20.3+) [U] |
 | 22 | build height | any | -64..319 (1.18+) [U: not checked against the wiki] | macros reach 12 blocks below the logic | safe if pasted above y = -50 | — |
+| 23 | scheduled ticks per game tick | no limit [S] | "In Java Edition, the maximum number of scheduled ticks per game tick is 65,536" [W: Tick#Scheduled_tick]; what happens to the ticks beyond it [U] (the page does not say) | every repeater, torch, comparator and lamp change is a scheduled tick; a clock edge of a large design schedules many at once | measured since 2026-12-23: far below (section 3.4) | new `VAN.TICK.1` (sign-off error at 65,536) |
 
 ## 2. The VAN and ANA rule classes
 
@@ -73,9 +74,12 @@ Outside the DRC (they need the clock or a simulation):
 - **VAN.BURN.1 (workload)**, `sim::burnout::BurnDyn`: the per-cycle bound over the run's actual
   toggles, printed by `sim-mc-lockstep`. Report only (see section 3 for why).
 - **VAN.BURN.2 (measured)**: the exact vanilla rule applied to every torch turn-off in MCHPRS
-  (`McSim::tick`, interpreted engine only: redpiler does not expose torches). A sign-off error
-  wherever it runs: `sim-mc` (the suite) and, per `signoff.burnout` (section 3.1), a window of
-  the published-period run of `sim-mc-lockstep` and `sim-cpu-mc`.
+  (`McSim::tick` on the interpreted engine; since 2026-12-23 redpiler's own turn-off log,
+  section 3.3). A sign-off error wherever it runs: `sim-mc` (the suite) and, per
+  `signoff.burnout` (section 3.1), the published-period run of `sim-mc-lockstep` and `sim-cpu-mc`.
+- **VAN.TICK.1 (measured)**: fewer than 65,536 scheduled ticks in any game tick
+  (`sim::burnout::SchedPeak`, section 3.4). Counted on every redstone tick of the same runs, on
+  either engine; a sign-off error at the limit.
 
 ### The switch: vanilla rules are the default
 
@@ -118,7 +122,8 @@ Three checks, from cheap and loose to exact:
    AND/NAND output is quiet if an input with no event holds 0, OR/NOR at 1, a MUX with a quiet
    select passes only the selected input. Windows span cycle boundaries.
 3. **Measurement** (`TorchMonitor`, VAN.BURN.2): the vanilla rule itself on MCHPRS's torch
-   turn-offs (interpreted engine).
+   turn-offs. They come from redpiler's own turn-off log (since 2026-12-23, section 3.3) or
+   from the interpreted engine; both give the same turn-offs at the same ticks.
 
 Results (pico_soc; the suite is in section 5):
 
@@ -136,9 +141,15 @@ already is.
 
 ### 3.1 Sign-off policy: `signoff.burnout` (2026-12-04)
 
-Function is checked by the fast lockstep (redpiler). Burnout is measured on the interpreted
-engine during the **first sign-off run** (the at-speed run, at the published period: the
-shortest period, so the densest windows), on the same world and the same stimulus:
+Since 2026-12-23 the turn-offs are counted by redpiler itself (`signoff.burnout.engine:
+redpiler`, the default; section 3.3): the first sign-off run stays on redpiler from start to end
+and every cycle of it is measured, in `window` mode too. The windows of this section ration the
+interpreted engine: they apply with `signoff.burnout.engine: interp`, and when the backend cannot
+log a world's torches.
+
+Function is checked by the fast lockstep (redpiler). Burnout is measured during the **first
+sign-off run** (the at-speed run, at the published period: the shortest period, so the densest
+windows), on the same world and the same stimulus. On the interpreted engine:
 
 | `signoff.burnout` | cycles on the interpreted engine | use |
 |---|---|---|
@@ -185,14 +196,7 @@ about 20 min at the 535 rt/s the 38-minute run reached (that run interpreted eve
 min on a loaded machine (estimates from the measured rates, not run). The window's maximum (3 turn-offs per torch per 30 rt) equals the full-testbench
 measurement of section 3 on pico_soc.
 
-Long-term: measure in the fast run itself. The fork's redpiler records torch turn-off times only in
-parity mode (`DirectBackend::torch_toggles`, for in-world burnout, which changes behaviour); in legacy
-mode it keeps none. A fork change that needs nothing else from agni: an opt-in turn-off log in
-`DirectBackend::tick_node` (`NodeType::Torch`, powered -> unpowered, with a tick counter kept in
-legacy mode too) and `Compiler::drain_torch_offs() -> Vec<(BlockPos, u64)>` (node -> first block
-position), or the vanilla counter (8 in 30 rt) kept per node in the backend with only the burnout
-count exposed. agni runs redpiler unoptimised, so every torch is a node. `Engine` would then feed
-`TorchMonitor` from redpiler and `window` could measure every cycle at redpiler speed.
+The plan this section ended with, measuring in the fast run itself, is section 3.3.
 
 ### 3.2 Measured-burnout repair: glitch filters (2026-12-09)
 
@@ -334,6 +338,137 @@ data pin into every torch of adder4 and counter4 (24 and 18 filters), and
 branch of every data net, at the site the repair would choose (45 of 45 and 29 of 30 branches).
 The edited designs pass the deck (0 HARD), LVS, the physical link check and their vectors in
 MCHPRS.
+
+### 3.3 Measuring on redpiler: the torch turn-off log (2026-12-23)
+
+Code: MCHPRS fork, branch `agni-torch-offs` off `agni-parity` (`Compiler::log_torch_offs`,
+`Compiler::drain_torch_offs`, `DirectBackend::tick_node`, `tests/torch_offs.rs`, PARITY.md
+section 3); here `Engine::with_torch_log` (`src/sim/clocked.rs`) and `clocked_cmds::BurnPlan`.
+Keys: `signoff.burnout.engine` (`redpiler`, the default, or `interp`), `diag.burn_compare`.
+
+**Why.** VAN.BURN.2 needs every torch turn-off with its tick. Only the interpreted engine showed
+them, and it runs at 100-900 rt/s on these designs against thousands on redpiler: the 200 cycles of
+`window` mode were most of a sign-off (SHA-256: 1,578 s of 1,612 s of the at-speed run, section
+3.2), `full` took 20-40 minutes, and a burnout repair round paid it again.
+
+**The log.** A torch changes state in one place in redpiler's direct backend, the torch arm of
+`tick_node`. With the log on, a lit torch that turns off there is pushed to a list as (node, tick
+since the compile); `drain_torch_offs` hands the list over as (block position, tick) and empties
+it. Nothing else changes: the same nodes, the same ticks, the same updates, so the run with the
+log is the run without it (`log_does_not_change_the_run`). `log_torch_offs(true)` answers whether
+the log is exact for this compile, and refuses otherwise:
+
+- a compile with `optimize` (constant folding removes torches, coalescing merges them): agni
+  compiles without it, so every torch block is one node with one block;
+- a region with pistons (they move and break torches).
+
+The rule stays where it was. `Engine` drains the log after every redpiler tick, orders the tick's
+turn-offs by position as `McSim::tick` reports them, and gives them to the same `TorchMonitor`
+with the same timestamps; the monitor, its limit (`signoff.burnout.limit`), the hot-torch report
+and the repair read nothing else. The engine also checks, per turn-off, that redpiler's tick
+count is its own.
+
+**What changes in a sign-off.** With `signoff.burnout.engine: redpiler` (default):
+
+- the first sign-off run stays on redpiler from start to end: no interpreted ticks, no engine
+  switches, one compile;
+- **every cycle is measured**, in `window` mode too (the windows only rationed the interpreted
+  engine); `window` and `full` differ only when the interpreted engine measures. `off` still
+  measures nothing;
+- `diag.burn_cycles` measures the given cycles only, on the log too; `diag.burn_probe` reads the
+  world every tick and so keeps the interpreted windows;
+- a repair round (section 3.2) measures all cycles again, so the cycles that burned are always
+  among them;
+- `sim-world` without `--interp` measures every tick through the log (it measured nothing before);
+  with `--interp` it is unchanged.
+
+A design that burns only outside the old windows now fails or enters the repair loop where the
+default `window` run passed it before. That is the measurement `full` always gave.
+
+**Fallback.** When `log_torch_offs` refuses (a world with pistons: no agni design has one today),
+the engine hands the world back as it was and measures as before, on the interpreted engine over
+the `signoff.burnout` windows, and the report says so (`torch_log_falls_back_to_interp`).
+`signoff.burnout.engine: interp` asks for that directly.
+
+**Equality with the interpreted engine.** Both engines turn a torch off in the same event: the
+scheduled tick of a lit torch that finds its block powered. Both run the ticks of one redstone
+tick by priority and then in scheduling order, and redpiler is built to produce the same block
+states tick for tick, so the events should be the same. That is an argument, not a proof: the
+order in which one update schedules several ticks is each engine's own, and where two ticks of
+the same priority in the same tick affect each other (a race, PARITY.md section 7) a glitch could
+come out one turn-off different. So equality is checked, not assumed:
+
+- fork tests (`tests/torch_offs.rs`): a 5-torch circuit (inverter chain, a second inverter behind
+  a repeater, a wall-torch NOR of the two) under a random lever train for 1,500 rt, in legacy mode
+  and with in-world burnout: the log equals the interpreted engine's turn-offs torch by torch and
+  tick by tick, drained every 1, 7 or 1,500 ticks;
+- `sim::vanilla_tests::torch_log_matches_interp`: routed counter4, shift8, adder4 and alu4, every
+  input flipped every 1-2 rt so that torches burn: the monitors are equal (counts, worst window,
+  burnouts, first burnout, every hot torch, and a digest over every turn-off's position and
+  tick), over the whole run, over windows that start mid-burst, and at limit 5;
+- `diag.burn_compare: true` on a real sign-off: the burnout run is made twice, first on redpiler
+  with the log, then on the interpreted engine, both over the `signoff.burnout` windows, and
+  sign-off fails unless the two monitors are equal (`VAN.BURN.2 engine check: ... EQUALS ...`,
+  metric `burn_compare`). On a difference it prints the first turn-off the two lists disagree
+  on and the torches whose counts differ.
+
+The fork test found one real difference, in redpiler and not in the log: with in-world burnout
+(parity mode, `signoff.parity`, off by default) a burnt-out torch's re-light check waits 80 rt in
+the scheduler's overflow list, and redpiler ran such ticks after the ticks of the same priority
+that were scheduled later, where the interpreted engine runs the older one first. The wall-torch
+NOR then lit for one tick that the interpreted engine does not have (549 turn-offs against 548).
+Fixed in the fork (`TickScheduler::take_far`, commit a05667d); legacy mode, the default that
+sign-off runs in, has no tick that far ahead and was equal before the fix.
+
+### 3.4 Scheduled ticks per game tick: VAN.TICK.1 (2026-12-23)
+
+Code: `sim::burnout::SchedPeak` (carried by the torch monitor), `McSim::tick`, `Engine::tick`,
+`BurnPlan::verdict`; MCHPRS fork `Compiler::scheduled_ticks_run` (PARITY.md section 14).
+
+**The limit.** "In Java Edition, the maximum number of scheduled ticks per game tick is 65,536"
+[W: Tick#Scheduled_tick]. The page gives the order (by priority, then by scheduling order; block
+ticks before fluid ticks) and the place in the game loop (per dimension). It does not say what
+becomes of the ticks beyond the maximum, nor whether the maximum is per dimension [U]. MCHPRS has
+no limit [S]. A design with more ticks due in one game tick passes MCHPRS and does something
+unknown in the game.
+
+**What counts.** A repeater, a torch, a comparator and a lamp (to turn off) each ask for a
+scheduled tick when their input changes, and act in it; dust asks for none. So the count of a
+game tick is the number of those components that switch, or re-check, at once: a clock edge
+through a wide register, and the wave of logic behind it. A repeater, torch or comparator has
+at most one tick pending [S: `pending_tick_at`] (a lamp can hold several; lamps stand only under
+pads), so a design with fewer than 65,536 of them cannot come near the limit under MCHPRS's
+scheduling; the CPU designs have more, and for them only a measurement says how many switch
+together.
+
+**The measurement.** Every redstone tick of the first sign-off run (the at-speed run at the
+published period, the whole testbench: not only the cycles a burnout window covers), on whichever
+engine runs the tick:
+
+- interpreted engine: the tick entries due before `tick_world` (`ticks_left <= 1`);
+- redpiler: the node ticks it runs (`Compiler::scheduled_ticks_run`). Without `optimize` a node
+  is a component, and the two counts are equal tick for tick (fork test
+  `scheduled_tick_count_equals_the_interpreted_engine`; `torch_log_matches_interp` here; the
+  totals and peaks of both engines are in the `diag.burn_compare` line).
+
+`sim-mc` and `sim-world` count their runs the same way. The report line follows the VAN.BURN.2
+line: `VAN.TICK.1 measured (...): at most N scheduled ticks in one redstone tick (rt T), ...`;
+metrics `sched_ticks_peak` and `sched_ticks`; `SIGN-OFF FAIL: VAN.TICK.1` at 65,536 or more. No
+repair follows a failure: the fix is a design that switches less at once.
+
+**Redstone ticks and game ticks.** One MCHPRS redstone tick is two game ticks. Repeaters (2, 4, 6
+or 8 game ticks), torches (2), comparators (2) and lamps (4, to turn off) all wait an even number
+of game ticks [W: the component pages], so whatever an input change causes stays on that input's
+game-tick parity. With inputs that change on redstone-tick boundaries, as the testbench drives
+them and as a clock generator of even period does, every scheduled tick of one MCHPRS redstone
+tick is due in the same game tick: the count per redstone tick is the count per game tick, not
+half of it. Inputs moved on the other parity (a hand on a lever) put their share on the odd game
+tick.
+
+**What it does not cover.** The stimulus of that run and nothing else: a workload that switches
+more components in one tick is not seen (the static ceiling is the component count above). Other
+scheduled ticks in the same world (water, other redstone) add to the game's count. And that
+MCHPRS schedules a tick exactly where vanilla does is [S] for the fork, [U] against the game.
 
 ## 4. Analog nets
 

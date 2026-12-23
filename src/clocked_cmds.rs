@@ -466,14 +466,16 @@ pub(crate) fn burn_dynamic(d: &sim::burnout::BurnDyn) -> Result<()> {
 }
 
 /// VAN.BURN.2 policy for one sign-off (`signoff.burnout`, docs/vanilla_compat.md
-/// section 3): which cycles of the torch-burnout run (`Run::burn`, the first
-/// sign-off run, at the published period) go on the interpreted engine, whose
-/// torch turn-offs the exact vanilla rule is applied to. Function is checked by
-/// the run itself on whatever engine; the windows only add the measurement.
+/// section 3): how the torch-burnout run (`Run::burn`, the first sign-off run,
+/// at the published period) counts the torch turn-offs the exact vanilla rule
+/// is applied to. `signoff.burnout.engine: redpiler` (default): redpiler logs
+/// them itself and every cycle is measured. `interp`, or a backend that cannot
+/// log: the cycles of `windows` go on the interpreted engine. Function is
+/// checked by the run itself either way; this only adds the measurement.
 pub(crate) struct BurnPlan {
     mode: crate::config::BurnMode,
     backend: Backend,
-    /// cycle ranges [start, end) measured (window mode)
+    /// cycle ranges [start, end) the interpreted engine measures (window mode)
     windows: Vec<(u64, u64)>,
     /// the hot window's workload score (torch-cycles over the safe bound, slots)
     hot: Option<(u64, u64)>,
@@ -481,6 +483,30 @@ pub(crate) struct BurnPlan {
     hot_at: Option<u64>,
     /// windows of earlier sign-off rounds are merged in (`after`)
     kept: bool,
+    /// count on redpiler's turn-off log (`signoff.burnout.engine`; not with
+    /// `diag.burn_probe`, which reads the world every interpreted tick)
+    log: bool,
+    /// `windows` were given by `diag.burn_cycles`: the log measures them only too
+    explicit: bool,
+    /// `diag.burn_compare`: what the first run of the pair (the log) saw
+    first: std::cell::RefCell<Option<BurnSeen>>,
+}
+
+/// Where one torch-burnout run counts its turn-offs (`diag.burn_compare` runs
+/// it both ways; otherwise `BurnPlan` decides).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BurnVia {
+    /// redpiler's turn-off log
+    Log,
+    /// the interpreted engine
+    Interp,
+}
+
+/// One burnout measurement, kept for the engine check.
+struct BurnSeen {
+    mon: sim::burnout::TorchMonitor,
+    wins: Vec<(u64, u64)>,
+    run_s: f64,
 }
 
 impl BurnPlan {
@@ -525,7 +551,10 @@ impl BurnPlan {
             hot = None;
         }
         let hot_at = windows.get(1).map(|w: &(u64, u64)| w.0).filter(|_| hot.is_some());
-        Ok(Self { mode, backend, windows, hot, hot_at, kept: false })
+        let cfg = crate::config::get();
+        let log = cfg.signoff.burnout.engine == crate::config::BurnEngine::Redpiler && cfg.diag.burn_probe.is_none();
+        let explicit = mode == BurnMode::Window && cfg.diag.burn_cycles.is_some();
+        Ok(Self { mode, backend, windows, hot, hot_at, kept: false, log, explicit, first: Default::default() })
     }
 
     /// Measure the windows of the earlier sign-off rounds too (`signoff_rounds`).
@@ -547,36 +576,81 @@ impl BurnPlan {
         self.mode != crate::config::BurnMode::Off || self.backend == Backend::Interp
     }
 
-    /// The engine for `run`: the burnout run gets its interpreted windows.
+    /// Whether the burnout run is to be measured both ways (`diag.burn_compare`).
+    pub fn compares(&self) -> bool {
+        crate::config::get().diag.burn_compare && self.mode != crate::config::BurnMode::Off && self.backend != Backend::Interp
+    }
+
+    /// The cycle ranges `run` measures when it counts through the log (`log`)
+    /// or on the interpreted engine; None = every cycle. The log costs nothing
+    /// per cycle, so it measures them all; it keeps to the windows when they
+    /// were asked for (`diag.burn_cycles`) or when the interpreted engine is
+    /// to be checked against it (`diag.burn_compare`).
+    fn measured_cycles(&self, run: &Run, log: bool) -> Option<&[(u64, u64)]> {
+        use crate::config::BurnMode;
+        match self.mode {
+            BurnMode::Window if !log || self.explicit || run.burn_via.is_some() => Some(self.windows.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// The engine for `run`: the burnout run gets redpiler's turn-off log, or
+    /// its interpreted windows.
     pub fn engine(&self, run: &Run, mut mc: sim::mc::McSim, cx: &Cx) -> Result<Engine> {
         use crate::config::BurnMode;
         if run.burn {
             mc.burn.probe = burn_probe(cx)?.into_iter().map(|(p, _)| (p, u8::MAX)).collect();
             mc.burn.limit = crate::config::get().signoff.burnout.limit as usize;
-        }
-        if !run.burn || self.backend == Backend::Interp {
-            return Engine::new(mc, self.backend);
-        }
-        match self.mode {
-            BurnMode::Off => Engine::new(mc, self.backend),
-            BurnMode::Full => Engine::new(mc, Backend::Interp),
-            BurnMode::Window => {
-                let p = run.period as u64;
-                // 30 rt of lead-in so the monitor sees the turn-offs a window's first cycle adds to
-                let lead = sim::burnout::WINDOW_RT as u64;
-                let rt = self.windows.iter().map(|&(a, b)| ((a * p).saturating_sub(lead), b * p)).collect();
-                Engine::with_interp_windows(mc, rt)
+            if run.burn_via.is_some() {
+                // the engine check shows where two measurements part
+                mc.burn.trace = Some(Vec::new());
             }
         }
+        if !run.burn || self.backend == Backend::Interp || self.mode == BurnMode::Off {
+            return Engine::new(mc, self.backend);
+        }
+        let p = run.period as u64;
+        // 30 rt of lead-in so the monitor sees the turn-offs a window's first cycle adds to
+        let lead = sim::burnout::WINDOW_RT as u64;
+        let rt = |w: Option<&[(u64, u64)]>| -> Vec<(u64, u64)> {
+            match w {
+                Some(w) => w.iter().map(|&(a, b)| ((a * p).saturating_sub(lead), b * p)).collect(),
+                None => vec![(0, u64::MAX)],
+            }
+        };
+        let log = match run.burn_via {
+            Some(v) => v == BurnVia::Log,
+            None => self.log,
+        };
+        match (log, self.mode) {
+            // the interpreted ranges are also what a backend without the log falls back to
+            (true, _) => Engine::with_torch_log(mc, rt(self.measured_cycles(run, true)), rt(self.measured_cycles(run, false))),
+            (false, BurnMode::Full) => Engine::new(mc, Backend::Interp),
+            (false, _) => Engine::with_interp_windows(mc, rt(self.measured_cycles(run, false))),
+        }
+    }
+
+    /// The vanilla measurements of the burnout run (`Run::burn`): VAN.BURN.2
+    /// (`burn_verdict`) and VAN.TICK.1, the scheduled ticks per redstone tick,
+    /// counted on every tick of the run on whichever engine ran it. Vanilla's
+    /// maximum per game tick fails sign-off, and no repair round helps it.
+    pub fn verdict(&self, run: &Run, eng: &Engine, cx: &Cx) -> Result<()> {
+        if !run.burn {
+            return Ok(());
+        }
+        let burn = self.burn_verdict(run, eng, cx);
+        if run.burn_via != Some(BurnVia::Log) {
+            let sched = eng.mc.burn.sched;
+            let p = (run.period as u64).max(1);
+            sched.verdict(&format!("first sign-off run, the peak in cycle {} of {} at {} rt", eng.run_rt(sched.at) / p, eng.now / p, p))?;
+        }
+        burn
     }
 
     /// VAN.BURN.2 verdict after the burnout run: prints the measurement,
     /// records `burnouts` and `burnout_window`, fails sign-off on a burnout.
-    pub fn verdict(&self, run: &Run, eng: &Engine, cx: &Cx) -> Result<()> {
+    fn burn_verdict(&self, run: &Run, eng: &Engine, cx: &Cx) -> Result<()> {
         use crate::config::BurnMode;
-        if !run.burn {
-            return Ok(());
-        }
         let p = run.period as u64;
         let cycles = eng.now / p.max(1);
         let mode = if self.backend == Backend::Interp { BurnMode::Full } else { self.mode };
@@ -587,10 +661,15 @@ impl BurnPlan {
             crate::run::metric("burnout_window", serde_json::json!({"mode": "off"}));
             return Ok(());
         }
-        let wins: Vec<(u64, u64)> = match mode {
-            BurnMode::Window => self.windows.iter().filter(|w| w.0 < cycles).map(|&(a, b)| (a, b.min(cycles))).collect(),
-            _ => vec![(0, cycles)],
+        let log = eng.torch_log_on();
+        if self.log && !log && run.burn_via.is_none() && self.backend != Backend::Interp {
+            println!("VAN.BURN.2: redpiler cannot log every torch of this world (it has pistons): measured on the interpreted engine");
+        }
+        let wins: Vec<(u64, u64)> = match self.measured_cycles(run, log).filter(|_| mode == BurnMode::Window) {
+            Some(w) => w.iter().filter(|w| w.0 < cycles).map(|&(a, b)| (a, b.min(cycles))).collect(),
+            None => vec![(0, cycles)],
         };
+        let run_s = eng.born.elapsed().as_secs_f64();
         let measured: u64 = wins.iter().map(|w| w.1 - w.0).sum();
         let desc = wins
             .iter()
@@ -602,22 +681,76 @@ impl BurnPlan {
             .collect::<Vec<_>>()
             .join(", ");
         let tag = format!(
-            "{} {}, cycles {} of {} at {} rt, interpreted engine {} rt in {:.0}s, {} redpiler compiles in {:.0}s",
+            "{} {}, cycles {} of {} at {} rt, {}",
             mode.as_str(),
             if mode == BurnMode::Window { "mode" } else { "run" },
             desc,
             cycles,
             p,
-            eng.interp_rt,
-            eng.interp_secs,
-            eng.compiles,
-            eng.compile_secs
+            if log {
+                format!("redpiler turn-off log over {} rt, run {:.0}s", eng.logged_rt, run_s)
+            } else {
+                format!(
+                    "interpreted engine {} rt in {:.0}s, {} redpiler compiles in {:.0}s",
+                    eng.interp_rt, eng.interp_secs, eng.compiles, eng.compile_secs
+                )
+            }
         );
         let mon = &eng.mc.burn;
         println!("{}", mon.line(&tag));
+        if run.burn_via == Some(BurnVia::Log) {
+            // first of the engine-check pair: the interpreted run that follows gives the verdict
+            anyhow::ensure!(log, "diag.burn_compare: redpiler cannot log this world's torch turn-offs, nothing to compare");
+            *self.first.borrow_mut() = Some(BurnSeen { mon: mon.clone(), wins, run_s });
+            return Ok(());
+        }
         burn_hot_report(mon, cx)?;
         if mode == BurnMode::Window && measured < cycles {
             println!("VAN.BURN.2: {} of {} cycles measured (signoff.burnout: full measures all)", measured, cycles);
+        }
+        if let Some(first) = self.first.borrow_mut().take() {
+            let same = first.mon.same_as(mon) && first.wins == wins;
+            println!(
+                "VAN.BURN.2 engine check: redpiler's turn-off log {} the interpreted engine over cycles {}: {} / {} turn-offs, max {} / {} per torch in 30 rt, {} / {} burnouts, {} / {} torches at {} or more, digest {:016x} / {:016x}; scheduled ticks of the whole run {} / {}, peak {} / {}; the run took {:.1}s with the log, {:.1}s interpreted",
+                if same { "EQUALS" } else { "DIFFERS FROM" },
+                desc,
+                first.mon.offs,
+                mon.offs,
+                first.mon.max_in_window,
+                mon.max_in_window,
+                first.mon.burnouts,
+                mon.burnouts,
+                first.mon.hot.len(),
+                mon.hot.len(),
+                sim::burnout::HOT_OFFS.min(mon.limit()),
+                first.mon.sig,
+                mon.sig,
+                first.mon.sched.total,
+                mon.sched.total,
+                first.mon.sched.peak,
+                mon.sched.peak,
+                first.run_s,
+                run_s
+            );
+            crate::run::metric(
+                "burn_compare",
+                serde_json::json!({
+                    "equal": same,
+                    "torch_offs": [first.mon.offs, mon.offs],
+                    "max_offs_30rt": [first.mon.max_in_window, mon.max_in_window],
+                    "burnouts": [first.mon.burnouts, mon.burnouts],
+                    "hot_torches": [first.mon.hot.len(), mon.hot.len()],
+                    "offs_sig": [format!("{:016x}", first.mon.sig), format!("{:016x}", mon.sig)],
+                    "sched_ticks": [first.mon.sched.total, mon.sched.total],
+                    "sched_ticks_peak": [first.mon.sched.peak, mon.sched.peak],
+                    "log_run_s": (first.run_s * 10.0).round() / 10.0,
+                    "interp_run_s": (run_s * 10.0).round() / 10.0,
+                }),
+            );
+            if !same {
+                burn_diff(&first.mon, mon, cx);
+            }
+            anyhow::ensure!(same, "SIGN-OFF FAIL: VAN.BURN.2 engine check: redpiler's turn-off log and the interpreted engine disagree");
         }
         crate::run::metric("burnouts", mon.burnouts);
         crate::run::metric(
@@ -631,6 +764,10 @@ impl BurnPlan {
                 "period": p,
                 "torch_offs": mon.offs,
                 "max_offs_30rt": mon.max_in_window,
+                "engine": if log { "redpiler" } else { "interp" },
+                "offs_sig": format!("{:016x}", mon.sig),
+                "logged_rt": eng.logged_rt,
+                "run_s": (run_s * 10.0).round() / 10.0,
                 "interp_rt": eng.interp_rt,
                 "interp_s": (eng.interp_secs * 10.0).round() / 10.0,
                 "compiles": eng.compiles,
@@ -649,6 +786,38 @@ impl BurnPlan {
             return Err(sim::burn_repair::BurnRetry { torches, burnouts: mon.burnouts, windows: wins }.into());
         }
         Ok(())
+    }
+}
+
+/// `diag.burn_compare` found a difference: where the two turn-off lists part,
+/// and the torches whose counts differ.
+fn burn_diff(log: &sim::burnout::TorchMonitor, interp: &sim::burnout::TorchMonitor, cx: &Cx) {
+    let (Some(a), Some(b)) = (&log.trace, &interp.trace) else {
+        return;
+    };
+    let i = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+    println!("VAN.BURN.2 engine check: the turn-off lists (log {}, interpreted {}) part at entry {}:", a.len(), b.len(), i);
+    let show = |name: &str, v: &[((i32, i32, i32), u64)]| {
+        for (k, (p, t)) in v.iter().enumerate().skip(i.saturating_sub(3)).take(12) {
+            let r = world_to_route(*p, cx.origin);
+            println!("  {} [{}] rt {} torch at route ({}, {}, {})", name, k, t, r.x, r.y, r.z);
+        }
+    };
+    show("log        ", a);
+    show("interpreted", b);
+    let mut n: std::collections::HashMap<(i32, i32, i32), (u64, u64)> = Default::default();
+    for (p, _) in a {
+        n.entry(*p).or_default().0 += 1;
+    }
+    for (p, _) in b {
+        n.entry(*p).or_default().1 += 1;
+    }
+    let mut d: Vec<_> = n.into_iter().filter(|(_, c)| c.0 != c.1).collect();
+    d.sort();
+    println!("VAN.BURN.2 engine check: {} torches with different turn-off counts (the first 20):", d.len());
+    for (p, c) in d.iter().take(20) {
+        let r = world_to_route(*p, cx.origin);
+        println!("  torch at route ({}, {}, {}): log {}, interpreted {}", r.x, r.y, r.z, c.0, c.1);
     }
 }
 
@@ -862,6 +1031,9 @@ pub(crate) struct Run {
     /// the torch-burnout run (VAN.BURN.2): the first sign-off run, at the
     /// published period
     pub burn: bool,
+    /// `diag.burn_compare`: count this burnout run's turn-offs this way, over
+    /// the plan's windows (None: as `BurnPlan` decides)
+    pub burn_via: Option<BurnVia>,
 }
 
 /// The periods of one sign-off (docs/signoff.md).
@@ -938,7 +1110,7 @@ pub(crate) fn clock_plan(
         (None, false) => anyhow::bail!("give --period-rt N or --sta"),
     };
     let structural = period.max(obs);
-    let run = |period, check| Run { period, check, frac: None, burn: false };
+    let run = |period, check| Run { period, check, frac: None, burn: false, burn_via: None };
     let mut runs = if !lockstep_gate {
         vec![run(period, Check::Ports)]
     } else if two && structural > period {
@@ -956,6 +1128,7 @@ pub(crate) fn clock_plan(
             check: if lockstep_gate { Check::State } else { Check::Ports },
             frac: Some(f),
             burn: false,
+            burn_via: None,
         })
         .collect();
     println!(
@@ -1016,15 +1189,30 @@ const SIGNOFF_METRICS: &[&str] = &["lockstep_wrong", "state_wrong", "vectors", "
 
 /// Run the sign-off runs, then the sweeps (each on a fresh world). `once`
 /// returns whether a run passed. The sweeps never change the verdict; a
-/// sweep stops after two failing periods in a row.
+/// sweep stops after two failing periods in a row. `burn_pair`
+/// (`BurnPlan::compares`, `diag.burn_compare`): the torch-burnout run goes
+/// twice, on redpiler with its turn-off log and then on the interpreted
+/// engine, which gives the verdict and must have seen the same turn-offs.
 pub(crate) fn drive_runs(
     plan: &ClockPlan,
     apply: u32,
     worlds: &mut Worlds,
+    burn_pair: bool,
     mut once: impl FnMut(&Run, sim::mc::McSim) -> Result<bool>,
 ) -> Result<bool> {
     let mut ok = true;
     for r in &plan.runs {
+        let mut r = *r;
+        if r.burn && burn_pair {
+            println!("-- VAN.BURN.2 engine check: the next run on redpiler with the torch turn-off log, then again on the interpreted engine");
+            let saved: Vec<_> = SIGNOFF_METRICS.iter().map(|k| (*k, crate::run::get_metric(k))).collect();
+            once(&Run { burn_via: Some(BurnVia::Log), ..r }, worlds.next()?)?;
+            for (k, v) in saved {
+                crate::run::metric_restore(k, v);
+            }
+            r.burn_via = Some(BurnVia::Interp);
+        }
+        let r = &r;
         println!(
             "-- {} run: period {} rt, high {} rt, apply {} rt",
             match r.check {
@@ -1194,7 +1382,7 @@ fn run_wb_mc(
     drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
-    let ok = drive_runs(plan, apply, &mut worlds, |run, mc| {
+    let ok = drive_runs(plan, apply, &mut worlds, bp.compares(), |run, mc| {
         let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: plan.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
@@ -1441,7 +1629,7 @@ fn cpu_mc_signoff(a: &CpuMcArgs, prep: McPrep, rounds: &BurnRounds) -> Result<()
     drop(dynb);
     let backend = parse_backend(&a.clk.backend)?;
     let mut worlds = Worlds::new(mc, &schem, break_positions(a, &nl, &celllib, &placement, &routing)?, origin);
-    let ok = drive_runs(&cp, apply, &mut worlds, |run, mc| {
+    let ok = drive_runs(&cp, apply, &mut worlds, bp.compares(), |run, mc| {
         let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();
@@ -1559,7 +1747,7 @@ fn run_cpu_programs(
         swept = ClockPlan {
             raw: cp.raw,
             period: cp.period,
-            runs: a.sweep_rt.iter().map(|&p| Run { period: p, check, frac: None, burn: false }).collect(),
+            runs: a.sweep_rt.iter().map(|&p| Run { period: p, check, frac: None, burn: false, burn_via: None }).collect(),
             sweeps: Vec::new(),
             launch: cp.launch,
             high_rt: cp.high_rt,
@@ -1567,7 +1755,7 @@ fn run_cpu_programs(
         };
         &swept
     };
-    let ok_all = drive_runs(cp, apply, &mut worlds, |run, mc| {
+    let ok_all = drive_runs(cp, apply, &mut worlds, bp.compares(), |run, mc| {
         let mut eng = bp.engine(run, mc, &cx)?;
         let cfg = ClockCfg { period: run.period, high: cp.high(run.period), in_lead: run.period.saturating_sub(apply) };
         let t0 = std::time::Instant::now();

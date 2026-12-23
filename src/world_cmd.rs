@@ -37,8 +37,10 @@ pub struct WorldArgs {
     /// Redstone ticks to run
     #[arg(long, default_value_t = 0)]
     ticks: u64,
-    /// Ticks on the interpreted engine, which measures torch burnout
-    /// (VAN.BURN.2): `all`, or ranges `A-B` (comma separated); the rest runs on redpiler
+    /// Ticks on the interpreted engine: `all`, or ranges `A-B` (comma separated); the
+    /// rest runs on redpiler, and torch burnout (VAN.BURN.2) is then measured over these
+    /// ticks only. Without it the whole run is on redpiler and every tick is measured,
+    /// through redpiler's torch turn-off log
     #[arg(long)]
     interp: Option<String>,
     /// Trace file: `ports <names>`, then `e T name level` per watched change,
@@ -124,7 +126,15 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             w
         }
     };
-    let mut eng = if windows.is_empty() { Engine::new(mc, Backend::Redpiler)? } else { Engine::with_interp_windows(mc, windows)? };
+    // no --interp: redpiler throughout, its turn-off log measures every tick (a world it
+    // cannot log, one with pistons, runs unmeasured as before)
+    let mut eng = if a.interp.is_none() {
+        Engine::with_torch_log(mc, vec![(0, u64::MAX)], Vec::new())?
+    } else if windows.is_empty() {
+        Engine::new(mc, Backend::Redpiler)?
+    } else {
+        Engine::with_interp_windows(mc, windows)?
+    };
 
     let mut out: Box<dyn Write> = match &a.out {
         Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p)?)),
@@ -179,13 +189,20 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         n_changes,
         a.out.as_ref().map(|p| format!(" -> {}", p.display())).unwrap_or_default()
     );
-    if eng.interp_rt > 0 {
+    if eng.interp_rt > 0 || eng.torch_log_on() {
         let b = &eng.mc.burn;
-        println!("{}", b.line(&format!("{} rt interpreted", eng.interp_rt)));
+        let how = if eng.torch_log_on() {
+            format!("redpiler turn-off log, {} rt", eng.logged_rt)
+        } else {
+            format!("{} rt interpreted", eng.interp_rt)
+        };
+        println!("{}", b.line(&how));
         crate::run::metric("burnouts", b.burnouts);
+        b.sched.verdict("sim-world, every tick")?;
         ensure!(b.burnouts == 0, "SIGN-OFF FAIL: VAN.BURN.2: {} torch burnouts", b.burnouts);
     } else {
-        println!("VAN.BURN.2 not measured (no --interp ticks)");
+        println!("VAN.BURN.2 not measured (no interpreted ticks, and redpiler cannot log this world's torches)");
+        eng.mc.burn.sched.verdict("sim-world, every tick")?;
     }
     Ok(())
 }

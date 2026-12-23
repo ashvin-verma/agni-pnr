@@ -1247,6 +1247,10 @@ fn run_sim_mc(
         println!("SIGN-OFF FAIL: VAN.BURN.2: {} torch turn-offs would burn out in vanilla", mc.burn.burnouts);
         run::exit(1);
     }
+    if let Err(e) = mc.burn.sched.verdict("sim-mc run, interpreted engine") {
+        println!("{}", e);
+        run::exit(1);
+    }
     if sim::mc::vanilla_parity() {
         let races = mc.races();
         println!("{} tick-order races (parity mode)", races.len());
