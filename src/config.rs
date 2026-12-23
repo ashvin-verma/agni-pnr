@@ -732,8 +732,8 @@ enum_kebab!(BurnMode { Window = "window", Full = "full", Off = "off" });
 enum_kebab!(BurnEngine { Redpiler = "redpiler", Interp = "interp" });
 enum_kebab!(TestKind { None = "none", Settle = "settle", Vectors = "vectors", Cpu = "cpu", Wishbone = "wishbone" });
 enum_kebab!(
-    /// `mchprs-redpiler` / `mchprs-interp`: the agni-parity MCHPRS fork
-    /// (f5cd320; c682eec before 2026-12-04) in legacy mode = upstream MCHPRS behaviour, in process.
+    /// `mchprs-redpiler` / `mchprs-interp`: the MCHPRS fork (f6a82d6; f5cd320
+    /// before 2026-12-23) in legacy mode = upstream MCHPRS behaviour, in process.
     /// `mchprs-fork-vanilla`: the same fork in vanilla parity mode (redpiler).
     /// `vanilla`: a vanilla Minecraft server (not built).
     Engine {

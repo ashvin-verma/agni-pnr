@@ -472,6 +472,25 @@ SHA-256 seed 2 is the design that burns (section 3.2): the log finds the same tw
 the same torch and tick, the repair inserts the same 3 filters, and the second round is clean
 with the same counts.
 
+**What the windows missed.** The `window` mode of section 3.1 spends half its cycles where the
+VAN.BURN.1 workload estimate is highest, on the assumption that the worst glitch trains are there.
+They are not always. The LM chip (pico_lm, 11,935 cells, 2,983 cycles) was signed off twice with 200
+cycles measured (0-99 and the hot window 1974-2073). Every cycle of the same worlds under the same
+levers (`sim-world --clock`, 2026-12-23):
+
+| build | measured in its sign-off | every cycle: most turn-offs in 30 rt | torches at 8 / 7 / 6 | the burnout |
+|---|---|---|---|---|
+| l4a, 544 rt (2026-12-17) | 200 cycles: at most 7, 0 burnouts | **8** | 1 / 192 / 384 | rt 875,715 (cycle 1,609) |
+| l4a_m7, 557 rt, 33 glitch filters at limit 7 | 200 cycles: at most 6, 0 burnouts | **8** | 1 / 135 / 400 | rt 1,181,312 (cycle 2,120) |
+
+Neither build may ship. The filters of the second treated the torches the windows showed, and another
+torch burns elsewhere. Two checks of the measurement on l4a: kept to the sign-off's own 200 cycles the
+replay gives the sign-off's figures exactly (1,016,589 turn-offs; 27 torches at 7, 270 at 6, 411 at
+5), and the interpreted engine over rt 875,000-876,800 sees the same eight turn-offs of the same
+torch at the same ticks. (The burnout of l4a_m7 has been seen by the log only.) So a `window`
+verdict covers the cycles it measured and no others, and the workload estimate is no safe guide to
+where a torch burns.
+
 **Measured: time (2026-12-23).** Wall time of the same measurement on both engines. The machine
 was shared with other jobs all day, so compare within a row; "archived" figures are sign-offs of
 2026-12-09 to 2026-12-23 on the interpreted engine.

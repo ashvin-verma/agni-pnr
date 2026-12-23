@@ -19,11 +19,11 @@ serde_yaml_ng = "0.10"
 
 # MCHPRS embedded as the redstone ground-truth simulator (sim-mc).
 # Pinned to the rev installed/tested on this machine.
-mchprs_world = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094", features = ["testing"] }
-mchprs_blocks = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
-mchprs_redstone = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
-mchprs_schematic = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
-mchprs_redpiler = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f5cd32011d70b9eb0aa7b03346f2efd56208d094" }
+mchprs_world = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f6a82d64e04f959d073357bc7263193e0c90716a", features = ["testing"] }
+mchprs_blocks = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
+mchprs_redstone = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
+mchprs_schematic = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
+mchprs_redpiler = { git = "https://github.com/ashvin-verma/MCHPRS.git", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
 
 [profile.release]
 opt-level = 3
@@ -39,14 +39,3 @@ lto = false
 codegen-units = 16
 incremental = true
 panic = "unwind"
-
-# The torch turn-off log (docs/vanilla_compat.md 3.3) is in the fork's branch agni-torch-offs,
-# which is not pushed yet: until it is, the five MCHPRS crates come from the local clone at
-# that commit. Once the branch is on GitHub: set `rev` on the five lines above to this commit
-# and delete this section.
-[patch."https://github.com/ashvin-verma/MCHPRS.git"]
-mchprs_world = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
-mchprs_blocks = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
-mchprs_redstone = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
-mchprs_schematic = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }
-mchprs_redpiler = { git = "file:///C:/Users/ashvi/mchprs-fork", rev = "f6a82d64e04f959d073357bc7263193e0c90716a" }

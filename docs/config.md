@@ -76,7 +76,7 @@ CLI flags for these. Their CLI defaults equal the config defaults (unit test
 
 | value | meaning | status |
 |---|---|---|
-| `mchprs-redpiler` | the agni-parity MCHPRS fork (f5cd320, 2026-12-04; was c682eec) in legacy mode (= upstream MCHPRS), un-optimised redpiler, in process (default, today's sign-off) | built |
+| `mchprs-redpiler` | the MCHPRS fork (branch agni-torch-offs, f6a82d6, 2026-12-23; f5cd320 of agni-parity before) in legacy mode (= upstream MCHPRS), un-optimised redpiler, in process (default, today's sign-off) | built |
 | `mchprs-interp` | the same fork, interpreted engine | built |
 | `mchprs-fork-vanilla` | the fork in vanilla parity mode (redpiler); same as `signoff.parity: true` | built |
 | `vanilla` | a vanilla Minecraft server | not yet: error |

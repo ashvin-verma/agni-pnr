@@ -755,7 +755,8 @@ The deliverable must work in vanilla Java Edition, not just MCHPRS. Audit, rules
     hottest per the VAN.BURN.1 workload profile), the rest on redpiler (engine switch at the window edges:
     flush + `Compiler::reset` hands blocks and scheduled ticks back, a compile takes them); `full` = that
     whole run interpreted (release); `off` = UNVERIFIED (experiments). metrics `burnouts`, `burnout_window`.
-  - MCHPRS fork at f5cd320 (agni-parity; redpiler runs pistons) since 2026-12-04, was c682eec.
+  - MCHPRS fork at f6a82d6 (agni-torch-offs) since 2026-12-23; f5cd320 (agni-parity; redpiler runs pistons)
+    from 2026-12-04, c682eec before.
 - **Analog nets:** `(* agni_analog = L *)` on a wire. The router uses no repeater and keeps
   the strength budget to the sink. `RoutingResult.analog` predicts each sink strength. Test:
   predicted 3, MCHPRS 3.
@@ -1094,10 +1095,9 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   crate for the log, the tick counter and the scheduler fix together). `Engine::with_torch_log`
   drains it every tick, orders the tick's turn-offs by position as `McSim::tick` reports them and feeds the
   same `TorchMonitor`: the rule, the limit, the hot-torch report and the repair are untouched.
-- **The fork branch is NOT pushed.** `Cargo.toml` patches the five MCHPRS crates to the local clone
-  (`[patch]`, `git = "file:///C:/Users/ashvi/mchprs-fork"`, rev f6a82d6). After pushing the branch: set
-  `rev` on the five dependency lines and delete the `[patch]` section. A machine without that clone
-  cannot build this branch until then.
+- **The fork revision**: `Cargo.toml` pins the five MCHPRS crates to f6a82d6 (branch `agni-torch-offs` of
+  ashvin-verma/MCHPRS, was f5cd320). Its `cargo test --workspace` has 2 known failures, both older than the
+  branch: `blocks::repeater_id_test` and `comparator_id_test` compare against outdated block-state ids.
 - **Default changed: `signoff.burnout.engine: redpiler`.** The first sign-off run stays on redpiler and
   EVERY cycle is measured, in `window` mode too (the windows only rationed the interpreted engine).
   `interp` is the old measurement. A design that burns only outside the old windows now fails or enters
@@ -1119,6 +1119,10 @@ VAN.BURN.2 no longer needs the interpreted engine. Docs: `docs/vanilla_compat.md
   burnt-out torch's 80 rt re-light check) after later ticks of the same priority; the interpreted engine
   runs the older first. `reset` handed them back to the world in the same wrong order (f6a82d6). Legacy
   mode, the default, has no such tick.
+- **The window mode missed real burnouts.** The LM chip's sign-offs measured 200 of 2,983 cycles and saw at
+  most 7 turn-offs (l4a, 544 rt) and 6 (l4a_m7, 557 rt, 33 glitch filters). Every cycle measured: one torch at 8
+  in each, at cycles 1,609 and 2,120, both outside the windows (docs/vanilla_compat.md 3.3). A verdict from
+  `window` mode on the interpreted engine says nothing about the other cycles.
 - **The log equals the interpreted engine only on a world that agrees with itself.** Redpiler wakes a
   component when an input changes, the interpreted engine at any block update beside it: a stale component
   (a torch off on an unpowered block) can cost the log turn-offs. Never change a sign-off world with a bare
