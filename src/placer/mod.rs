@@ -547,7 +547,13 @@ pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) 
         let floor_under = if n_under >= 2 { under / pack } else { 0.0 };
         ((mass + ins) / util / n as f64).max(floor_under).max(ins / pack)
     };
-    let mut inside = vec![cfg.macros.stack == MacroStack::All; macros.len()];
+    // a body deeper than the register file's (a RAM of more than 2 planes) does not fit
+    // one layer of the stack: it stays under it
+    let deep: Vec<bool> = macros
+        .iter()
+        .map(|&(_, i)| celllib.macros.get(&netlist.cells[i].cell_type).map_or(false, |m| m.tier > crate::celllib::mem::TIER_D))
+        .collect();
+    let mut inside: Vec<bool> = deep.iter().map(|&d| cfg.macros.stack == MacroStack::All && !d).collect();
     if cfg.macros.stack == MacroStack::Auto {
         if macros.len() < 2 {
             return layer;
@@ -556,6 +562,9 @@ pub fn macro_layers(netlist: &Netlist, celllib: &CellLibrary, sx: i32, sz: i32) 
         let all_under = die(&inside);
         let mut best = all_under;
         for k in 0..macros.len() {
+            if deep[k] {
+                continue;
+            }
             inside[k] = true;
             let d = die(&inside);
             if d <= best * (1.0 - step_gain) {

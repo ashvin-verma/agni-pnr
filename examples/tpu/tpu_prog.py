@@ -1,6 +1,6 @@
 """Integer reference, ROM images and instruction program of the TPU (examples/tpu/tpu.v, docs/tpu.md).
 
-    python tpu_prog.py NAME --model model.npz --test test.npz [--first 0] [--n 16]
+    python tpu_prog.py NAME --model model.npz --test test.npz [--first 0] [--n 16] [--rb 5]
     python tpu_prog.py NAME --synthetic SEED [--n 8]      (random model and images: smoke tests)
     python tpu_prog.py --accuracy --model model.npz --test test.npz
 
@@ -18,7 +18,8 @@ import argparse
 import sys
 import numpy as np
 
-B = 32                       # rows of the unified buffer and of the accumulators = images per batch
+B = 32                       # rows of the unified buffer and of the accumulators = images per batch (2^RB, set by --rb)
+RB = 5
 ILW = 40                     # instruction bits
 OP_NOP, OP_MM, OP_ACT, OP_HALT = 0, 1, 2, 3
 
@@ -83,7 +84,7 @@ class Machine:
             biases.append(np.concatenate([b, np.zeros(n - o, dtype=np.int64)]))
             for t in range(k):
                 tiles.append(wp[:, n * t:n * t + n].T)        # [input row][output column]
-                # layer 0 reads the host ROM (tile t of image b at word 32 t + b), later layers the unified buffer
+                # layer 0 reads the host ROM (tile t of image b at word B t + b), later layers the unified buffer
                 assert l == 0 or k == 1, "a hidden layer wider than the array needs more buffer rows"
                 ins.append(("mm", dict(sel=int(l > 0), src=B * t if l == 0 else 0, len=B, dst=0, first=int(t == 0),
                                        bsel=l, ldw=1, wset=len(tiles) - 1, layer=l, last=t == k - 1)))
@@ -101,6 +102,11 @@ class Machine:
         lat_out = 2 + s.lv            # ACT read -> out_valid
         d_prev, mm_free, act_free, ld_last, first_last, acc_ready, ub_ready, out_last = 0, 0, 0, -10 ** 6, -10 ** 6, 0, 0, 0
         code, sched, stream = [], [], []
+        # instruction fields (tpu.v): src RB + 2 bits from bit 11, len RB + 1 bits, dst RB bits, first / wr, ...
+        len_lo = 11 + RB + 2
+        dst_lo = len_lo + RB + 1
+        f_lo = dst_lo + RB
+        assert f_lo + 7 <= ILW
         for kind, f in ins:
             d = d_prev + 2
             if kind == "mm":
@@ -116,8 +122,8 @@ class Machine:
                     first_last = c
                 if f["last"]:
                     acc_ready = c + lat_acc                # row 0; row k is k later, as the reader is
-                word = OP_MM << 8 | f["sel"] << 10 | f["src"] << 11 | f["len"] << 18 | f["dst"] << 24 | f["first"] << 29 \
-                    | f["bsel"] << 30 | f["ldw"] << 32 | f["wset"] << 33
+                word = OP_MM << 8 | f["sel"] << 10 | f["src"] << 11 | f["len"] << len_lo | f["dst"] << dst_lo | f["first"] << f_lo \
+                    | f["bsel"] << f_lo + 1 | f["ldw"] << f_lo + 3 | f["wset"] << f_lo + 4
             elif kind == "act":
                 d = max(d, act_free, acc_ready - 1)
                 a = d + 1
@@ -127,7 +133,8 @@ class Machine:
                 if f["out"]:
                     stream += [a + k + lat_out for k in range(f["len"])]
                     out_last = a + f["len"] - 1 + lat_out
-                word = OP_ACT << 8 | f["row"] << 10 | f["len"] << 18 | f["dst"] << 24 | f["wr"] << 29 | f["out"] << 30 | f["sh"] << 31
+                word = OP_ACT << 8 | f["row"] << 10 | f["len"] << len_lo | f["dst"] << dst_lo | f["wr"] << f_lo | f["out"] << f_lo + 1 \
+                    | f["sh"] << f_lo + 2
             else:
                 d = max(d, out_last)                       # done rises the cycle after the last result
                 word = OP_HALT << 8
@@ -159,7 +166,7 @@ class Machine:
                 for w in words:
                     f.write(f"{int(w) & ((1 << bits) - 1):0{(bits + 3) // 4}x}\n")
         hexfile(f"{name}_i.hex", s.code + [OP_HALT << 8 | 1] * (16 - len(s.code)), ILW)
-        # host ROM: word 32 t + b = inputs 16 t .. 16 t + 15 of image b, XW bits each
+        # host ROM: word B t + b = inputs n t .. n t + n - 1 of image b, XW bits each
         kt = s.images.shape[1] // n
         words = []
         for t in range(4):
@@ -201,7 +208,10 @@ def main():
     p.add_argument("--model"); p.add_argument("--test"); p.add_argument("--first", type=int, default=0)
     p.add_argument("--synthetic", type=int); p.add_argument("--n", type=int, default=16)
     p.add_argument("--ncls", type=int, default=10); p.add_argument("--accuracy", action="store_true")
+    p.add_argument("--rb", type=int, default=5, help="log2 images per batch (rows of the buffers)")
     a = p.parse_args()
+    global B, RB
+    RB, B = a.rb, 1 << a.rb
     if a.synthetic is not None:
         model, images = synthetic(a.synthetic, a.n, 4, a.ncls)
         labels = None

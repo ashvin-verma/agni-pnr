@@ -88,6 +88,11 @@ section!(Memories {
     /// macro; `none` leaves it unmapped, which is an error unless synthesis
     /// mapped memories to flops. AGNI_MEM_MACRO
     regfile: RegfileMap = RegfileMap::None,
+    /// other `$mem_v2` with one write port and one or two read ports (any
+    /// power-of-two depth up to 4096, width up to 64): `macro` lowers each
+    /// read port to a generated 1R1W RAM macro (docs/ram_macro.md); a
+    /// register-file shape still goes to `regfile` when that is on
+    ram: RegfileMap = RegfileMap::None,
 });
 
 section!(
@@ -219,6 +224,11 @@ section!(Macros {
     /// ROM words per row (log2) for every ROM, clamped to the shape; 0 = the
     /// 1-D layout; auto = the lowest estimated access (`rom::pick_mux`). AGNI_ROM_MUX
     rom_mux: Option<i32> = None,
+    /// RAM macro: number of stacked planes (banks) for every RAM, a power of two
+    /// clamped to the shape; auto = the lowest estimated access with at most 2 planes
+    /// up to 128 words (the body then fits a layer of the stack) and at most 16 above
+    /// (`ram::pick_planes`, docs/ram_macro.md)
+    ram_planes: Option<i32> = None,
     /// stacked layers (3 or more): macros whose bodies go inside the stack instead of under
     /// it (pins on layer t >= 2, body in layer t - 1). auto = those that shrink the die,
     /// off = none, all = every macro (docs/routing_3d.md)

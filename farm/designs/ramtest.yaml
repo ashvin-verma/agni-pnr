@@ -1,0 +1,12 @@
+# RAM macro test design: a 64x16 1R1W RAM and a 32x8 memory with two read ports (three RAM macros
+# in all), clocked vectors, full-pin lockstep with the storage check (docs/ram_macro.md)
+design:
+  top: ramtest
+  netlist: examples/ram/ramtest_synth.json
+synthesis:
+  memories: {ram: macro}
+test:
+  kind: vectors
+  vectors: examples/ram/ramtest.tv
+signoff:
+  drc: on  # the deck is automatic only for large designs
