@@ -89,6 +89,10 @@ pub struct WorldArgs {
     /// their state in the world; anything nothing reads is pruned)
     #[arg(long)]
     io_only: bool,
+    /// Stop the run (exit 3) as soon as the process has more than this many
+    /// GB allocated: the declared peak of a capacity run, enforced
+    #[arg(long)]
+    mem_limit_gb: Option<f64>,
     /// Print the simulation rate of each stretch between these ticks (comma
     /// separated; time spent reading ports is not counted)
     #[arg(long, value_delimiter = ',')]
@@ -151,7 +155,8 @@ fn load_tiled(schem_path: &Path, nx: i32, nz: i32, gap: i32, tight: bool, mem: &
             let k = ix * nz + iz;
             let (ox, oz) = (ix * px, iz * pz);
             let paste_at = BlockPos::new(org.0 + clip.offset_x + ox, org.1 + clip.offset_y, org.2 + clip.offset_z + oz);
-            mchprs_schematic::paste_clipboard(&mut world, &clip, paste_at, false);
+            // the world is new: air need not be written
+            mchprs_schematic::paste_clipboard(&mut world, &clip, paste_at, true);
             let at = |rel: &[i32; 3]| BlockPos::new(rel[0] + org.0 + ox, rel[1] + org.1, rel[2] + org.2 + oz);
             inputs.extend(sidecar.inputs.iter().map(|(n, p)| (format!("c{}.{}", k, n), at(p))));
             outputs.extend(sidecar.outputs.iter().map(|(n, p)| (format!("c{}.{}", k, n), at(p))));
@@ -235,6 +240,19 @@ pub fn run(a: &WorldArgs) -> Result<()> {
     ensure!(!(a.optimize && a.interp.is_some()), "--optimize: the interpreted engine needs every wire's state (no --interp)");
     ensure!(a.optimize || !a.io_only, "--io-only needs --optimize");
 
+    if let Some(gb) = a.mem_limit_gb {
+        // the load and the redpiler compile allocate in long steps without a
+        // place to check, so a thread watches the commit
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if let Some((_, commit, _, _)) = crate::run::mem_mb() {
+                if commit > gb * 1024.0 {
+                    println!("MEM LIMIT: {:.0} MB allocated, over --mem-limit-gb {}: run stopped", commit, gb);
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
     let mut mem = MemLog { last: Instant::now() };
     let tile: Option<(i32, i32)> = match a.tile.as_deref() {
         None => None,
@@ -292,7 +310,12 @@ pub fn run(a: &WorldArgs) -> Result<()> {
             let pos = mc.outputs[&name];
             let block = mc.world.get_block(pos);
             if a.io_only {
-                mc.lamps.get(&name).map_or(Src::Stale, |&l| Src::At(l))
+                // only levers and lamps keep their state in the world
+                match (mc.lamps.get(&name), block) {
+                    (Some(&l), _) => Src::At(l),
+                    (None, Block::RedstoneLamp { .. }) => Src::At(pos),
+                    _ => Src::Stale,
+                }
             } else if a.optimize && matches!(block, Block::RedstoneWire(_)) {
                 // dust is not a node of the optimised graph: its lamp is
                 mc.lamps.get(&name).map_or(Src::Stale, |&l| Src::At(l))
@@ -460,17 +483,21 @@ pub fn run(a: &WorldArgs) -> Result<()> {
         if li < laps.len() && laps[li] == t {
             li += 1;
             let (rt, secs) = (t - lap_t, tick_secs - lap_secs);
-            println!("lap {:>9} .. {:>9}: {:>9} rt in {:>8.2} s = {:>12.0} rt/s", lap_t, t, rt, secs, rt as f64 / secs.max(1e-9));
+            println!("lap {:>9} .. {:>9}: {:>9} rt in {:>9.3} s = {:>12.0} rt/s", lap_t, t, rt, secs, rt as f64 / secs.max(1e-9));
             (lap_t, lap_secs) = (t, tick_secs);
         }
         let c0 = Instant::now();
         while ei < events.len() && events[ei].0 == t {
             eng.set_input(&events[ei].1, events[ei].2)?;
+            // with --trace-copy the trace is that copy's alone: its levers under their plain
+            // names, the other copies' levers left out
             let shown = match &prefix {
-                Some(p) => events[ei].1.strip_prefix(p.as_str()).unwrap_or(&events[ei].1),
-                None => &events[ei].1,
+                Some(p) => events[ei].1.strip_prefix(p.as_str()),
+                None => Some(events[ei].1.as_str()),
             };
-            writeln!(out, "l {} {} {}", t, shown, events[ei].2 as u8)?;
+            if let Some(shown) = shown {
+                writeln!(out, "l {} {} {}", t, shown, events[ei].2 as u8)?;
+            }
             ei += 1;
             n_events += 1;
         }
@@ -571,6 +598,7 @@ mod tests {
                 tile: None,
                 tile_gap: 16,
                 tight: false,
+                mem_limit_gb: None,
                 trace_copy: None,
                 events: None,
                 optimize: false,
@@ -586,6 +614,90 @@ mod tests {
             traces[0],
             vec!["ports y", "e 0 y 0", "l 5 a 1", "e 8 y 1", "s 10 1", "s 20 1", "l 20 a 0", "e 23 y 0"],
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The capacity bench's world: six copies of a line (lever, dust, repeater, dust on a
+    /// lamp) in one world. Every copy runs like the line alone; `*.a` moves every lever; the
+    /// optimised graph reads the output at its lamp (dust is not a node there), with and
+    /// without the world margin.
+    #[test]
+    fn sim_world_tiles_run_like_one() {
+        let dir = std::env::temp_dir().join(format!("agni_sim_world_tile_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("line.raw.schem");
+        let mut blocks: HashMap<Pos3, String> = HashMap::new();
+        let wire = "minecraft:redstone_wire[east=side,north=side,south=side,west=side]";
+        for x in 0..3 {
+            blocks.insert(Pos3::new(x, 0, 0), "minecraft:stone".into());
+        }
+        blocks.insert(Pos3::new(3, 0, 0), "minecraft:redstone_lamp[lit=false]".into());
+        blocks.insert(Pos3::new(0, 1, 0), wire.into());
+        blocks.insert(Pos3::new(1, 1, 0), wire.into());
+        blocks.insert(Pos3::new(2, 1, 0), "minecraft:repeater[facing=west,delay=3,locked=false,powered=false]".into());
+        blocks.insert(Pos3::new(3, 1, 0), wire.into());
+        crate::export::write_schem_full(&raw, &blocks, &[]).unwrap();
+        std::fs::write(
+            raw.with_extension("ports.json"),
+            r#"{"inputs":{"a":[0,1,0]},"outputs":{"y":[3,1,0],"r":[2,1,0]},"clock_pins":[],"lamps":{"y":[3,0,0]}}"#,
+        )
+        .unwrap();
+        let settled = dir.join("line.schem");
+        let args = |schem: &PathBuf, settle: bool, out: &PathBuf| WorldArgs {
+            schem: schem.clone(),
+            settle_out: settle.then(|| settled.clone()),
+            at: vec!["5:a=1".into(), "20:a=0".into()],
+            watch: vec!["y".into(), "r".into()],
+            sample: vec!["10:10:2".into()],
+            ticks: 40,
+            interp: None,
+            out: Some(out.clone()),
+            tile: None,
+            tile_gap: 16,
+            tight: false,
+            mem_limit_gb: None,
+            trace_copy: None,
+            events: None,
+            optimize: false,
+            io_only: false,
+            lap: Vec::new(),
+        };
+        let lines = |p: &PathBuf| -> Vec<String> { std::fs::read_to_string(p).unwrap().lines().skip(1).map(|l| l.to_string()).collect() };
+        let one = dir.join("one.trace");
+        run(&args(&raw, true, &one)).unwrap();
+        let want = lines(&one);
+        assert_eq!(want, vec!["ports r y", "e 0 y 0", "e 0 r 0", "l 5 a 1", "e 8 y 1", "e 8 r 1", "s 10 11", "s 20 11", "l 20 a 0", "e 23 y 0", "e 23 r 0"]);
+
+        // copy 5 of 3 x 2, every wire a node: the same trace; the other copies' levers stay off
+        let events = dir.join("ev.txt");
+        std::fs::write(&events, "# copy 5 only\n5 c5.a 1\n20 c5.a 0\n").unwrap();
+        let tiled = dir.join("tiled.trace");
+        let mut a = args(&settled, false, &tiled);
+        (a.tile, a.tile_gap, a.trace_copy, a.at, a.events) = (Some("3x2".into()), 2, Some(5), Vec::new(), Some(events.clone()));
+        run(&a).unwrap();
+        assert_eq!(lines(&tiled), want);
+        let other = dir.join("other.trace");
+        a.trace_copy = Some(0);
+        a.out = Some(other.clone());
+        run(&a).unwrap();
+        assert_eq!(lines(&other), vec!["ports r y", "e 0 y 0", "e 0 r 0", "s 10 00", "s 20 00"]);
+
+        // `*.a`, optimised, no margin: y is read at its lamp, which goes off 2 rt after its dust
+        for (tight, io_only) in [(false, false), (true, false), (true, true)] {
+            let opt = dir.join(format!("opt_{}_{}.trace", tight, io_only));
+            let mut a = args(&settled, false, &opt);
+            (a.tile, a.tile_gap, a.trace_copy) = (Some("3x2".into()), 2, Some(5));
+            a.at = vec!["5:*.a=1".into(), "20:*.a=0".into()];
+            (a.optimize, a.tight, a.io_only) = (true, tight, io_only);
+            run(&a).unwrap();
+            let want: Vec<&str> = if io_only {
+                // only levers and lamps keep their state in the world: the repeater reads `x`
+                vec!["ports r y", "e 0 y 0", "l 5 a 1", "e 8 y 1", "s 10 x1", "s 20 x1", "l 20 a 0", "e 25 y 0"]
+            } else {
+                vec!["ports r y", "e 0 y 0", "e 0 r 0", "l 5 a 1", "e 8 y 1", "e 8 r 1", "s 10 11", "s 20 11", "l 20 a 0", "e 23 r 0", "e 25 y 0"]
+            };
+            assert_eq!(lines(&opt), want, "tight {} io_only {}", tight, io_only);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
