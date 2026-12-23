@@ -431,6 +431,61 @@ The repaired torch is in the output layer's adder tree (`lm_tree`: everything be
 score register `lm.sr`), and so are all the hot torches the report lists. 192 torches stand one
 turn-off below the limit. The figure holds for this prompt and this seed; section 4.4 changes them.
 
+### 4.4 Other texts: the reserve of one turn-off is not enough (2026-12-23)
+
+Prompt and seed are words of the program ROM. A ROM macro's size and pins do not depend on its
+contents, so another text needs no new route: the ROM's blocks are exchanged in the signed-off world,
+which is then settled again (`world_cmd::tests::rom_swap`; with the unchanged program the world comes
+back identical in all 149,292,234 blocks). Each world wrote exactly the symbols of the integer
+reference for its prompt and seed, with every lamp equal to its pad. Every tick measured on the route
+of `l4a_e8`:
+
+| text | prompt, seed | most turn-offs in 30 rt | torches at 8 / 7 | text written |
+|---|---|---|---|---|
+| t0 (published) | `alice `, 0x2545F491 | 7 | 0 / 192 | `alice of the didn't fell it seemed to her the said have it is a too much` |
+| t1 | `alice `, 1 | **8** | 1 / 173 | `alice was looked one the seem about of the ler. alice. why, but the said` |
+| t2 | `the king `, 0x1234567 | **8** | 3 / 195 | `the king the queen she was looked alice throught day, it was beginning out,` |
+| t3 | `she said `, 0x7ABCDEF1 | **8** | 1 / 189 | `she said the othere's no you did the cryally happen to her hands, i shaud o` |
+
+Four torches reach 8 on one text or another. All four stand at 7 on the published text. Over the four
+texts 275 torches reach 7 or more, 109 of them on every text and 60 on one only: the list still grows
+with each text.
+
+**A build with one more turn-off of reserve costs 16 % of the clock** (run `l4a_e7`,
+`signoff.burnout.limit: 7`, stopped after its second round): the first round filtered all 193 torches
+at 7 and more with 195 filters, reg2reg went from 348 to 427 rt and the period from 544 to 631 rt; 8
+torches still reached 7 on the published text. A filter costs its path up to 6 rt, and several sit in
+series on one path of the adder tree.
+
+**Filters only where the period has room** (run `l4a_w555`: `signoff.burn_torches` with the torches at 7
+or more of all four texts and the one `l4a_e8` repairs, 276 in all; `signoff.burn_period: 555`). The
+repair takes the torches at 8 first, then the others from the most slack to the least, and takes back
+a filter that would pass 555 rt. 206 torches got one, 1 stood behind a filter already, and 69 found no
+room, one of the torches at 8 among them (cell 1784 pin B, slack 2 rt). Up to 18 listed pins lie in
+series on one path of the tree. The period goes from 544 to 555 rt (2 %), the settled period stays 678
+rt, and the whole bar passes on the published text (0 HARD, LVS PASS, 0 hold violations, both runs
+clean, CHECK PASS). The four texts on it, every tick measured, each text equal to the reference:
+
+| text | `l4a_e8`: torches at 8 / 7 | `l4a_w555`: torches at 8 / 7 |
+|---|---|---|
+| t0 (published) | 0 / 192 | 0 / 24 |
+| t1 | 1 / 173 | **1** / 18 |
+| t2 | 3 / 195 | 0 / 22 |
+| t3 | 1 / 189 | 0 / 27 |
+
+The torch that still burns on t1 is another one again, at schematic (444, 25, 1247): at 7 on every
+text before, 12 rt of slack, no room for its filter (cell 3586 pin B). Of the 38 torches that still
+reach 7 or more, 31 are among the 69 without room and 7 are new. The log of the run lists all 276 with
+their pins, slack and fate (`burn torch` lines of `D:/agni-ops/llm/runs/l4a_w555.log`).
+
+So 2 % of the clock removes almost nine in ten of the torches at the edge, and not all of them. **This
+chip is signed off per text**: `vanilla_e8` for the published one. `l4a_w555` has no clock generator
+and no free run; it is the better start for a chip whose program is to change, and each program still
+has to be measured. A guess, not tried: the lasting repair is an adder tree with shorter carry chains,
+where these glitch trains start, rather than more filters. (`l4a_w555` was made by the binary of branch
+`burnfast-lm-exp`, 737779f: the two repair options on the router of 9cacd8c, so that the route and its
+checkpoint are `l4a_e8`'s.)
+
 ## 5. Speed
 
 One symbol is NF + 35 = 42 clocks; the clock is 544 rt, so **one symbol = 22,848 rt**.
