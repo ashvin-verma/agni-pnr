@@ -989,3 +989,46 @@ generator, where it lives, its proof). One Rust change: the `sim-world` subcomma
   161 instead of 322). Stopping can cut one pulse short, so hold reset when restarting.
 - **Left**: the digit layout (`place.pads` + lamps, branch `display-pads`); `examples/rom/pico_disp_pads.py`
   writes the pad map. Nothing here was run in the real game: the proof is MCHPRS, as for every design.
+
+## Self-test inside the game (2026-12-23, branch selftest)
+
+`docs/mc_selftest.md`. A data pack that tests a build in real Minecraft and prints PASS or FAIL in chat.
+One Rust change: the `world-serve` subcommand; routes are untouched. **Not run in the game yet**: checked by
+an interpreter of the pack's commands on MCHPRS.
+
+- **`tools/mc/selftest.py OUT --jar ... --manifest M.json`**: the pack of `schem2pack.py` plus
+  `agni:test_<design>`, `agni:test_all`, `agni:test_stop`. A test force-loads the build (rectangles of
+  240 blocks: at most 256 chunks a command), waits for the chunks (`execute unless loaded`), checks the
+  pads, saves the levers, runs the vectors of the `.tv` on the sign-off's schedule, restores, prints
+  `PASS n/n` or the failing vectors with inputs, expected and actual bits. `--tests-only`: no tiles.
+- **One scheduled function** (`agni:zz/go`) dispatches by macro from storage `agni:t {x,y,z,d,s}`: a
+  scheduled function runs as the server at world spawn, so every step is `execute positioned`. The
+  place of a build is in storage `agni:site`, recorded by `agni:<design>` / `agni:all` (which here
+  force-load before placing) or baked in from the manifest's `sites` (the CPU: 16 -59 16).
+- **Lever write = `setblock <pos> minecraft:lever[face=floor,facing=north,powered=...]`** (default mode,
+  never `strict`). The Minecraft Wiki guarantees block updates to the six neighbours of a block placed by
+  a command; a click also updates the neighbours of the block under the lever, a command is not
+  documented to. Guards: the generator's `AUDIT` (nothing may take power through the block under a
+  lever) and a look at the wire beside the lever after every write (`#drv`, the `harness:` line).
+- **A command is one redstone tick behind a click** (scheduled functions run before the block ticks
+  of their game tick): combinational vectors get P + 2 rt (+ 2 with pad lamps); clocked designs keep
+  P, H, in_lead and need `P - in_lead - clk2out >= 1` (generator stops otherwise).
+- **`tools/mc/selftest_timing.py`** takes P, H, in_lead from `sim-mc-clocked --sta` and requires that
+  run's settled schematic to equal the pack's, block for block. pack1: xor 7, counter4 27/13/11,
+  adder4 49, sevenseg 33, alu4 65, shift8 35/17/13, mult4 87, calc 65 (needs `--anneal`).
+- **`free_run` entry** (a design on its own clock, `clockgen.py`): stop the clock and wait P + H, start
+  it, find the rise, four clock reads a cycle against the sidecar's P and H, release reset, follow the
+  pads once a cycle through the runs of equal outputs of the RTL vectors; each value must stay exactly
+  its cycles. `"release": 0` for an active-high reset. The test leaves the design stopped and in reset.
+- **`agni-pnr world-serve`** (`src/serve_cmd.rs`): an MCHPRS world on a stdin/stdout line protocol
+  (`new`, `template`, `schem`, `put`, `setblock [strict] [lag]`, `use`, `get`, `dump`, `tick`, `burn`).
+  `setblock` updates the block and its six neighbours only: the documented minimum.
+- **`tools/mc/mcfn.py`**: interpreter of the commands the pack uses; unknown command = error. Models the
+  order in a game tick, view and simulation distance, asynchronous force-loading, 256 chunks per
+  forceload, 65,536 commands per chain; records every command the game would fail silently.
+- **`tools/mc/selftest_check.py`** (pack1, 40 checks, 2 min): PASS 8/8 in four timing models (MCHPRS
+  tick on even/odd game ticks x command lag on/off), player near and far, slow chunks; every design
+  FAILs with an output feeder cut; wrong expected bit, a third of the period, a cut lever wire, stop
+  in mid-test, mid-`test_all`, mid-placement. `selftest_check_free.py`: the same for a `free_run`.
+- **Durations**: `test_all` of pack1 is 39,642 game ticks (33 min at 20/s; the calculator's 256
+  vectors are 29). Use `/tick sprint`; everything is counted in game ticks.
